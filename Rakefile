@@ -34,7 +34,10 @@ task vendored: :deviations do
   # built with the crates that a lock file names, and outside its
   # directory.
   rest = ["--release", "--locked", "--target-dir", "ext/sallyport/target/vendored"]
-  sh "cargo", "test", "--lib", "--manifest-path", "ext/sallyport/vendor/smoltcp/Cargo.toml", *rest
+  # Some tests of smoltcp are built only with a congestion control, and
+  # the library is built with one.
+  sh "cargo", "test", "--lib", "--features", "socket-tcp-reno,socket-tcp-cubic", "--manifest-path",
+     "ext/sallyport/vendor/smoltcp/Cargo.toml", *rest
   sh "cargo", "test", "-p", "boringtun", "--manifest-path", "ext/sallyport/vendor/boringtun/Cargo.toml", *rest
   # Some tests of boringtun move a clock of their own, and are built only
   # with this feature.
