@@ -9320,18 +9320,199 @@ mod test {
                 ..RECV_TEMPL
             }]
         );
-        // 100 octets for a buffer of 64.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &[0x11; 32][..],
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::Established);
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 32),
+                window_len: 32,
+                ..RECV_TEMPL
+            }]
+        );
+        // The application reads 16 octets. The socket has room for 48 then, and
+        // has advertised 32, which it does not yet correct.
+        s.recv(|buffer| (16, buffer.len())).unwrap();
+        recv_nothing!(s);
+        // Of 48 octets, the socket takes the 32 that it advertised.
         let _ = send(
             &mut s,
             Instant::from_millis(0),
             &TcpRepr {
-                seq_number: REMOTE_SEQ + 1,
+                seq_number: REMOTE_SEQ + 1 + 32,
                 ack_number: Some(LOCAL_SEQ + 1),
-                payload: &[0x55; 100][..],
+                payload: &[0x22; 48][..],
                 ..SEND_TEMPL
             },
         );
-        assert_eq!(s.state, State::Established);
+        assert_eq!(s.rx_buffer.len(), 48);
+
+        // A socket that is reset has advertised nothing.
+        s.reset();
+        assert_eq!(s.remote_adv_edge, None);
+    }
+
+    #[test]
+    fn test_window_of_syn_is_no_later_edge() {
+        // The buffer has a window scale of 2.
+        let mut s = socket_with_buffer_sizes(64, 131072);
+        s.state = State::Listen;
+        s.listen_endpoint = LISTEN_END;
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_scale: Some(0),
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: LOCAL_SEQ,
+                ack_number: Some(REMOTE_SEQ + 1),
+                max_seg_size: Some(BASE_MSS),
+                window_scale: Some(2),
+                window_len: u16::MAX,
+                ..RECV_TEMPL
+            }]
+        );
+        let data = vec![0; 65536];
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &data[..1000],
+                ..SEND_TEMPL
+            }
+        );
+        // The window of this ACK ends where the buffer ends.
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 1000),
+                window_len: 32518,
+                ..RECV_TEMPL
+            }]
+        );
+        // The application reads 16 octets, which the socket does not yet
+        // advertise. The window of the SYN is not scaled, and counts for no edge:
+        // shifted as other windows are, it would end beyond this room.
+        s.recv(|buffer| (16, buffer.len())).unwrap();
+        recv_nothing!(s);
+        for sent in [1000, 66536] {
+            let _ = send(
+                &mut s,
+                Instant::from_millis(0),
+                &TcpRepr {
+                    seq_number: REMOTE_SEQ + 1 + sent,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    payload: &data[..],
+                    ..SEND_TEMPL
+                },
+            );
+        }
+        // Of 131072 octets, the socket takes the 130072 that it advertised.
+        assert_eq!(s.rx_buffer.len(), 131072 - 16);
+    }
+
+    #[test]
+    fn test_window_of_ack_reply_is_honored() {
+        let mut s = socket_established();
+        // The window field counts 8 octets.
+        s.remote_win_shift = 3;
+        s.remote_last_win = s.scaled_window();
+
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &[0x11; 8][..],
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 8),
+                window_len: 7,
+                ..RECV_TEMPL
+            }]
+        );
+        // The application reads 4 octets, so the buffer ends 4 octets further.
+        s.recv(|buffer| (4, buffer.len())).unwrap();
+        recv_nothing!(s);
+        // 4 octets arrive, and arrive again. The socket answers the second time
+        // with an ACK reply, and the window of that ends where the buffer ends.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 8,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &[0x22; 4][..],
+                ..SEND_TEMPL
+            }
+        );
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 8,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &[0x22; 4][..],
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 12),
+                window_len: 7,
+                ..RECV_TEMPL
+            })
+        );
+        // The window of the next ACK ends 4 octets short of that.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 12,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &[0x33; 4][..],
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 16),
+                window_len: 6,
+                ..RECV_TEMPL
+            }]
+        );
+        // The remote fills the window of the ACK reply, and all of it is taken.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 16,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &[0x44; 52][..],
+                ..SEND_TEMPL
+            }
+        );
         assert_eq!(s.rx_buffer.len(), 64);
     }
 
