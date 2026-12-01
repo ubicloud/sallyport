@@ -9,11 +9,14 @@ about: `tools/tla` reads them there as it reads them in `src`.
 | Directory | Project | Commit | Tree | License |
 | --- | --- | --- | --- | --- |
 | `smoltcp` | [smoltcp](https://github.com/smoltcp-rs/smoltcp) | `c68ace42306fa6a31b7d3c893043829587a9c7a8` | `ab3e77b748e73c59b035d8734ce13d4d43b29600` | 0BSD, in `smoltcp/LICENSE-0BSD.txt` |
-| `boringtun` | [boringtun](https://github.com/cloudflare/boringtun) | `051c9d47dc9c5cb36e461b7d36dcd673820dc98b` | `d16ca4e148aabdc77395f73b0bec5ff5412ee009` | BSD 3-Clause, in `boringtun/LICENSE.md` |
+| `boringtun` | [boringtun](https://github.com/cloudflare/boringtun) | `253f7afb2b3df9e952065d10bf2af19913cb176b` | `d16ca4e148aabdc77395f73b0bec5ff5412ee009` | BSD 3-Clause, in `boringtun/LICENSE.md` |
 
 A copy is the tree of its project at the commit that the table gives,
 with the deviations that are set out below. Tree is the hash that git
-has for that tree. The commit of boringtun is its release 0.7.1.
+has for that tree. The commit of boringtun is the one that its tag
+`boringtun-0.7.1` names. The release 0.7.1 on crates.io names commit
+`051c9d47dc9c5cb36e461b7d36dcd673820dc98b` as its source, which is on no
+branch of the project and has the same tree.
 smoltcp is at a commit and not at a release. Release 0.14.0 panics when
 a peer fills a receive window whose edge the window scale rounded back,
 and the fix is in no release yet. The crate of boringtun is the
