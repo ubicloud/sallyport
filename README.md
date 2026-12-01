@@ -298,6 +298,15 @@ copy in this repository mends a fault where a deviation is named, and
   that was cut is taken. `receive-window` mends this as well: the two
   count as giving a window, and the FIN of a segment that was cut is
   passed over (`a_fin_is_not_taken_with_a_segment_that_the_window_cut`).
+- A FIN that comes with data that the socket already has is not taken.
+  The socket judges the segment by its data alone, which is all before
+  the window, and answers with an ACK. RFC 9293 counts a FIN in the
+  length of a segment (section 3.4), so the last sequence number of the
+  segment is in the window. A peer sends such a segment when the ACK of
+  its last data was lost and it has closed since. Linux can put its FIN
+  on data that it sends again. The stream then ends one retransmission
+  later. The deviation `fin-after-old-data` mends this
+  (`a_fin_that_comes_with_bytes_again_is_taken`).
 - The `Debug` of a TCP socket writes every byte of its two buffers,
   whether or not they hold anything. For two buffers of 256 KiB that is
   1.6 MB of text, which takes 10 ms. The deviation `ring-debug` mends

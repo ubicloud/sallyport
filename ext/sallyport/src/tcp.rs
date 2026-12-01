@@ -1409,6 +1409,27 @@ mod tests {
     }
 
     #[test]
+    fn a_fin_that_comes_with_bytes_again_is_taken() {
+        let (mut a, mut b) = (stack(A), stack(B));
+        let (mut client, mut server) = connected(&mut a, &mut b);
+        server.write_all(b"abc").unwrap();
+        b.turn();
+        let mut bytes = b.transmit().unwrap();
+        a.receive(bytes.clone());
+        a.turn();
+        assert_eq!(read(&mut client), (b"abc".to_vec(), false));
+        // A's ACK is lost, and the server closes. Linux can then send the
+        // bytes again with its FIN on them. smoltcp as its project has it
+        // judges that segment by its bytes, which A has, and does not
+        // take the FIN. The copy takes it.
+        while a.transmit().is_some() {}
+        put_fin(&mut bytes);
+        a.receive(bytes);
+        a.turn();
+        assert_eq!(read(&mut client), (vec![], true));
+    }
+
+    #[test]
     fn a_peer_that_has_filled_a_shut_window_is_still_heard() {
         // The server fills the client's socket with the two writes of the
         // test above, and the client reads nothing.
