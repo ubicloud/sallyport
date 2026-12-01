@@ -126,19 +126,22 @@ here, so that they are the same each time. It is the deviation `lock`.
 
 ## A newer commit of a project
 
-Write the deviations as patches, put the new tree of the project in the
-place of the copy in a commit of its own, and make the deviations again
-on top of it:
+Write the deviations as patches. On a branch of its own, put the new
+tree of the project in the place of the copy in one commit, and make the
+deviations again on top of it. Then merge the branch:
 
 ```bash
 copy=ext/sallyport/vendor/smoltcp
 tools/deviations patches tmp/deviations
+git switch -c smoltcp-move
 git rm -r -q $copy
 git -C /a/clone/of/the/project archive NEW | (mkdir -p $copy && tar -x -C $copy)
 git add -f $copy
 git write-tree --prefix=$copy/
 git commit
 git am --directory=$copy tmp/deviations/smoltcp/*.patch
+git switch -
+git merge --no-ff smoltcp-move
 ```
 
 `git write-tree` prints the hash of the new tree, which is to be the
@@ -147,3 +150,10 @@ that brings the tree in also gives the table of copies the new commit
 and the new hash. Leave out the file of a deviation that the project now
 has, and take its row out of the table of deviations. Each of the other
 files becomes one commit, which has the trailer of its deviation.
+
+The library does not build at the first commits of the branch, because
+the copy lacks deviations there that the library uses. The merge keeps
+those commits out of the line of commits that each pass the tests:
+`git log --first-parent` and `git bisect --first-parent` pass over
+them. `tools/deviations` reads them all the same. It finds the new tree
+in the branch, and each deviation after it.
