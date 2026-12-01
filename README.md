@@ -295,6 +295,32 @@ copy in this repository mends a fault where a deviation is named, and
   1.6 MB of text, which takes 10 ms. The deviation `ring-debug` mends
   this (`test_debug_leaves_out_the_storage`, among the tests of the
   copy).
+- After a retransmission timeout, a socket numbers an ACK that has no
+  data from where it sends its data again, and not from the highest
+  sequence number that it sent. A peer that has all of that data takes
+  no segment that is numbered below it, and so does not use the ACK.
+  When two sockets each lose the ACKs of a flight, each then sends the
+  same segment to the other until they time out. The project has a
+  report of this, which is its issue 1221. A socket also takes no ACK
+  that is numbered from the end of its receive window while it lacks a
+  byte of that window. A peer that has filled the window numbers its
+  ACKs from there. RFC 9293 has an ACK numbered from SND.NXT, which no
+  timeout moves back (sections 3.10.7.4 and 3.10.8). It notes in
+  appendix A.2 that the rules for sequence numbers can keep an ACK from
+  being processed. The deviation `ack-number` mends both
+  (`flights_whose_acks_are_lost_both_ways_are_acknowledged`,
+  `peers_that_fill_each_window_take_each_other_s_acks`).
+- A fast retransmission is a whole segment from the first byte that is
+  not acknowledged, whatever was sent before and whatever window the
+  peer has. When less than a segment was in flight, it sends bytes for
+  the first time, and can send them beyond the peer's window. The
+  project has a report of this, which is its issue 1234. The socket then
+  counts bytes as sent that the peer has no room for. If the peer's
+  window shuts, the ACKs of the socket are numbered from after those
+  bytes, and the peer takes none of them. The deviation
+  `fast-retransmit` mends this: a fast retransmission has the bytes
+  that were sent, and no others
+  (`a_fast_retransmission_has_no_bytes_that_were_not_sent`).
 - A socket's timeout counts the time since the peer's last packet,
   whether or not anything waits to be acknowledged. The documentation of
   `set_timeout` says that a connection does not time out while its

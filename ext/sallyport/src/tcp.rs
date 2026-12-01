@@ -1474,6 +1474,210 @@ mod tests {
         assert_eq!(a.sockets.get::<Socket>(a.conns[0].handle).state(), tcp::State::Established);
     }
 
+    /// Returns how many of the bytes that a stack's one connection took
+    /// from Ruby the peer has not acknowledged.
+    fn unacknowledged(stack: &Stack) -> usize {
+        stack.sockets.get::<Socket>(stack.conns[0].handle).send_queue()
+    }
+
+    /// Carries packets, and puts both clocks on by a quarter of a second
+    /// at a time, until each peer has acknowledged everything. A
+    /// retransmission timer first runs out after a fifth of a second. A
+    /// stack that takes no ACK of its peer sends the same segment again
+    /// for five minutes, and then resets the connection.
+    fn until_acknowledged(a: &mut Stack, b: &mut Stack) {
+        for _ in 0..40 {
+            settle(a, b);
+            if unacknowledged(a) == 0 && unacknowledged(b) == 0 {
+                return;
+            }
+            age(a, Duration::from_millis(250));
+            age(b, Duration::from_millis(250));
+        }
+        panic!("A has {} bytes that B has not acknowledged, and B has {}", unacknowledged(a), unacknowledged(b));
+    }
+
+    /// Has Ruby read a stream as far as `end`, and checks each byte.
+    fn read_whole(a: &mut Stack, b: &mut Stack, ruby: &mut UnixStream, end: usize) {
+        let mut got = Vec::new();
+        for _ in 0..1000 {
+            got.extend(read(ruby).0);
+            if got.len() >= end {
+                break;
+            }
+            settle(a, b);
+        }
+        assert_eq!(got.len(), end);
+        assert!(got.iter().enumerate().all(|(at, got)| *got == byte(at)));
+    }
+
+    #[test]
+    fn flights_whose_acks_are_lost_both_ways_are_acknowledged() {
+        const LEN: usize = 8192;
+        let (mut a, mut b) = (stack(A), stack(B));
+        let (mut client, mut server) = connected(&mut a, &mut b);
+        assert_eq!(write_from(&mut client, 0, LEN), LEN);
+        assert_eq!(write_from(&mut server, 0, LEN), LEN);
+        a.turn();
+        b.turn();
+        // The first flight of each is more than one segment. Each takes
+        // the flight of the other, and the ACKs of both flights are lost.
+        let from_a: Vec<Vec<u8>> = std::iter::from_fn(|| a.transmit()).collect();
+        let from_b: Vec<Vec<u8>> = std::iter::from_fn(|| b.transmit()).collect();
+        assert!(from_a.len() > 1 && from_b.len() > 1);
+        from_a.into_iter().for_each(|packet| b.receive(packet));
+        from_b.into_iter().for_each(|packet| a.receive(packet));
+        a.turn();
+        b.turn();
+        while a.transmit().is_some() || b.transmit().is_some() {}
+        // When its timer runs out, each sends the first segment of its
+        // flight again. It sends no more, because its congestion window is
+        // one segment after a loss. The peer has that segment, and answers
+        // with an ACK. smoltcp as its project has it counts its own second
+        // segment as not sent, and numbers the ACK from where that segment
+        // begins. The other end has taken that segment and takes no ACK
+        // that is numbered below it, so neither learns what the other has.
+        // The copy numbers an ACK from the highest sequence number that
+        // it has sent.
+        until_acknowledged(&mut a, &mut b);
+        read_whole(&mut a, &mut b, &mut server, LEN);
+        read_whole(&mut a, &mut b, &mut client, LEN);
+    }
+
+    #[test]
+    fn a_fast_retransmission_has_no_bytes_that_were_not_sent() {
+        // B's socket has room for this much. It is less than a segment, and
+        // a multiple of the 8 bytes that the window counts in.
+        const ROOM: usize = 1000;
+        let (mut a, mut b) = (stack(A), stack(B));
+        let (mut client, mut server) = connected(&mut a, &mut b);
+        // The server reads nothing. Its pair fills, and then its socket.
+        let mut at = 0;
+        while held(&b) == 0 {
+            at = write_from(&mut client, at, at + 16384);
+            settle(&mut a, &mut b);
+        }
+        let end = at - held(&b) + RECV_BUF;
+        while at < end - ROOM {
+            at = write_from(&mut client, at, end - ROOM);
+            settle(&mut a, &mut b);
+        }
+        assert_eq!(held(&b), RECV_BUF - ROOM);
+        // Four writes of 250 bytes leave as a segment each, and the first
+        // segment is lost.
+        for write in 0..4 {
+            at = write_from(&mut client, at, at + 250);
+            a.turn();
+            let segment = a.transmit().unwrap();
+            assert_eq!(segment.len(), 40 + 250);
+            if write > 0 {
+                b.receive(segment);
+            }
+        }
+        // The client writes more, which B's window has no room for.
+        write_from(&mut client, at, at + 2000);
+        a.turn();
+        assert!(a.transmit().is_none());
+        // B answers each of the three segments with a duplicate ACK, and A
+        // sends again at the third.
+        b.turn();
+        let acks: Vec<Vec<u8>> = std::iter::from_fn(|| b.transmit()).collect();
+        assert_eq!(acks.len(), 3);
+        acks.into_iter().for_each(|packet| a.receive(packet));
+        a.turn();
+        // smoltcp as its project has it sends a whole segment from the
+        // first byte that is not acknowledged. That is the 1000 bytes that
+        // were sent, and 380 more that were not and that B has no window
+        // for. It counts those as sent, and numbers its ACKs from after
+        // them. B's socket is full then, and takes an ACK at no number but
+        // the one that it waits for, so nothing that B sends is
+        // acknowledged. The copy sends again what was sent.
+        let again = a.transmit().unwrap();
+        assert_eq!(again.len(), 40 + ROOM);
+        b.receive(again);
+        settle(&mut a, &mut b);
+        assert_eq!(held(&b), RECV_BUF);
+        // What the server writes is acknowledged, and the client reads it.
+        const LEN: usize = 5000;
+        assert_eq!(write_from(&mut server, 0, LEN), LEN);
+        for _ in 0..8 {
+            settle(&mut a, &mut b);
+            if unacknowledged(&b) == 0 {
+                break;
+            }
+            age(&mut a, Duration::from_millis(250));
+            age(&mut b, Duration::from_millis(250));
+        }
+        assert_eq!(unacknowledged(&b), 0);
+        read_whole(&mut a, &mut b, &mut client, LEN);
+    }
+
+    /// Has each end write, and neither read, until each socket lacks
+    /// `room` bytes to be full. Returns where the client's stream and the
+    /// server's end if each fills the socket that takes it.
+    fn fill_but_for(
+        a: &mut Stack,
+        b: &mut Stack,
+        client: &mut UnixStream,
+        server: &mut UnixStream,
+        room: usize,
+    ) -> (usize, usize) {
+        // Each pair fills first, and then each socket begins to.
+        let (mut at_c, mut at_s) = (0, 0);
+        while held(a) == 0 || held(b) == 0 {
+            if held(b) == 0 {
+                at_c = write_from(client, at_c, at_c + 16384);
+            }
+            if held(a) == 0 {
+                at_s = write_from(server, at_s, at_s + 16384);
+            }
+            settle(a, b);
+        }
+        let (end_c, end_s) = (at_c - held(b) + RECV_BUF, at_s - held(a) + RECV_BUF);
+        while at_c < end_c - room || at_s < end_s - room {
+            at_c = write_from(client, at_c, end_c - room);
+            at_s = write_from(server, at_s, end_s - room);
+            settle(a, b);
+        }
+        assert_eq!((held(a), held(b)), (RECV_BUF - room, RECV_BUF - room));
+        (end_c, end_s)
+    }
+
+    #[test]
+    fn peers_that_fill_each_window_take_each_other_s_acks() {
+        // The last flight of each is three segments, and fills the socket
+        // of the other. The window counts 8 bytes. The flight is a
+        // multiple of 8 bytes, so all of it leaves.
+        const FLIGHT: usize = 4128;
+        let (mut a, mut b) = (stack(A), stack(B));
+        let (mut client, mut server) = connected(&mut a, &mut b);
+        let (end_c, end_s) = fill_but_for(&mut a, &mut b, &mut client, &mut server, FLIGHT);
+        assert_eq!(write_from(&mut client, end_c - FLIGHT, end_c), end_c);
+        assert_eq!(write_from(&mut server, end_s - FLIGHT, end_s), end_s);
+        a.turn();
+        b.turn();
+        // The last segment of each flight is lost.
+        let mut from_a: Vec<Vec<u8>> = std::iter::from_fn(|| a.transmit()).collect();
+        let mut from_b: Vec<Vec<u8>> = std::iter::from_fn(|| b.transmit()).collect();
+        assert_eq!((from_a.len(), from_b.len()), (3, 3));
+        from_a.pop();
+        from_b.pop();
+        from_a.into_iter().for_each(|packet| b.receive(packet));
+        from_b.into_iter().for_each(|packet| a.receive(packet));
+        // Each has sent as far as the window of the other goes, and has
+        // no data to put an ACK on. So its ACK has the number of the end
+        // of that window. The other lacks a segment, so its window is not
+        // shut. smoltcp as its project has it takes an ACK at the end of a
+        // window only if the window is shut. So neither learns that the
+        // other has two of the three segments, and each sends the first
+        // of them again for ever. The copy takes an ACK at the end of any
+        // window.
+        until_acknowledged(&mut a, &mut b);
+        assert_eq!((held(&a), held(&b)), (RECV_BUF, RECV_BUF));
+        read_whole(&mut a, &mut b, &mut server, end_c);
+        read_whole(&mut a, &mut b, &mut client, end_s);
+    }
+
     #[test]
     fn an_end_closed_with_bytes_unread_resets_the_connection() {
         let (mut a, mut b) = (stack(A), stack(B));
