@@ -1864,6 +1864,10 @@ impl<'a> Socket<'a> {
         let segment_start = repr.seq_number;
         let segment_end = repr.seq_number + repr.payload.len();
 
+        // This is true if the segment is an ACK that is numbered one below the
+        // window and is processed all the same.
+        let mut ack_below_window = false;
+
         let (payload, payload_offset) = match self.state {
             // In LISTEN and SYN-SENT states, we have not yet synchronized with the remote end.
             State::Listen | State::SynSent => (&[][..], 0),
@@ -1877,6 +1881,26 @@ impl<'a> Socket<'a> {
                         net_debug!(
                             "received a keep-alive or window probe packet, will send an ACK"
                         );
+                        // From RFC 9293 (A.2):
+                        // There are cases where the TCP sequence number validation rules
+                        // can prevent ACK fields from being processed.
+                        //
+                        // Window probes that cross are such a case. The octet of a probe
+                        // is not counted as sent. A remote whose octet this socket took
+                        // numbers its ACKs one below the window until it learns so. If
+                        // the remote took an octet of this socket too, it learns so from
+                        // an ACK that is numbered in the same way, and each endpoint
+                        // would wait for the other.
+                        //
+                        // So an ACK that is numbered there is processed if it
+                        // acknowledges something new. One that does not may be a
+                        // keep-alive, or older than a segment that was processed. A
+                        // remote probes only between the handshake and its FIN. Of the
+                        // states between those, this socket waits for an ACK in these
+                        // two.
+                        ack_below_window = repr.is_empty()
+                            && matches!(self.state, State::Established | State::FinWait1)
+                            && repr.ack_number.is_some_and(|ack| ack > self.local_seq_no);
                         false
                     }
                     (true, true) => {
@@ -1946,6 +1970,8 @@ impl<'a> Socket<'a> {
                         &repr.payload[overlap_start - segment_start..overlap_end - segment_start],
                         overlap_start - window_start,
                     )
+                } else if ack_below_window {
+                    (&[][..], 0)
                 } else {
                     // Out-of-window RSTs are silently dropped, per RFC 9293
                     // (3.10.7.4) and RFC 5961 (3.2): no reply is sent, and the
@@ -2391,6 +2417,10 @@ impl<'a> Socket<'a> {
 
         let payload_len = payload.len();
         if payload_len == 0 {
+            if ack_below_window {
+                // The segment may be a keep-alive all the same, and is answered.
+                return self.challenge_ack_reply(cx, ip_repr, repr);
+            }
             return None;
         }
 
@@ -9902,6 +9932,302 @@ mod test {
             s.socket.poll_at(&mut s.cx),
             PollAt::Time(Instant::from_millis(10000))
         );
+    }
+
+    #[test]
+    fn test_zero_window_probe_crosses_probe_of_remote() {
+        let mut s = socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        // The remote shuts its window, and then probes the window of the socket
+        // with an octet, which the socket takes.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                window_len: 0,
+                ..SEND_TEMPL
+            }
+        );
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                window_len: 0,
+                payload: &b"x"[..],
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 1),
+                window_len: 63,
+                ..RECV_TEMPL
+            }]
+        );
+        // The socket probes the window of the remote, before that ACK arrives.
+        recv!(
+            s,
+            time 1000,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 1),
+                window_len: 63,
+                payload: &b"a"[..],
+                ..RECV_TEMPL
+            }]
+        );
+        // The remote takes the octet. It does not count its own probe as sent,
+        // so its ACK is numbered one below the window. The socket takes the
+        // acknowledgement, and answers as it answers a keep-alive.
+        send!(
+            s,
+            time 1000,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 1),
+                window_len: 0,
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 1),
+                window_len: 63,
+                ..RECV_TEMPL
+            })
+        );
+        assert_eq!(s.tx_buffer.len(), 5);
+        // The next probe has the next octet.
+        recv!(
+            s,
+            time 2000,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 1),
+                window_len: 63,
+                payload: &b"b"[..],
+                ..RECV_TEMPL
+            }]
+        );
+    }
+
+    #[test]
+    fn test_ack_below_window_of_nothing_new_is_not_processed() {
+        let mut s = socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        // The remote sends an ACK that shuts its window, and then an octet with a
+        // window that is open again. The two arrive in the other order.
+        send!(
+            s,
+            time 10,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                window_len: 100,
+                payload: &b"x"[..],
+                ..SEND_TEMPL
+            }
+        );
+        // The older segment is numbered one below the window now. The socket
+        // answers it, and does not take the window in it.
+        send!(
+            s,
+            time 10,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                window_len: 0,
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 1),
+                window_len: 63,
+                ..RECV_TEMPL
+            })
+        );
+        recv!(
+            s,
+            time 10,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 1),
+                window_len: 63,
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            }]
+        );
+    }
+
+    #[test]
+    fn test_keep_alives_of_remote_are_no_duplicate_acks() {
+        let mut s = socket_established();
+        s.remote_mss = 6;
+        s.send_slice(b"abcdef012345").unwrap();
+        recv!(
+            s,
+            time 0,
+            Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            })
+        );
+        recv!(
+            s,
+            time 0,
+            Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 6,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"012345"[..],
+                ..RECV_TEMPL
+            })
+        );
+        // Linux probes a shut window, and keeps a connection alive, with a segment
+        // that has no data and is numbered one below what it has sent. Such a
+        // segment acknowledges nothing new, and is no duplicate ACK.
+        for time in [100, 300, 700, 900] {
+            let _ = send(
+                &mut s,
+                Instant::from_millis(time),
+                &TcpRepr {
+                    seq_number: REMOTE_SEQ,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    ..SEND_TEMPL
+                },
+            );
+        }
+        assert_eq!(s.local_rx_dup_acks, 0);
+        recv_nothing!(s, time 900);
+    }
+
+    #[test]
+    fn test_fin_wait_1_fin_acked_below_window() {
+        let mut s = socket_fin_wait_1();
+        recv!(
+            s,
+            [TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                ..RECV_TEMPL
+            }]
+        );
+        // The socket takes an octet that the remote does not count as sent.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"x"[..],
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 1),
+                window_len: 63,
+                ..RECV_TEMPL
+            }]
+        );
+        // So the ACK of the FIN is numbered one below the window.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 1),
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 1),
+                window_len: 63,
+                ..RECV_TEMPL
+            })
+        );
+        assert_eq!(s.state, State::FinWait2);
+    }
+
+    #[test]
+    fn test_rst_or_fin_below_window_is_not_processed() {
+        let mut s = socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            }]
+        );
+        // An RST that is numbered one below the window is outside the window,
+        // whatever it acknowledges.
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Rst,
+                seq_number: REMOTE_SEQ,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::Established);
+        // So is a FIN. The socket answers it, and uses nothing in it.
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 6,
+                ack_number: Some(REMOTE_SEQ + 1),
+                ..RECV_TEMPL
+            })
+        );
+        assert_eq!(s.state, State::Established);
+        assert_eq!(s.tx_buffer.len(), 6);
+    }
+
+    #[test]
+    fn test_close_wait_ack_below_window() {
+        let mut s = socket_close_wait();
+        s.send_slice(b"abcdef").unwrap();
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 1),
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            }]
+        );
+        // A remote that has sent its FIN probes no window. The socket answers an
+        // ACK of such a remote as it answers a keep-alive, if the ACK is numbered
+        // one below the window, and uses nothing in it.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 6,
+                ack_number: Some(REMOTE_SEQ + 1 + 1),
+                ..RECV_TEMPL
+            })
+        );
+        assert_eq!(s.tx_buffer.len(), 6);
     }
 
     // =========================================================================================//
