@@ -329,6 +329,7 @@ impl Tunn {
 
         // Store new session in ring buffer
         let index = session.local_index();
+        self.forget_current_session_in(index % N_SESSIONS);
         self.sessions[index % N_SESSIONS] = Some(session);
 
         self.timer_tick(TimerName::TimeLastPacketReceived);
@@ -357,6 +358,7 @@ impl Tunn {
         // Store new session in ring buffer
         let l_idx = session.local_index();
         let index = l_idx % N_SESSIONS;
+        self.forget_current_session_in(index);
         self.sessions[index] = Some(session);
 
         self.timer_tick(TimerName::TimeLastPacketReceived);
@@ -397,6 +399,21 @@ impl Tunn {
         self.sessions[current % N_SESSIONS]
             .as_ref()
             .filter(|session| session.local_index() == current)
+    }
+
+    /// Forget the current session if its slot of the ring is this one. The caller is
+    /// about to put another session there.
+    ///
+    /// `current` names a session by its id, and an id comes again after 256
+    /// handshakes. The session that has it then is another one, which the peer may
+    /// not have confirmed.
+    pub(super) fn forget_current_session_in(&mut self, slot: usize) {
+        if self
+            .current
+            .is_some_and(|current| current % N_SESSIONS == slot)
+        {
+            self.current = None;
+        }
     }
 
     /// Update the index of the currently used session, if needed
@@ -870,6 +887,24 @@ mod tests {
             their_tun.time_since_last_handshake(),
             Some(Duration::from_millis(11_001))
         );
+    }
+
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn session_id_that_comes_again_is_not_current_session() {
+        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
+        let mut dst = vec![0u8; 2048];
+        // The id of a session counts in eight bits, so the id of the session that we
+        // confirmed comes again at the 256th handshake after it. They answer each of
+        // these, and we complete none.
+        for _ in 0..256 {
+            // They answer ten handshake initiations in a second, and no more.
+            mock_instant::MockClock::advance(Duration::from_secs(1));
+            their_tun.update_timers(&mut dst);
+            handshake_without_confirmation(&mut my_tun, &mut their_tun);
+        }
+        assert!(their_tun.time_since_last_handshake().is_none());
+        encapsulate_results_in_handshake(&mut their_tun);
     }
 
     #[test]
