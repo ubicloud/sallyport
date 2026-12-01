@@ -134,8 +134,11 @@ the two, and the default features have neither, so the tests that need
 one would not run. For boringtun they are the tests with its default
 features, which leave out those that need a TUN device. It runs the
 tests of boringtun once more with the feature `mock-instant`, which has
-them move a clock of their own. CI runs them on each push. A deviation
-brings its tests in the manner of the project, and they run there.
+them move a clock of their own. The tests are built without
+`--release`, as each project builds its own, so that debug assertions
+and the checks for overflow are on. CI runs them on each push. A
+deviation brings its tests in the manner of the project, and they run
+there.
 
 The file `smoltcp/Cargo.lock` is not from smoltcp, which keeps no lock
 file. It names the crates that the tests of smoltcp are built with

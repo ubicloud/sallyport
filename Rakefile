@@ -32,8 +32,10 @@ desc "Run the tests that smoltcp and boringtun have of their own, on the copies 
 task vendored: :deviations do
   # The copies are changed here, so their tests are run here. Each is
   # built with the crates that a lock file names, and outside its
-  # directory.
-  rest = ["--release", "--locked", "--target-dir", "ext/sallyport/target/vendored"]
+  # directory. The tests are built without --release, as each project
+  # builds its own, so that debug assertions and the checks for
+  # overflow are on.
+  rest = ["--locked", "--target-dir", "ext/sallyport/target/vendored"]
   # Some tests of smoltcp are built only with a congestion control, and
   # the library is built with one.
   sh "cargo", "test", "--lib", "--features", "socket-tcp-reno,socket-tcp-cubic", "--manifest-path",
