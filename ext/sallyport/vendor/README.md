@@ -65,8 +65,9 @@ A commit that changes a copy keeps these rules:
 - The commit is part of one deviation, and a trailer of its message
   names it, as in `Deviation: receive-window`. A later commit that adds
   to the deviation has the same trailer.
-- The commit changes nothing outside the copy but the table of
-  deviations, where the first commit of a deviation adds its row. The subject begins with
+- The commit changes nothing outside the copy but the row of its
+  deviation in the table of deviations. The first commit of a deviation
+  adds the row, and a later one may change it. The subject begins with
   the name of the copy and a colon, and the message is written for the
   project. So the project can be offered the commit as it is. What this
   library then does with the change is another commit.
@@ -74,18 +75,27 @@ A commit that changes a copy keeps these rules:
   into a copy or change them there, and needs no trailer for them. A
   model changes with the code of this library that it describes, in one
   commit, and that commit can then change the lines in a copy too.
-- The deviations can be made again on the tree of the project, in the
-  order that the table of classes has, and that makes the copy as it
-  is. So a deviation that the project could take never rests on one
-  that it would not take. The class of a deviation can be changed in
-  its row for as long as this holds.
+- The commits of the deviations can be made again on the tree of the
+  project, class by class in the order that the table of classes has,
+  and that makes the copy as it is. So a deviation that the project
+  could take never rests on one that it would not take. The class of a
+  deviation can be changed in its row for as long as this holds.
+- A deviation that is taken out of a copy again keeps its row, which
+  then says so, until the copy moves to a newer commit of its project.
 
 `tools/deviations check` holds the history and the table to the rules,
 and CI runs it. CI also has rustfmt check each copy with its default
 settings, as the checks of each project do, so that a deviation is laid
-out as its project wants. `rake deviations` runs both. Two commits changed the copy of smoltcp before there
-were rules, and each also changed files of this library. The tool names
-the two.
+out as its project wants. `rake deviations` runs both. Two commits
+changed the copy of smoltcp before there were rules, and each also
+changed files of this library. The tool knows the two by their
+subjects.
+
+The tool compares text, and builds nothing. So a `fix` that calls what
+an `addition` adds passes it, though the project could not build the
+`fix` alone. It also reads no merge. If a merge changes a copy in a way
+that neither of its sides has, the commits no longer make the copy as
+it is, and the tool names the merge.
 
 ```bash
 tools/deviations
@@ -97,11 +107,17 @@ tools/deviations patches tmp/deviations
 With no argument, the tool lists the deviations of each copy by class.
 Each has its line of the table, the lines that it adds and removes, and
 its files. With classes, it lists those alone. `show` prints one
-deviation as one patch. `patches` writes a file for each deviation, in
-the order of the classes. The paths in a patch are those of the project,
-and the lines of the models are not in it, so `git am` takes the file in
-a clone of the project. The lines of the models are a file of their own,
-which is the last.
+deviation as a patch. `patches` writes a file for each deviation, in the
+order in which the tool makes them again. The paths in a patch are
+those of the project, and the lines of the models are not in it, so
+`git am` takes the file in a clone of the project. The lines of the
+models are a file of their own, which is the last.
+
+Within a class, the tool makes each deviation whole, in the order of
+their first commits, if the commits can be made in that order. Two
+deviations of a class can also change the same lines in turn. The tool
+then makes the commits of the class in the order of the history. Such a
+deviation is in more than one part, and has a patch for each part.
 
 The tool takes the commit that a copy came in with to be the newest
 commit at which the directory has the tree of the table of copies. That

@@ -17,18 +17,24 @@
 # The lines of a TLA+ model in a copy are a class by their form, "model",
 # and need no trailer. tools/tla says what such a line is.
 #
+# The tool makes the commits again on the tree of the project, class by
+# class, and within a class in the order of the history. Commits of one
+# deviation that follow each other there are a part of it. A deviation
+# has one part, unless a commit of another deviation of its class came
+# between two of its own.
+#
 #   tools/deviations [list] [CLASS...]
 #       List the deviations of each copy, or those of the classes that
 #       are given.
 #   tools/deviations show [COPY/]NAME
-#       Print one deviation as one patch. The paths in it are those of
-#       the project.
+#       Print one deviation, a patch for each of its parts. The paths in
+#       a patch are those of the project.
 #   tools/deviations patches DIR [CLASS...]
-#       Write each deviation as a file that "git am" takes, into
-#       DIR/COPY, in the order of the classes. The lines of the models
-#       are the last file.
+#       Write each part of each deviation as a file that "git am" takes,
+#       into DIR/COPY, in the order in which they are made again. The
+#       lines of the models are the last file.
 #   tools/deviations check
-#       Check the rule, and print what breaks it. CI runs this.
+#       Check the rules, and print what breaks them. CI runs this.
 #
 # The tool reads the history, so it needs a clone that has all of it.
 # It writes nothing into the repository. The objects that it makes go
@@ -54,19 +60,24 @@ COPY = /\A\| `(?<name>[\w-]+)` \|.*\| `(?<commit>\h{40})` \| `(?<tree>\h{40})` \
 ROW = /\A\| `(?<copy>[\w-]+)` \| `(?<name>#{NAME})` \| `(?<class>[a-z]+)` \| (?<what>.*\S) \|\s*\z/
 # Two commits changed a copy before there were rules. Each also changed
 # files of this library, and has no trailer. This is the deviation that
-# each is part of.
+# each is part of. A commit is known by its subject, which it keeps if
+# the history is put on another base.
 BEFORE_THE_RULES = {
-  "bae34f6eb593fb88bebd94f34a4ae0d300a967ef" => "lock",
-  "6691402c89cfa2eb4cc3451e80a398d3ddbaa750" => "sends-now"
+  "Build with the copies of smoltcp and boringtun" => "lock",
+  "Ask smoltcp what a dead socket still owes" => "sends-now"
 }.freeze
 
-Copy = Struct.new(:name, :path, :commit, :tree, :first, :deviations, :models, :plain, :problems)
-# `before` and `after` are the trees on the two sides of a deviation
-# when the deviations are made again in the order of the classes.
-Deviation = Struct.new(:klass, :name, :what, :commits, :before, :after, :alone)
+Copy = Struct.new(:name, :path, :commit, :tree, :first, :deviations, :parts, :models, :plain, :problems)
+# `alone` says whether the deviation can be made on the tree of the
+# project with no other.
+Deviation = Struct.new(:klass, :name, :what, :commits, :parts, :alone)
+# `before` and `after` are the trees on the two sides of a part when the
+# commits are made again.
+Part = Struct.new(:deviation, :commits, :before, :after)
 # `from` and `to` are the copy before and after a commit, without the
-# lines of the models. `at` counts the commits of the copy.
-Commit = Struct.new(:id, :from, :to, :at)
+# lines of the models. `at` counts the commits of the copy. `old` says
+# that the commit is from before the rules.
+Commit = Struct.new(:id, :from, :to, :at, :old)
 
 # Runs git. What it writes goes into the directory of the tool, and
 # what it reads comes from there and from the repository.
@@ -111,14 +122,14 @@ class Deviations
     lines = File.readlines(File.join(ROOT, README))
     rows = lines.filter_map { |line| ROW.match(line) }
     copies = lines.filter_map { |line| COPY.match(line) }.map do |row|
-      copy = Copy.new(row[:name], "#{VENDOR}/#{row[:name]}", row[:commit], row[:tree], nil, [], Hash.new(0), nil, [])
+      copy = Copy.new(row[:name], "#{VENDOR}/#{row[:name]}", row[:commit], row[:tree], nil, [], [], Hash.new(0), nil, [])
       rows.select { |listed| listed[:copy] == copy.name }.each do |listed|
         if copy.deviations.any? { |known| known.name == listed[:name] }
           copy.problems << "the README lists #{listed[:name]} twice"
         elsif !CLASSES.include?(listed[:class])
           copy.problems << "the README gives #{listed[:name]} a class that there is not: #{listed[:class]}"
         else
-          copy.deviations << Deviation.new(listed[:class], listed[:name], listed[:what], [])
+          copy.deviations << Deviation.new(listed[:class], listed[:name], listed[:what], [], [])
         end
       end
       read(copy)
@@ -128,15 +139,27 @@ class Deviations
     (rows.map { |listed| listed[:copy] }.uniq - copies.map(&:name)).each do |name|
       copies.first.problems << "the README lists a deviation of #{name}, which is no copy"
     end
+    held = @git.run("ls-tree", "-d", "--name-only", "-z", "HEAD", "#{VENDOR}/").split("\0").map { |path| File.basename(path) }
+    (held - copies.map(&:name)).each do |name|
+      copies.first.problems << "#{VENDOR}/#{name} is a directory, and the README lists no copy of that name"
+    end
     copies
   end
 
-  # Returns the commits of a deviation as one patch that "git am" takes.
-  def patch(deviation)
-    first, *rest = deviation.commits.map { |commit| message(commit.id) }
-    who, date = @git.run("log", "-1", "--format=%an <%ae>%n%aD", deviation.commits.first.id).split("\n")
-    text = [first, *rest].join("\n\n")
-    mail(deviation.commits.first.id, who, date, "#{text}\n\nDeviation: #{deviation.name}", deviation.before, deviation.after)
+  # Returns a part of a deviation as a patch that "git am" takes, or nil
+  # if its commits change nothing between them, as a commit and the
+  # commit that reverts it do.
+  def patch(copy, part)
+    return if part.before == part.after
+
+    deviation = part.deviation
+    texts = part.commits.map do |commit|
+      # The message of a commit from before the rules is about this
+      # library. The line of the README is about the deviation.
+      commit.old ? "#{copy.name}: #{deviation.name}\n\n#{wrapped(deviation.what)}" : message(commit.id)
+    end
+    who, date = @git.run("log", "-1", "--format=%an <%ae>%n%aD", part.commits.first.id).split("\n")
+    mail(part.commits.first.id, who, date, "#{texts.join("\n\n")}\n\nDeviation: #{deviation.name}", part.before, part.after)
   end
 
   # Returns the lines of the models as a patch, which goes on the copy
@@ -161,8 +184,18 @@ class Deviations
     @git.run("log", "-1", "--format=%B", id).lines.reject { |line| line.start_with?("Deviation:") }.join.strip
   end
 
+  def wrapped(text)
+    text.gsub(/(.{1,72})(?: +|\z)/, "\\1\n").strip
+  end
+
+  def short(id)
+    "#{id[0, 7]} (#{@git.run("log", "-1", "--format=%s", id).strip})"
+  end
+
+  # Returns the tree of a directory at a commit, which is the empty tree
+  # if the commit does not have the directory.
   def tree_of(commit, path)
-    @git.run("rev-parse", "-q", "--verify", "#{commit}:#{path}", failing: true)&.strip
+    @git.run("rev-parse", "-q", "--verify", "#{commit}:#{path}", failing: true)&.strip || (@empty ||= @git.run("mktree").strip)
   end
 
   # Returns a tree without the lines of the models that it holds.
@@ -211,20 +244,17 @@ class Deviations
       commit = Commit.new(id, stripped(tree_of("#{id}^", copy.path)), stripped(tree_of(id, copy.path)), at)
       next if commit.from == commit.to # The commit changed lines of a model, and no more.
 
-      name = BEFORE_THE_RULES[id] || @git.run("log", "-1", "--format=%(trailers:key=Deviation,valueonly)", id).strip
-      short = "#{id[0, 7]} (#{@git.run("log", "-1", "--format=%s", id).strip})"
-      next copy.problems << "#{short} changes the copy, and names no deviation" if name.empty?
-      next copy.problems << "#{short} does not name one deviation: #{name.inspect}" unless name.match?(/\A#{NAME}\z/)
+      name = @git.run("log", "-1", "--format=%(trailers:key=Deviation,valueonly)", id).strip
+      subject = @git.run("log", "-1", "--format=%s", id).strip
+      commit.old = name.empty? && BEFORE_THE_RULES.key?(subject)
+      name = BEFORE_THE_RULES[subject] if commit.old
+      next copy.problems << "#{short(id)} changes the copy, and names no deviation" if name.empty?
+      next copy.problems << "#{short(id)} does not name one deviation: #{name.inspect}" unless name.match?(/\A#{NAME}\z/)
 
       deviation = copy.deviations.find { |known| known.name == name }
-      next copy.problems << "#{short} is of #{name}, which the README does not list" unless deviation
+      next copy.problems << "#{short(id)} is of #{name}, which the README does not list" unless deviation
 
-      # A commit of a deviation may change its row of the README too.
-      outside = @git.run("diff-tree", "--no-commit-id", "--name-only", "-r", id).split("\n")
-                    .reject { |path| path.start_with?("#{copy.path}/") || path == README }
-      unless outside.empty? || BEFORE_THE_RULES[id]
-        copy.problems << "#{short} is of a deviation, and also changes #{outside.first}"
-      end
+      keeps_to_the_copy(copy, deviation, commit, subject) unless commit.old
       deviation.commits << commit
     end
     copy.deviations.select { |deviation| deviation.commits.empty? }.each do |deviation|
@@ -233,39 +263,98 @@ class Deviations
     # The copy cannot be made again without a commit that broke a rule,
     # since it is in no deviation.
     replay(copy) if copy.problems.empty?
+    copy.deviations.sort_by! { |deviation| [CLASSES.index(deviation.klass), deviation.commits.first&.at || 0] }
     head = tree_of("HEAD", copy.path)
     @git.run("grep", "-h", "-e", "TLA-", head, "--", "*.rs", failing: true).to_s.each_line do |line|
       pragma = PRAGMA.match(line) and copy.models[pragma[:model]] += 1
     end
   end
 
-  # Makes the deviations again on the tree of the project, in the order
-  # of the classes. What comes of that must be the copy as it is, without
-  # the lines of the models.
+  # Holds a commit of a deviation to the rules for what it may change and
+  # for its subject.
+  def keeps_to_the_copy(copy, deviation, commit, subject)
+    id = commit.id
+    unless subject.start_with?("#{copy.name}:")
+      copy.problems << "#{short(id)} is of a deviation, and its subject does not begin with \"#{copy.name}:\""
+    end
+    outside = @git.run("diff-tree", "--no-commit-id", "--name-only", "-r", "-z", id).split("\0")
+                  .reject { |path| path.start_with?("#{copy.path}/") || path == README }
+    copy.problems << "#{short(id)} is of a deviation, and also changes #{outside.first}" unless outside.empty?
+    # In the README, the commit may change the row of its deviation, and
+    # no other line.
+    lines = @git.run("diff-tree", "-p", "-U0", "--no-commit-id", id, "--", README).lines.map(&:chomp)
+                .select { |line| line.match?(/\A[+-]/) && !line.match?(%r{\A(?:\+\+\+|---) (?:[ab]/|/dev/null)}) }
+    other = lines.find do |line|
+      row = ROW.match(line[1..])
+      !(row && row[:copy] == copy.name && row[:name] == deviation.name)
+    end
+    copy.problems << "#{short(id)} changes the README beyond the row of #{deviation.name}" if other
+    # The first commit of a deviation brings the row.
+    return unless deviation.commits.empty?
+
+    readme = @git.run("show", "#{id}:#{README}", failing: true).to_s
+    listed = readme.lines.any? { |line| (row = ROW.match(line)) && row[:copy] == copy.name && row[:name] == deviation.name }
+    copy.problems << "#{short(id)} is the first commit of #{deviation.name}, and the README has no row for it there" unless listed
+  end
+
+  # Makes the commits of the deviations again on the tree of the project,
+  # class by class. What comes of that must be the copy as it is, without
+  # the lines of the models. So no commit rests on a commit of a later
+  # class.
+  #
+  # Within a class, each deviation is made whole, in the order of their
+  # first commits, if the commits can be made in that order. Two
+  # deviations of a class can also change the same lines in turn. The
+  # commits of the class are then made in the order of the history, and
+  # such a deviation has more than one part.
   def replay(copy)
-    # Within a class, the deviations are in the order of their first
-    # commits.
-    copy.deviations.sort_by! { |deviation| [CLASSES.index(deviation.klass), deviation.commits.first.at] }
-    index = @git.index(copy.tree)
+    pairs = copy.deviations.flat_map { |deviation| deviation.commits.map { |commit| [deviation, commit] } }
+    copy.plain = stripped(tree_of("HEAD", copy.path))
+    whole = pairs.sort_by { |deviation, commit| [CLASSES.index(deviation.klass), deviation.commits.first.at, commit.at] }
+    in_turn = pairs.sort_by { |deviation, commit| [CLASSES.index(deviation.klass), commit.at] }
+    parts, made, stopped = nil
+    [whole, in_turn].uniq.each do |ordered|
+      parts, made, stopped = make(copy, ordered)
+      break if made == copy.plain
+    end
+    if stopped
+      return copy.problems << "#{short(stopped.id)} cannot be made again on the commits that come before it, class by class"
+    end
+
+    copy.parts = parts
+    parts.each { |part| part.deviation.parts << part }
     copy.deviations.each do |deviation|
-      before = @git.tree(index)
-      unless deviation.commits.all? { |commit| apply(commit, index) }
-        return copy.problems << "#{deviation.name} cannot be made again on the deviations that come before it"
-      end
-      deviation.before, deviation.after = before, @git.tree(index)
       alone = @git.index(copy.tree)
       deviation.alone = deviation.commits.all? { |commit| apply(commit, alone) }
     end
-    copy.plain = stripped(tree_of("HEAD", copy.path))
-    return if @git.tree(index) == copy.plain
+    return if made == copy.plain
 
-    copy.problems << "the deviations in the order of their classes do not make the copy as it is"
+    # A merge can change the copy in a way that neither of its sides has.
+    # No commit of a deviation holds that change.
+    merges = @git.run("rev-list", "--merges", "#{copy.first}..HEAD", "--", copy.path).split.select do |id|
+      parents = @git.run("log", "-1", "--format=%P", id).split
+      parents.none? { |parent| tree_of(parent, copy.path) == tree_of(id, copy.path) }
+    end
+    copy.problems << "the commits of the deviations, class by class, do not make the copy as it is" \
+                     "#{"; a merge changed the copy: #{merges.map { |id| short(id) }.join(", ")}" unless merges.empty?}"
+  end
+
+  # Makes commits again in an order. Returns the parts, the tree that
+  # comes of them, and the commit that could not be made, if there is one.
+  def make(copy, ordered)
+    index = @git.index(copy.tree)
+    parts = ordered.chunk_while { |(one, _), (other, _)| one.equal?(other) }.map do |run|
+      before = @git.tree(index)
+      run.each { |_, commit| apply(commit, index) or return [nil, nil, commit] }
+      Part.new(run.first.first, run.map(&:last), before, @git.tree(index))
+    end
+    [parts, @git.tree(index), nil]
   end
 end
 
 def numbers(git, before, after)
-  rows = git.run("diff-tree", "--numstat", "-r", before, after).lines.map { |line| line.chomp.split("\t", 3) }
-  [rows.sum { |row| row[0].to_i }, rows.sum { |row| row[1].to_i }, rows.map { |row| row[2] }]
+  rows = git.run("diff-tree", "--numstat", "-r", "-z", before, after).split("\0").map { |row| row.split("\t", 3) }
+  [rows.sum { |row| row[0].to_i }, rows.sum { |row| row[1].to_i }, rows.map { |row| row[2].force_encoding("UTF-8") }]
 end
 
 def list(git, copies, classes)
@@ -277,11 +366,13 @@ def list(git, copies, classes)
 
       puts format("  %-9s %s", deviation.klass, deviation.name)
       puts "            #{deviation.what}"
-      next unless deviation.after # It was not made again, and the tool says why at the end.
+      next if deviation.parts.empty? # It was not made again, and the tool says why at the end.
 
-      added, removed, paths = numbers(git, deviation.before, deviation.after)
-      commits = deviation.commits.size
-      puts "            +#{added} -#{removed} in #{commits} commit#{"s" unless commits == 1}: #{paths.join(" ")}"
+      changes = deviation.parts.map { |part| numbers(git, part.before, part.after) }
+      added, removed, paths = changes.sum { |change| change[0] }, changes.sum { |change| change[1] }, changes.flat_map(&:last).uniq
+      commits, parts = deviation.commits.size, deviation.parts.size
+      puts "            +#{added} -#{removed} in #{commits} commit#{"s" unless commits == 1}" \
+           "#{" and #{parts} parts" unless parts == 1}: #{paths.join(" ")}"
       puts "            rests on another deviation" unless deviation.alone
     end
     next unless classes.empty? || classes.include?("model")
@@ -296,8 +387,11 @@ end
 def patches(tool, copies, dir, classes)
   copies.each do |copy|
     FileUtils.mkdir_p(File.join(dir, copy.name))
-    files = copy.deviations.select { |deviation| classes.empty? || classes.include?(deviation.klass) }
-                .map { |deviation| ["#{deviation.klass}-#{deviation.name}", tool.patch(deviation)] }
+    files = copy.parts.select { |part| classes.empty? || classes.include?(part.deviation.klass) }.filter_map do |part|
+      deviation, text = part.deviation, tool.patch(copy, part)
+      nth = deviation.parts.index(part)
+      ["#{deviation.klass}-#{deviation.name}#{"-#{nth + 1}" unless nth.zero?}", text] if text
+    end
     files << ["model", tool.models(copy)] if !copy.models.empty? && (classes.empty? || classes.include?("model"))
     files.each_with_index do |(name, text), at|
       File.binwrite(File.join(dir, copy.name, format("%04d-%s.patch", at + 1, name)), text)
@@ -323,7 +417,7 @@ Dir.mktmpdir("deviations") do |dir|
     name = rest.fetch(0) { abort "tools/deviations show [COPY/]NAME" }
     found = copies.flat_map do |copy|
       copy.deviations.select { |deviation| [deviation.name, "#{copy.name}/#{deviation.name}"].include?(name) }
-          .map { |deviation| tool.patch(deviation) }
+          .map { |deviation| deviation.parts.filter_map { |part| tool.patch(copy, part) }.join("\n") }
     end
     abort "#{found.size} deviations have the name #{name}" unless found.size == 1
     print found.first
