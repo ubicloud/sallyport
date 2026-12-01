@@ -321,6 +321,20 @@ copy in this repository mends a fault where a deviation is named, and
   `fast-retransmit` mends this: a fast retransmission has the bytes
   that were sent, and no others
   (`a_fast_retransmission_has_no_bytes_that_were_not_sent`).
+- A socket probes a window that its peer has shut with one byte of its
+  data, and does not count that byte as sent. If the peer takes the
+  byte, the socket numbers its next ACK one below what the peer waits
+  for. The peer answers such a segment as it answers a keep-alive, and
+  uses nothing in it. When two sockets probe each other at once, and
+  each takes the byte of the other, neither learns that its byte was
+  taken. Each sends its byte again until the connection times out. With
+  `receive-window` a socket often takes the byte of a probe while it
+  tells of no window, because the window scale has moved the end of its
+  window back from an end that it told of before. RFC 9293 names
+  simultaneous window probes in appendix A.2. The deviation
+  `ack-below-window` mends this: a socket processes such a segment if
+  the segment acknowledges something new
+  (`window_probes_that_cross_are_acknowledged`).
 - A socket's timeout counts the time since the peer's last packet,
   whether or not anything waits to be acknowledged. The documentation of
   `set_timeout` says that a connection does not time out while its

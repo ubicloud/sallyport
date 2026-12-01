@@ -1679,6 +1679,46 @@ mod tests {
     }
 
     #[test]
+    fn window_probes_that_cross_are_acknowledged() {
+        // Each socket has room for this much when the last write of the
+        // other end leaves, which is three whole segments. The window
+        // counts 8 bytes, so each socket tells of 4 bytes less, and the
+        // other end keeps the last 4 bytes of its stream.
+        const ROOM: usize = 4140;
+        let (mut a, mut b) = (stack(A), stack(B));
+        let (mut client, mut server) = connected(&mut a, &mut b);
+        let (end_c, end_s) = fill_but_for(&mut a, &mut b, &mut client, &mut server, ROOM);
+        assert_eq!(write_from(&mut client, end_c - ROOM, end_c), end_c);
+        assert_eq!(write_from(&mut server, end_s - ROOM, end_s), end_s);
+        settle(&mut a, &mut b);
+        assert_eq!((unacknowledged(&a), unacknowledged(&b)), (4, 4));
+        assert_eq!((held(&a), held(&b)), (RECV_BUF - 4, RECV_BUF - 4));
+        // Each window is shut, so each end probes it with a byte, and the
+        // two probes cross.
+        age(&mut a, Duration::from_secs(1));
+        age(&mut b, Duration::from_secs(1));
+        a.turn();
+        b.turn();
+        let (probe_a, probe_b) = (a.transmit().unwrap(), b.transmit().unwrap());
+        // The headers of IP and of TCP are 40 bytes.
+        assert_eq!((probe_a.len(), probe_b.len()), (41, 41));
+        b.receive(probe_a);
+        a.receive(probe_b);
+        // Each socket takes the byte, because it has the room, and the
+        // byte is inside a window that it told of before. Neither end
+        // counts its probe as sent, so each numbers its ACK one below
+        // what the other now waits for. smoltcp as its project has it
+        // answers such a segment, as it answers a keep-alive, and uses
+        // nothing in it. So neither learns that its byte was taken, and
+        // each sends the same byte again for ever. The copy processes
+        // such a segment if the segment acknowledges something new.
+        until_acknowledged(&mut a, &mut b);
+        assert_eq!((held(&a), held(&b)), (RECV_BUF, RECV_BUF));
+        read_whole(&mut a, &mut b, &mut server, end_c);
+        read_whole(&mut a, &mut b, &mut client, end_s);
+    }
+
+    #[test]
     fn an_end_closed_with_bytes_unread_resets_the_connection() {
         let (mut a, mut b) = (stack(A), stack(B));
         let (client, mut server) = connected(&mut a, &mut b);
