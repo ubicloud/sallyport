@@ -282,6 +282,14 @@ copy in this repository mends a fault where a deviation is named, and
   this: the socket takes a segment as far as any end that it gave
   (`a_stream_that_ends_where_the_window_ends_is_read_whole`,
   `a_peer_that_has_filled_a_shut_window_is_still_heard`).
+- The window of a SYN is not scaled, and the socket shifts it by the
+  window scale all the same when it judges a segment. Until its next
+  segment has left, a socket whose buffer is more than 64 KiB takes
+  more than the buffer holds, and panics. A peer can do that to a
+  program with the segments that it sends straight after the handshake.
+  The project has a report of this, which is its issue 1227.
+  `receive-window` holds a segment to the room in the buffer
+  (`test_window_of_syn_ends_with_buffer`, among the tests of the copy).
 - A keep-alive carries the window as it is when it is sent, and so does
   a probe of a window that the peer has shut. The socket keeps no record
   that it gave a window in either. If a peer takes the window from such
