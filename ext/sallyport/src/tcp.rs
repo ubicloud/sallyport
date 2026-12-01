@@ -1718,6 +1718,67 @@ mod tests {
         read_whole(&mut a, &mut b, &mut client, end_s);
     }
 
+    /// Returns the Internet checksum of some bytes.
+    fn checksum(bytes: &[u8]) -> u16 {
+        let word = |pair: &[u8]| u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]));
+        let mut sum: u32 = bytes.chunks(2).map(word).sum();
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    /// Makes a segment of data for the connection of an IPv4 packet that
+    /// has no data. The segment has the packet's addresses, ports, ACK
+    /// and window, and a sequence number and bytes of its own.
+    fn data_like(packet: &[u8], seq: u32, data: &[u8]) -> Vec<u8> {
+        let mut p = [&packet[..40], data].concat();
+        let len = p.len() as u16;
+        p[2..4].copy_from_slice(&len.to_be_bytes());
+        p[24..28].copy_from_slice(&seq.to_be_bytes());
+        // The flags are ACK and PSH.
+        p[33] = 0x18;
+        p[10..12].fill(0);
+        let sum = checksum(&p[..20]);
+        p[10..12].copy_from_slice(&sum.to_be_bytes());
+        p[36..38].fill(0);
+        // TCP sums the addresses, its protocol number and the length of
+        // the segment before the segment.
+        let sum = checksum(&[&p[12..20], &[0, 6][..], &(len - 20).to_be_bytes()[..], &p[20..]].concat());
+        p[36..38].copy_from_slice(&sum.to_be_bytes());
+        p
+    }
+
+    #[test]
+    fn data_after_the_end_of_a_stream_is_not_read() {
+        let (mut a, mut b) = (stack(A), stack(B));
+        let (mut client, mut server) = connected(&mut a, &mut b);
+        server.write_all(b"abc").unwrap();
+        settle(&mut a, &mut b);
+        server.shutdown(Shutdown::Write).unwrap();
+        b.turn();
+        let fin = b.transmit().unwrap();
+        a.receive(fin.clone());
+        a.turn();
+        assert_eq!(read(&mut client), (b"abc".to_vec(), true));
+        // A peer that keeps to TCP sends nothing after its FIN. smoltcp
+        // takes what a peer sends there all the same, and its socket
+        // holds the bytes for the program. Ruby has read the end of the
+        // stream, and is given no more.
+        let seq = u32::from_be_bytes(fin[24..28].try_into().unwrap());
+        a.receive(data_like(&fin, seq.wrapping_add(1), b"after"));
+        a.turn();
+        assert_eq!(held(&a), 5);
+        assert_eq!(read(&mut client), (vec![], true));
+        // The socket holds bytes that Ruby has not read, so the connection
+        // ends with a reset when Ruby closes its end.
+        while a.transmit().is_some() {}
+        drop(client);
+        a.turn();
+        assert!(is_reset(&a.transmit().unwrap()));
+        assert!(a.conns.is_empty());
+    }
+
     #[test]
     fn an_end_closed_with_bytes_unread_resets_the_connection() {
         let (mut a, mut b) = (stack(A), stack(B));

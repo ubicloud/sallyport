@@ -349,6 +349,12 @@ copy in this repository mends a fault where a deviation is named, and
   transmit buffer is empty and no keep-alive is set. A connection that is
   only quiet is reset unless a keep-alive is set as well
   (`a_quiet_connection_stays_open_until_its_peer_is_gone`).
+- A socket takes data that arrives after the FIN of its peer, and holds
+  it for the program. The project has a report of this, which is its
+  issue 1232. RFC 9293 has the text of such a segment ignored (section
+  3.10.7.4). The tunnel has given the program the end of the stream by
+  then, and gives it no more
+  (`data_after_the_end_of_a_stream_is_not_read`).
 - When TIME-WAIT is over, the socket is cleared, and with it the bytes
   that the program has not yet read
   (`what_ruby_has_not_read_outlasts_time_wait`).
