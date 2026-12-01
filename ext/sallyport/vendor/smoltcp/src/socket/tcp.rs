@@ -526,6 +526,10 @@ pub struct Socket<'a> {
     /// The last sequence number sent.
     /// I.e. in an idle socket, local_seq_no+tx_buffer.len().
     remote_last_seq: TcpSeqNumber,
+    /// The highest sequence number sent.
+    /// Unlike remote_last_seq, a retransmission timeout does not rewind it.
+    /// The octet of a zero-window probe is not counted in either.
+    remote_max_seq: TcpSeqNumber,
     /// The last acknowledgement number sent.
     /// I.e. in an idle socket, remote_seq_no+rx_buffer.len().
     remote_last_ack: Option<TcpSeqNumber>,
@@ -639,6 +643,7 @@ impl<'a> Socket<'a> {
             local_seq_no: TcpSeqNumber::default(),
             remote_seq_no: TcpSeqNumber::default(),
             remote_last_seq: TcpSeqNumber::default(),
+            remote_max_seq: TcpSeqNumber::default(),
             remote_last_ack: None,
             remote_last_win: 0,
             remote_adv_edge: None,
@@ -1009,6 +1014,7 @@ impl<'a> Socket<'a> {
         self.local_seq_no = TcpSeqNumber::default();
         self.remote_seq_no = TcpSeqNumber::default();
         self.remote_last_seq = TcpSeqNumber::default();
+        self.remote_max_seq = TcpSeqNumber::default();
         self.remote_last_ack = None;
         self.remote_last_win = 0;
         self.remote_adv_edge = None;
@@ -1156,6 +1162,7 @@ impl<'a> Socket<'a> {
         let seq = Self::random_seq_no(cx);
         self.local_seq_no = seq;
         self.remote_last_seq = seq;
+        self.remote_max_seq = seq;
         Ok(())
     }
 
@@ -1491,6 +1498,27 @@ impl<'a> Socket<'a> {
         self.remote_last_seq - self.local_seq_no
     }
 
+    /// Return the sequence number of a segment that occupies no sequence space,
+    /// which is an ACK or an RST.
+    ///
+    /// It is the highest sequence number sent. remote_last_seq is behind that
+    /// number after a retransmission timeout. If the remote has received what is
+    /// then sent again, it takes no segment that is numbered from there, nor the
+    /// acknowledgement in it.
+    ///
+    /// While the socket probes a window that the remote has shut, it is
+    /// remote_last_seq, which is then the first octet that is not acknowledged.
+    /// A remote whose window is shut takes a segment at no other number, and the
+    /// highest sequence number sent can be beyond it: the remote may have taken
+    /// its window back from octets that were sent.
+    fn empty_segment_seq(&self) -> TcpSeqNumber {
+        if self.timer.is_zero_window_probe() {
+            self.remote_last_seq
+        } else {
+            self.remote_max_seq
+        }
+    }
+
     fn cwnd_remaining(&self) -> usize {
         self.congestion_controller
             .inner()
@@ -1575,7 +1603,7 @@ impl<'a> Socket<'a> {
         // [...] an empty acknowledgment segment containing the current send-sequence number
         // and an acknowledgment indicating the next sequence number expected
         // to be received.
-        reply_repr.seq_number = self.remote_last_seq;
+        reply_repr.seq_number = self.empty_segment_seq();
         reply_repr.ack_number = Some(self.remote_seq_no + self.rx_buffer.len());
         self.remote_last_ack = reply_repr.ack_number;
 
@@ -1862,7 +1890,19 @@ impl<'a> Socket<'a> {
                         }
                     }
                     (true, false) => {
-                        if window_start <= segment_start && segment_start < window_end {
+                        // From RFC 9293 (A.2):
+                        // There are cases where the TCP sequence number validation rules
+                        // can prevent ACK fields from being processed.
+                        //
+                        // An ACK at the right edge of the window is such a case. A remote
+                        // that has filled the window numbers its ACKs from the edge,
+                        // which is the highest sequence number that it sent. While an
+                        // octet of what it sent is missing, the window is not empty, and
+                        // the edge is not inside it.
+                        if window_start <= segment_start
+                            && (segment_start < window_end
+                                || (segment_start == window_end && repr.is_empty()))
+                        {
                             true
                         } else {
                             net_debug!("zero-length segment not inside window, will send an ACK.");
@@ -2057,6 +2097,7 @@ impl<'a> Socket<'a> {
                 // space.
                 self.remote_adv_edge = None;
                 self.remote_last_seq = self.local_seq_no;
+                self.remote_max_seq = self.local_seq_no;
                 self.remote_has_sack = repr.sack_permitted;
                 self.remote_win_scale = repr.window_scale;
                 // Remote doesn't support window scaling, don't do it.
@@ -2106,6 +2147,7 @@ impl<'a> Socket<'a> {
                 self.remote_seq_no = repr.seq_number + 1;
                 self.remote_adv_edge = None;
                 self.remote_last_seq = self.local_seq_no + 1;
+                self.remote_max_seq = self.local_seq_no + 1;
                 self.remote_last_ack = Some(repr.seq_number);
                 self.remote_has_sack = repr.sack_permitted;
                 self.remote_win_scale = repr.window_scale;
@@ -2301,6 +2343,9 @@ impl<'a> Socket<'a> {
             // deallocated from the buffer.
             if self.remote_last_seq < self.local_seq_no {
                 self.remote_last_seq = self.local_seq_no
+            }
+            if self.remote_max_seq < self.local_seq_no {
+                self.remote_max_seq = self.local_seq_no
             }
         }
 
@@ -2897,6 +2942,13 @@ impl<'a> Socket<'a> {
             is_keep_alive = false;
         }
 
+        // An ACK or an RST occupies no sequence space, and is numbered as an ACK
+        // reply is. After a retransmission timeout, that is not where the data is
+        // sent again from.
+        if repr.segment_len() == 0 {
+            repr.seq_number = self.empty_segment_seq();
+        }
+
         // Trace a summary of what will be sent.
         if is_keep_alive {
             tcp_trace!("sending a keep-alive");
@@ -2985,9 +3037,14 @@ impl<'a> Socket<'a> {
         // We've sent a packet successfully, so we can update the internal state now.
         // Use max() so a fast-retransmit segment (whose seq_number is local_seq_no, well
         // behind the current frontier) doesn't rewind the tracked "highest sent" sequence.
-        self.remote_last_seq = self
-            .remote_last_seq
-            .max(repr.seq_number + repr.segment_len());
+        // A segment that occupies no sequence space is not numbered from
+        // remote_last_seq, and leaves it where it is.
+        if repr.segment_len() > 0 {
+            self.remote_last_seq = self
+                .remote_last_seq
+                .max(repr.seq_number + repr.segment_len());
+            self.remote_max_seq = self.remote_max_seq.max(self.remote_last_seq);
+        }
         self.remote_last_ack = repr.ack_number;
         self.remote_last_win = repr.window_len;
 
@@ -3346,6 +3403,7 @@ mod test {
             assert_eq!(s1.local_seq_no, s2.local_seq_no, "local_seq_no");
             assert_eq!(s1.remote_seq_no, s2.remote_seq_no, "remote_seq_no");
             assert_eq!(s1.remote_last_seq, s2.remote_last_seq, "remote_last_seq");
+            assert_eq!(s1.remote_max_seq, s2.remote_max_seq, "remote_max_seq");
             assert_eq!(s1.remote_last_ack, s2.remote_last_ack, "remote_last_ack");
             assert_eq!(s1.remote_last_win, s2.remote_last_win, "remote_last_win");
             assert_eq!(s1.remote_win_len, s2.remote_win_len, "remote_win_len");
@@ -3377,6 +3435,7 @@ mod test {
         s.local_seq_no = LOCAL_SEQ;
         s.remote_seq_no = REMOTE_SEQ + 1;
         s.remote_last_seq = LOCAL_SEQ;
+        s.remote_max_seq = LOCAL_SEQ;
         s.remote_win_len = 256;
         s
     }
@@ -3391,6 +3450,7 @@ mod test {
         s.tuple = Some(TUPLE);
         s.local_seq_no = LOCAL_SEQ;
         s.remote_last_seq = LOCAL_SEQ;
+        s.remote_max_seq = LOCAL_SEQ;
         s
     }
 
@@ -3403,6 +3463,7 @@ mod test {
         s.state = State::Established;
         s.local_seq_no = LOCAL_SEQ + 1;
         s.remote_last_seq = LOCAL_SEQ + 1;
+        s.remote_max_seq = LOCAL_SEQ + 1;
         s.remote_last_ack = Some(REMOTE_SEQ + 1);
         s.remote_last_win = s.scaled_window();
         s
@@ -3423,6 +3484,7 @@ mod test {
         s.state = State::FinWait2;
         s.local_seq_no = LOCAL_SEQ + 1 + 1;
         s.remote_last_seq = LOCAL_SEQ + 1 + 1;
+        s.remote_max_seq = LOCAL_SEQ + 1 + 1;
         s
     }
 
@@ -3430,6 +3492,7 @@ mod test {
         let mut s = socket_fin_wait_1();
         s.state = State::Closing;
         s.remote_last_seq = LOCAL_SEQ + 1 + 1;
+        s.remote_max_seq = LOCAL_SEQ + 1 + 1;
         s.remote_seq_no = REMOTE_SEQ + 1 + 1;
         s.timer = Timer::Retransmit {
             expires_at: Instant::from_millis_const(1000),
@@ -5168,6 +5231,7 @@ mod test {
         let local_seq_start = TcpSeqNumber(i32::MAX - 1);
         s.local_seq_no = local_seq_start + 1;
         s.remote_last_seq = local_seq_start + 1;
+        s.remote_max_seq = local_seq_start + 1;
         s.send_slice(b"abc").unwrap();
         recv!(s, time 1000, Ok(TcpRepr {
             seq_number: local_seq_start + 1,
@@ -5721,6 +5785,92 @@ mod test {
         );
     }
 
+    #[test]
+    fn test_established_ack_at_right_edge_of_window() {
+        let mut s = socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            }]
+        );
+        // The remote has filled the window of 64 octets, and its first segment
+        // was lost. It numbers an ACK from the highest sequence number that it
+        // sent, which is the right edge of the window.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 64,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.tx_buffer.len(), 0);
+        assert_eq!(s.remote_seq_no, REMOTE_SEQ + 1);
+    }
+
+    #[test]
+    fn test_established_bad_seq_at_right_edge_of_window() {
+        let mut s = socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            }]
+        );
+        // An RST at the right edge of the window is outside the window.
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Rst,
+                seq_number: REMOTE_SEQ + 1 + 64,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::Established);
+        // So is a FIN, which occupies the sequence number at the edge.
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1 + 64,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 6,
+                ack_number: Some(REMOTE_SEQ + 1),
+                ..RECV_TEMPL
+            })
+        );
+        assert_eq!(s.state, State::Established);
+        // So is an ACK that is numbered beyond the edge.
+        send!(
+            s,
+            time 2000,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 64 + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 6,
+                ack_number: Some(REMOTE_SEQ + 1),
+                ..RECV_TEMPL
+            })
+        );
+        assert_eq!(s.tx_buffer.len(), 6);
+    }
+
     // =========================================================================================//
     // Tests for the FIN-WAIT-1 state.
     // =========================================================================================//
@@ -6196,6 +6346,7 @@ mod test {
         let _ = s.tx_buffer.enqueue_slice(b"x");
         // Mark it as already sent (remote_last_seq is past the data byte and the FIN).
         s.remote_last_seq = LOCAL_SEQ + 1 + 1 + 1; // data(1) + FIN(1)
+        s.remote_max_seq = LOCAL_SEQ + 1 + 1 + 1;
 
         // Remote ACKs just the data byte, not the FIN (partial ACK).
         // ack_number = local_seq_no + 1  =>  ack_len = 1, ack_of_fin = false.
@@ -6919,6 +7070,341 @@ mod test {
         }), exact);
 
         recv_nothing!(s, time 1550);
+    }
+
+    #[test]
+    fn test_ack_reply_after_rto_has_highest_seq() {
+        let mut s = socket_established();
+        s.remote_mss = 6;
+        // The socket and the remote each send a flight, and each receives the
+        // flight of the other. The ACKs of both flights are lost.
+        s.send_slice(b"abcdef012345").unwrap();
+        recv!(
+            s,
+            time 0,
+            Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            })
+        );
+        recv!(
+            s,
+            time 0,
+            Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 6,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"012345"[..],
+                ..RECV_TEMPL
+            })
+        );
+        send!(
+            s,
+            time 0,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"xyz"[..],
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            time 0,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 12,
+                ack_number: Some(REMOTE_SEQ + 1 + 3),
+                window_len: 61,
+                ..RECV_TEMPL
+            }]
+        );
+        // The retransmission timer expires, and the first segment is sent again.
+        recv!(
+            s,
+            time 1000,
+            Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 3),
+                window_len: 61,
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            })
+        );
+        // The remote sends its flight again too. The ACK reply is numbered from
+        // the highest sequence number sent. The remote has both segments, and
+        // would take no segment that is numbered from where the second begins.
+        send!(
+            s,
+            time 1000,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"xyz"[..],
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 12,
+                ack_number: Some(REMOTE_SEQ + 1 + 3),
+                window_len: 61,
+                ..RECV_TEMPL
+            })
+        );
+        // The second segment is sent again from where it begins.
+        recv!(
+            s,
+            time 1000,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 6,
+                ack_number: Some(REMOTE_SEQ + 1 + 3),
+                window_len: 61,
+                payload: &b"012345"[..],
+                ..RECV_TEMPL
+            }]
+        );
+    }
+
+    #[test]
+    fn test_rst_after_rto_has_highest_seq() {
+        let mut s = socket_established();
+        s.remote_mss = 6;
+        s.send_slice(b"abcdef012345").unwrap();
+        recv!(
+            s,
+            time 0,
+            Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            })
+        );
+        recv!(
+            s,
+            time 0,
+            Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 6,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"012345"[..],
+                ..RECV_TEMPL
+            })
+        );
+        // The retransmission timer expires, and the first segment is sent again.
+        recv!(
+            s,
+            time 1000,
+            Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            })
+        );
+        // A remote that has both segments takes an RST only at the sequence
+        // number after them.
+        s.abort();
+        recv!(
+            s,
+            time 1000,
+            [TcpRepr {
+                control: TcpControl::Rst,
+                seq_number: LOCAL_SEQ + 1 + 12,
+                ack_number: Some(REMOTE_SEQ + 1),
+                ..RECV_TEMPL
+            }]
+        );
+    }
+
+    #[test]
+    fn test_highest_seq_sent_begins_with_connection() {
+        // A SYN of the remote arrives before the SYN of the socket has left. The
+        // socket counts its SYN as sent from here on.
+        let mut s = socket_syn_sent();
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::SynReceived);
+        assert_eq!(s.remote_last_seq, LOCAL_SEQ + 1);
+        assert_eq!(s.remote_max_seq, LOCAL_SEQ + 1);
+
+        // A socket that is reset has sent nothing.
+        s.reset();
+        assert_eq!(s.remote_max_seq, TcpSeqNumber::default());
+    }
+
+    #[test]
+    fn test_ack_while_window_is_shut_has_first_unacked_seq() {
+        let mut s = socket_established();
+        s.remote_mss = 6;
+        s.send_slice(b"abcdef012345").unwrap();
+        recv!(
+            s,
+            time 0,
+            Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            })
+        );
+        recv!(
+            s,
+            time 0,
+            Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 6,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"012345"[..],
+                ..RECV_TEMPL
+            })
+        );
+        // The remote takes the first segment, and takes its window back from the
+        // second.
+        send!(
+            s,
+            time 10,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                window_len: 0,
+                ..SEND_TEMPL
+            }
+        );
+        // The retransmission timer expires. The window is shut, so the socket sends
+        // nothing again, and waits to probe the window.
+        recv_nothing!(s, time 1100);
+        assert!(s.timer.is_zero_window_probe());
+        // The remote expects the second segment and has no window, so it takes an
+        // ACK at the number of that segment alone. The highest sequence number
+        // sent is 6 beyond it.
+        send!(
+            s,
+            time 1200,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                window_len: 0,
+                payload: &b"x"[..],
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            time 1200,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 6,
+                ack_number: Some(REMOTE_SEQ + 1 + 1),
+                window_len: 63,
+                ..RECV_TEMPL
+            }]
+        );
+        // It takes an RST at that number alone too.
+        s.abort();
+        recv!(
+            s,
+            time 1200,
+            [TcpRepr {
+                control: TcpControl::Rst,
+                seq_number: LOCAL_SEQ + 1 + 6,
+                ack_number: Some(REMOTE_SEQ + 1 + 1),
+                window_len: 63,
+                ..RECV_TEMPL
+            }]
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "socket-tcp-reno")]
+    fn test_ack_after_rto_has_highest_seq() {
+        let mut s = socket_established_with_buffer_sizes(8192, 64);
+        s.set_congestion_control(CongestionControl::Reno);
+        s.remote_win_len = 65535;
+        s.remote_mss = 1024;
+
+        let data = [b'x'; 2048];
+        s.send_slice(&data[..]).unwrap();
+        recv!(
+            s,
+            time 0,
+            Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &data[..1024],
+                ..RECV_TEMPL
+            })
+        );
+        recv!(
+            s,
+            time 0,
+            Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 1024,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &data[1024..],
+                ..RECV_TEMPL
+            })
+        );
+        // The retransmission timer expires. The congestion window has room
+        // for the first segment alone.
+        recv!(
+            s,
+            time 1000,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &data[..1024],
+                ..RECV_TEMPL
+            }]
+        );
+        // The socket acknowledges what the remote sends then. The ACK is
+        // numbered from the highest sequence number sent.
+        send!(
+            s,
+            time 1000,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                window_len: 65535,
+                payload: &b"xyz"[..],
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            time 1000,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 2048,
+                ack_number: Some(REMOTE_SEQ + 1 + 3),
+                window_len: 61,
+                ..RECV_TEMPL
+            }]
+        );
+        // The ACK did not move the place that data is sent again from.
+        send!(
+            s,
+            time 1010,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 3,
+                ack_number: Some(LOCAL_SEQ + 1 + 1024),
+                window_len: 65535,
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            time 1010,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 1024,
+                ack_number: Some(REMOTE_SEQ + 1 + 3),
+                window_len: 61,
+                payload: &data[1024..],
+                ..RECV_TEMPL
+            }]
+        );
     }
 
     #[test]
