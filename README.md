@@ -133,6 +133,15 @@ thread's answer from it.
   3.8.4). They are on here because smoltcp counts the silence of a peer
   whether or not anything waits to be acknowledged, which the section on
   what the other implementations showed sets out.
+- It takes two segments that the test of RFC 9293 for the sequence
+  number of a segment refuses (section 3.10.7.4). One is an ACK that has
+  no data and is numbered from the end of the receive window. The other
+  is an ACK that has no data, is numbered one below the window and
+  acknowledges something new. Without them, two tunnels that write to
+  each other can each wait for the other until the connection times
+  out, as the section on what the other implementations showed sets
+  out. The RFC says in its appendix A.2 that its test can keep an ACK
+  from being processed.
 - A listener's backlog is 128 connections at most.
 - A tunnel answers a peer from the address that the system chooses for
   the way back. On a machine with several addresses, that may not be the
