@@ -2825,7 +2825,12 @@ impl<'a> Socket<'a> {
                 let effective_mss = local_mss.min(self.remote_mss).saturating_sub(options_len);
 
                 let offset = if self.pending_fast_retransmit {
-                    let size = effective_mss.min(self.tx_buffer.len());
+                    // A fast retransmission sends again the segment that seems to be
+                    // lost. It has octets that were sent before, and no others: an
+                    // octet that was never sent can be beyond the window of the remote.
+                    let size = effective_mss
+                        .min(self.tx_buffer.len())
+                        .min(self.remote_max_seq - self.local_seq_no);
                     repr.seq_number = self.local_seq_no;
                     repr.payload = self.tx_buffer.get_allocated(0, size);
 
@@ -8047,6 +8052,50 @@ mod test {
         assert_eq!(
             s.socket.poll_at(&mut s.cx),
             PollAt::Time(Instant::from_millis(2050))
+        );
+    }
+
+    #[test]
+    fn test_fast_retransmit_has_octets_sent_before() {
+        let mut s = socket_established_with_buffer_sizes(1024, 64);
+        s.remote_win_len = 100;
+        let data = [0x55; 1000];
+        s.send_slice(&data[..]).unwrap();
+        // The window of the remote has room for 100 octets.
+        recv!(
+            s,
+            time 1000,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &data[..100],
+                ..RECV_TEMPL
+            }]
+        );
+        // An ACK of nothing new, and three duplicates of it.
+        for _ in 0..4 {
+            send!(
+                s,
+                time 1050,
+                TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    window_len: 100,
+                    ..SEND_TEMPL
+                }
+            );
+        }
+        // The fast retransmission has the 100 octets again. It has none of the 900
+        // that were not sent, and that the window has no room for.
+        recv!(
+            s,
+            time 1050,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &data[..100],
+                ..RECV_TEMPL
+            }]
         );
     }
 
