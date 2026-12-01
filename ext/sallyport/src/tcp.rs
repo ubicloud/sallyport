@@ -1911,18 +1911,39 @@ mod tests {
         assert!(a.conns.is_empty() && b.conns.is_empty());
     }
 
+    /// Has one end write, while the other reads nothing, until `full`
+    /// says that the socket which takes the stream is full. The end then
+    /// writes `rest` bytes more, which the stack of the writer has still
+    /// to send. Returns how many bytes the end wrote. How many of them
+    /// are still to send does not rest on how much a pair of the system
+    /// holds.
+    fn write_past(
+        a: &mut Stack,
+        b: &mut Stack,
+        writer: &mut UnixStream,
+        full: impl Fn(&Stack, &Stack) -> bool,
+        rest: usize,
+    ) -> usize {
+        let mut at = 0;
+        while !full(a, b) {
+            at = write_from(writer, at, at + 16384);
+            settle(a, b);
+        }
+        let end = at + rest;
+        while at < end {
+            at = write_from(writer, at, end);
+            settle(a, b);
+        }
+        end
+    }
+
     #[test]
     fn a_closed_end_is_not_kept_for_a_peer_that_takes_nothing() {
-        const END: usize = 500 << 10;
         let (mut a, mut b) = (stack(A), stack(B));
         let (mut client, mut server) = connected(&mut a, &mut b);
         // The server reads nothing, so its window shuts with part of this
         // still to send.
-        let mut at = 0;
-        while at < END {
-            at = write_from(&mut client, at, END);
-            settle(&mut a, &mut b);
-        }
+        let end = write_past(&mut a, &mut b, &mut client, |_, b| held(b) == RECV_BUF, 100 << 10);
         drop(client);
         settle(&mut a, &mut b);
         age(&mut a, TCP_TIMEOUT - Duration::from_secs(1));
@@ -1945,22 +1966,17 @@ mod tests {
                 break;
             }
         }
-        assert!(in_socket > 0 && got == in_pair.len() + in_socket && got < END, "{got} bytes arrived");
+        assert!(in_socket > 0 && got == in_pair.len() + in_socket && got < end, "{got} bytes arrived");
         assert!(b.conns.is_empty());
     }
 
     #[test]
     fn the_peer_has_its_time_from_when_it_has_taken_everything() {
-        const END: usize = 500 << 10;
         let (mut a, mut b) = (stack(A), stack(B));
         let (mut client, mut server) = connected(&mut a, &mut b);
         // The server reads nothing yet, so part of this is still to send
         // when Ruby closes its end.
-        let mut at = 0;
-        while at < END {
-            at = write_from(&mut client, at, END);
-            settle(&mut a, &mut b);
-        }
+        let end = write_past(&mut a, &mut b, &mut client, |_, b| held(b) == RECV_BUF, 100 << 10);
         drop(client);
         settle(&mut a, &mut b);
         // The rest takes longer to deliver than the peer is given.
@@ -1974,7 +1990,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(got, END);
+        assert_eq!(got, end);
         assert!(a.conns.len() == 1 && b.conns.len() == 1, "the peer has its time from now");
         age(&mut a, FIN_WAIT);
         settle(&mut a, &mut b);
@@ -2160,17 +2176,12 @@ mod tests {
 
     #[test]
     fn a_fin_waits_for_a_peer_that_ended_first_to_take_the_data() {
-        const END: usize = 500 << 10;
         let (mut a, mut b) = (stack(A), stack(B));
         let (mut client, mut server) = connected(&mut a, &mut b);
         client.shutdown(Shutdown::Write).unwrap();
         // The answer is more than the client holds unread, so its window
         // shuts with part of the answer still to send.
-        let mut at = 0;
-        while at < END {
-            at = write_from(&mut server, at, END);
-            settle(&mut a, &mut b);
-        }
+        let end = write_past(&mut a, &mut b, &mut server, |a, _| held(a) == RECV_BUF, 100 << 10);
         drop(server);
         settle(&mut a, &mut b);
         let s = b.sockets.get::<Socket>(b.conns[0].handle);
@@ -2184,7 +2195,7 @@ mod tests {
             }
             settle(&mut a, &mut b);
         }
-        assert_eq!(got.len(), END);
+        assert_eq!(got.len(), end);
         assert!(got.iter().enumerate().all(|(at, got)| *got == byte(at)));
     }
 

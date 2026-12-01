@@ -309,8 +309,8 @@ impl SockCalls for Sock<'_> {
 
     /// Says whether the peer may still send. It may not once its FIN has
     /// arrived, or once the connection is cut. The FIN is taken only
-    /// after every byte before it: Stack::receive gives smoltcp a FIN
-    /// apart from its data to make that so
+    /// after every byte before it. The copy of smoltcp passes over the
+    /// FIN of a segment that its window cut
     /// (`a_fin_is_not_taken_with_a_segment_that_the_window_cut`).
     fn down_open(&self) -> bool {
         matches!(self.s.state(), tcp::State::Established | tcp::State::FinWait1 | tcp::State::FinWait2)

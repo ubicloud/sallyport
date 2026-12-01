@@ -190,16 +190,11 @@ mod tests {
     /// 7000 that has these flags, options and payload, and checksums
     /// that are right.
     fn packet(version: u8, flags: u8, opts: &[u8], payload: &[u8]) -> Vec<u8> {
-        packet_at(0x0102_0304, version, flags, opts, payload)
-    }
-
-    /// Builds the same packet with a sequence number of its own.
-    fn packet_at(seq: u32, version: u8, flags: u8, opts: &[u8], payload: &[u8]) -> Vec<u8> {
         assert_eq!(opts.len() % 4, 0);
         let mut t = vec![0u8; 20];
         t[0..2].copy_from_slice(&51000u16.to_be_bytes());
         t[2..4].copy_from_slice(&7000u16.to_be_bytes());
-        t[4..8].copy_from_slice(&seq.to_be_bytes());
+        t[4..8].copy_from_slice(&0x0102_0304u32.to_be_bytes());
         t[8..12].copy_from_slice(&0x0a0b_0c0du32.to_be_bytes());
         t[12] = ((20 + opts.len()) as u8 / 4) << 4;
         t[13] = flags;
