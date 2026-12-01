@@ -82,7 +82,12 @@ class TestTunnel < Minitest::Test
   def test_the_thread_of_a_tunnel_takes_no_signal
     key, = keypair
     tunnel(private_key: key, addresses: ["10.9.0.1"])
-    status = Dir["/proc/self/task/*/status"].map { |path| File.read(path) }.find { |text| text.start_with?("Name:\tsallyport\n") }
+    # The thread has every signal blocked from its first instruction,
+    # because it takes the mask of the thread that made it. It has its
+    # name only once it has run, which may be after the tunnel is made.
+    status = eventually do
+      Dir["/proc/self/task/*/status"].map { |path| File.read(path) }.find { |text| text.start_with?("Name:\tsallyport\n") }
+    end
     blocked = status[/^SigBlk:\t(\h+)$/, 1].to_i(16)
     %w[INT TERM HUP USR1 USR2 CHLD ALRM VTALRM PROF PIPE].each do |name|
       assert_equal 1, blocked[Signal.list.fetch(name) - 1], "SIG#{name}"
