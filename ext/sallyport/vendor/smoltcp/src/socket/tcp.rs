@@ -9215,6 +9215,53 @@ mod test {
     }
 
     #[test]
+    fn test_window_of_syn_ends_with_buffer() {
+        // The buffer has a window scale of 2. The window of a SYN is not scaled,
+        // and the socket advertises all that 16 bits hold.
+        let mut s = socket_with_buffer_sizes(64, 131072);
+        s.state = State::Listen;
+        s.listen_endpoint = LISTEN_END;
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_scale: Some(0),
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: LOCAL_SEQ,
+                ack_number: Some(REMOTE_SEQ + 1),
+                max_seg_size: Some(BASE_MSS),
+                window_scale: Some(2),
+                window_len: u16::MAX,
+                ..RECV_TEMPL
+            }]
+        );
+        // remote_last_win has the window of the SYN, and it is shifted by the scale
+        // where it is read. The remote sends more than the buffer holds before the
+        // socket sends another segment, and the socket takes what the buffer holds.
+        let data = vec![0; 60000];
+        for sent in [0, 60000, 120000] {
+            send!(
+                s,
+                TcpRepr {
+                    seq_number: REMOTE_SEQ + 1 + sent,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    payload: &data[..],
+                    ..SEND_TEMPL
+                }
+            );
+        }
+        assert_eq!(s.rx_buffer.len(), 131072);
+    }
+
+    #[test]
     fn test_zero_window_ack_on_window_growth() {
         let mut s = socket_established();
         s.rx_buffer = SocketBuffer::new(vec![0; 6]);
