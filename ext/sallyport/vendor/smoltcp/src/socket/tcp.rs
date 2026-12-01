@@ -1863,6 +1863,21 @@ impl<'a> Socket<'a> {
         };
         let segment_start = repr.seq_number;
         let segment_end = repr.seq_number + repr.payload.len();
+        // From RFC 9293 (3.4):
+        // SEG.LEN = the number of octets occupied by the data in the segment
+        // (counting SYN and FIN)
+        //
+        // The FIN of a segment is the sequence number after its data. If the socket
+        // has all the data of a segment, the FIN can still be new, and is then all
+        // of the segment that is new: the segment is that FIN alone.
+        let segment_start = if repr.control == TcpControl::Fin
+            && segment_start < window_start
+            && segment_end == window_start
+        {
+            window_start
+        } else {
+            segment_start
+        };
 
         // This is true if the segment is an ACK that is numbered one below the
         // window and is processed all the same.
@@ -5818,6 +5833,112 @@ mod test {
                 ..RECV_TEMPL
             })
         );
+    }
+
+    #[test]
+    fn test_established_fin_after_old_data() {
+        let mut s = socket_established();
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 6),
+                window_len: 58,
+                ..RECV_TEMPL
+            }]
+        );
+        // The remote did not get that ACK, and sends the data again with its FIN.
+        // The data is old, and the FIN is new.
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::CloseWait);
+        assert_eq!(s.rx_buffer.len(), 6);
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 6 + 1),
+                window_len: 58,
+                ..RECV_TEMPL
+            }]
+        );
+    }
+
+    #[test]
+    fn test_established_fin_after_old_data_zero_window() {
+        let mut s = socket_established();
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &[0x55; 64][..],
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 64),
+                window_len: 0,
+                ..RECV_TEMPL
+            }]
+        );
+        // The socket takes a FIN alone when its window is shut, and takes this one
+        // in the same way.
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &[0x55; 64][..],
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::CloseWait);
+        assert_eq!(s.rx_buffer.len(), 64);
+    }
+
+    #[test]
+    fn test_close_wait_fin_after_old_data_again() {
+        let mut s = socket_close_wait();
+        // The socket has the FIN of this segment as well as its data. It answers
+        // with an ACK, as it answers any segment that has nothing new.
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1 - 6,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 1),
+                ..RECV_TEMPL
+            })
+        );
+        assert_eq!(s.state, State::CloseWait);
     }
 
     #[test]
