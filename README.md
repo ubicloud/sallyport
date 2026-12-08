@@ -336,6 +336,20 @@ copy in this repository mends a fault where a deviation is named, and
   being processed. The deviation `ack-number` mends both
   (`flights_whose_acks_are_lost_both_ways_are_acknowledged`,
   `peers_that_fill_each_window_take_each_other_s_acks`).
+- The same holds while a socket waits to probe a window that its peer
+  has shut. A peer that scales its window tells of none when it has room
+  for less than the scale counts, which is 8 bytes for a buffer of
+  256 KiB. With `receive-window` it takes the bytes that it told of
+  before. So a socket can have sent a few bytes that its peer took,
+  beyond the window that it knows of. If the ACK of them is lost, its
+  timer runs out, and it waits to probe the window. If it numbers an ACK
+  from the byte of its probe, the ACK is below what the peer waits for.
+  Two sockets that are each in that state stop, as above.
+  `ack-number` numbers an ACK from the highest sequence number sent
+  there too, unless that is beyond the window by as much as the scale
+  counts. A peer has then taken its window back, and takes an ACK at no
+  number but that of the first byte which it has not acknowledged
+  (`bytes_past_a_window_that_its_unit_shut_are_acknowledged`).
 - A fast retransmission is a whole segment from the first byte that is
   not acknowledged, whatever was sent before and whatever window the
   peer has. When less than a segment was in flight, it sends bytes for

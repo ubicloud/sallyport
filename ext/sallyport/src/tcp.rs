@@ -1739,6 +1739,67 @@ mod tests {
         read_whole(&mut a, &mut b, &mut client, end_s);
     }
 
+    #[test]
+    fn bytes_past_a_window_that_its_unit_shut_are_acknowledged() {
+        // Each socket lacks this much to be full. It is a multiple of the
+        // 8 bytes that the window counts in, so each end knows of all of it.
+        const ROOM: usize = 1000;
+        // The last write of each end is fewer bytes than the window counts in.
+        const LAST: usize = 3;
+        let (mut a, mut b) = (stack(A), stack(B));
+        let (mut client, mut server) = connected(&mut a, &mut b);
+        let (end_c, end_s) = fill_but_for(&mut a, &mut b, &mut client, &mut server, ROOM);
+        // Each end writes twice, and each write leaves as a segment.
+        assert_eq!(write_from(&mut client, end_c - ROOM, end_c - LAST), end_c - LAST);
+        assert_eq!(write_from(&mut server, end_s - ROOM, end_s - LAST), end_s - LAST);
+        a.turn();
+        b.turn();
+        let (first_a, first_b) = (a.transmit().unwrap(), b.transmit().unwrap());
+        assert_eq!(write_from(&mut client, end_c - LAST, end_c), end_c);
+        assert_eq!(write_from(&mut server, end_s - LAST, end_s), end_s);
+        a.turn();
+        b.turn();
+        let (last_a, last_b) = (a.transmit().unwrap(), b.transmit().unwrap());
+        assert_eq!((last_a.len(), last_b.len()), (40 + LAST, 40 + LAST));
+        // Each socket takes the first segment, and has room for 3 bytes
+        // then. That is less than the window counts in, so its ACK tells
+        // of a window that is shut.
+        b.receive(first_a);
+        a.receive(first_b);
+        a.turn();
+        b.turn();
+        let (ack_a, ack_b) = (a.transmit().unwrap(), b.transmit().unwrap());
+        assert_eq!((&ack_a[34..36], &ack_b[34..36]), (&[0, 0][..], &[0, 0][..]));
+        // Each socket takes the last segment all the same, because it told
+        // of a window with those 3 bytes before. Its ACK of them is lost.
+        b.receive(last_a);
+        a.receive(last_b);
+        a.turn();
+        b.turn();
+        assert_eq!((held(&a), held(&b)), (RECV_BUF, RECV_BUF));
+        while a.transmit().is_some() || b.transmit().is_some() {}
+        // Each end learns that the other has all but 3 bytes, and that its
+        // window is shut.
+        b.receive(ack_a);
+        a.receive(ack_b);
+        a.turn();
+        b.turn();
+        assert_eq!((unacknowledged(&a), unacknowledged(&b)), (LAST, LAST));
+        // When its timer runs out, each end sends nothing again, because
+        // the window is shut, and probes the window with a byte. The other
+        // has that byte, and answers with an ACK. Were the ACK numbered
+        // from the byte of the probe, which is where smoltcp as its project
+        // has it numbers an ACK after a timeout, the other end would not
+        // take it: it has taken 3 bytes from there on, and takes no ACK
+        // that is numbered below them by more than one. Neither would
+        // learn what the other has. The copy numbers the ACK from the
+        // highest sequence number that it has sent, unless that is beyond
+        // the window by as much as the window counts in.
+        until_acknowledged(&mut a, &mut b);
+        read_whole(&mut a, &mut b, &mut server, end_c);
+        read_whole(&mut a, &mut b, &mut client, end_s);
+    }
+
     /// Returns the Internet checksum of some bytes.
     fn checksum(bytes: &[u8]) -> u16 {
         let word = |pair: &[u8]| u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]));
