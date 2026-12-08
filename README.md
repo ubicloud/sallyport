@@ -375,6 +375,23 @@ copy in this repository mends a fault where a deviation is named, and
   `ack-below-window` mends this: a socket processes such a segment if
   the segment acknowledges something new
   (`window_probes_that_cross_are_acknowledged`).
+- The timer of a window probe stays set when the peer acknowledges the
+  last byte and keeps its window shut. A peer does so when it takes the
+  byte of a probe, and it can have room for a byte while it tells of no
+  window. The socket then has nothing to probe with. It sends probes
+  that have no byte, which the peer does not answer, and it sends no
+  keep-alive while that timer is set. So it hears nothing from a peer
+  that is there, and its timeout resets the connection. A probe can also
+  carry the FIN with the last byte. In FIN-WAIT-2 a timer of the probe
+  that has run out is not set again. The socket then sends an ACK at
+  every dispatch, and `Interface::poll` does not return. A peer can stop
+  a program that way. The deviation `probe-timer` mends this: the timer
+  stops when the socket has nothing left to send
+  (`an_end_whose_last_byte_probed_a_shut_window_hears_its_peer`, and
+  `test_zero_window_probe_exit_on_fin` among the tests of the copy). The
+  tunnel also ends a stream only when its bytes are acknowledged, so its
+  FIN is on no probe
+  (`a_fin_does_not_ride_on_the_probe_of_a_shut_window`).
 - A socket's timeout counts the time since the peer's last packet,
   whether or not anything waits to be acknowledged. The documentation of
   `set_timeout` says that a connection does not time out while its
@@ -390,11 +407,6 @@ copy in this repository mends a fault where a deviation is named, and
 - When TIME-WAIT is over, the socket is cleared, and with it the bytes
   that the program has not yet read
   (`what_ruby_has_not_read_outlasts_time_wait`).
-- A probe of a shut window can carry the FIN with the last byte. If the
-  peer takes that and keeps its window shut, the timer of the probe stays
-  set with nothing to send. The socket then sends an ACK at every
-  dispatch, and `Interface::poll` does not return. A peer can stop a
-  program that way (`a_fin_does_not_ride_on_the_probe_of_a_shut_window`).
 - In LAST-ACK the socket answers an ACK that acknowledges nothing new
   with a challenge ACK, and does not take the window that the ACK carries.
   So it learns that a window which had shut is open again only from its

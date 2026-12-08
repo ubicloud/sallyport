@@ -1800,6 +1800,52 @@ mod tests {
         read_whole(&mut a, &mut b, &mut client, end_s);
     }
 
+    #[test]
+    fn an_end_whose_last_byte_probed_a_shut_window_hears_its_peer() {
+        // When the client writes for the last time, the socket that takes
+        // its bytes has room for this much, which is three whole segments.
+        // The window counts 8 bytes, so the socket tells of 4 bytes less,
+        // and the client keeps the last 4 bytes of its stream.
+        const ROOM: usize = 4140;
+        let (mut a, mut b) = (stack(A), stack(B));
+        let (mut client, _server) = connected(&mut a, &mut b);
+        let mut at = 0;
+        while held(&b) == 0 {
+            at = write_from(&mut client, at, at + 16384);
+            settle(&mut a, &mut b);
+        }
+        let end = at - held(&b) + RECV_BUF;
+        while at < end - ROOM {
+            at = write_from(&mut client, at, end - ROOM);
+            settle(&mut a, &mut b);
+        }
+        assert_eq!(held(&b), RECV_BUF - ROOM);
+        assert_eq!(write_from(&mut client, at, end), end);
+        settle(&mut a, &mut b);
+        assert_eq!((unacknowledged(&a), held(&b)), (4, RECV_BUF - 4));
+        // The window is shut, so the client's socket probes it with a byte
+        // at a time. The server's socket has the room and takes each byte.
+        until_acknowledged(&mut a, &mut b);
+        assert_eq!(held(&b), RECV_BUF);
+        // The server reads nothing, so its window stays shut, and neither
+        // end has anything to send for longer than the timeout of a
+        // socket. smoltcp as its project has it leaves the timer of the
+        // probe running when the last byte is acknowledged. The client's
+        // socket then sends probes that have no byte, and no keep-alive.
+        // A socket does not answer such a probe. So the client's socket
+        // hears nothing for the time of its timeout, and resets a peer
+        // that is there. The copy stops the timer, and the socket asks
+        // its peer to answer as any quiet socket does.
+        for _ in 0..TCP_TIMEOUT.as_secs() / 30 + 2 {
+            age(&mut a, Duration::from_secs(30));
+            age(&mut b, Duration::from_secs(30));
+            settle(&mut a, &mut b);
+        }
+        assert_eq!((a.conns.len(), b.conns.len()), (1, 1));
+        let state = |stack: &Stack| stack.sockets.get::<Socket>(stack.conns[0].handle).state();
+        assert_eq!((state(&a), state(&b)), (tcp::State::Established, tcp::State::Established));
+    }
+
     /// Returns the Internet checksum of some bytes.
     fn checksum(bytes: &[u8]) -> u16 {
         let word = |pair: &[u8]| u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]));
