@@ -2433,7 +2433,14 @@ impl<'a> Socket<'a> {
             tcp_trace!("starting zero-window-probe timer for t+{}", delay);
             self.timer.set_for_zero_window_probe(cx.now(), delay);
         }
-        if self.remote_win_len != 0 && self.timer.is_zero_window_probe() {
+        // The timer stops when the window opens. It stops too when the remote
+        // has acknowledged the last octet, which may be the octet of a probe:
+        // nothing is left to probe the window for. A probe has no octet then,
+        // the remote does not answer it, and no keep-alive is sent while the
+        // timer runs.
+        if (self.remote_win_len != 0 || self.tx_buffer.is_empty())
+            && self.timer.is_zero_window_probe()
+        {
             tcp_trace!("stopping zero-window-probe timer");
             self.timer.set_for_idle(cx.now(), self.keep_alive);
         }
@@ -9983,6 +9990,117 @@ mod test {
                 ..RECV_TEMPL
             }]
         );
+    }
+
+    #[test]
+    fn test_zero_window_probe_exit_on_last_octet() {
+        let mut s = socket_established();
+        s.set_keep_alive(Some(Duration::from_millis(5000)));
+
+        s.send_slice(b"a").unwrap();
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                window_len: 0,
+                ..SEND_TEMPL
+            }
+        );
+        assert!(s.timer.is_zero_window_probe());
+
+        recv!(
+            s,
+            time 1000,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"a"[..],
+                ..RECV_TEMPL
+            }]
+        );
+
+        // The remote takes the octet of the probe, which is the last that the
+        // socket has, and its window stays shut.
+        send!(
+            s,
+            time 1010,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 2),
+                window_len: 0,
+                ..SEND_TEMPL
+            }
+        );
+        assert!(s.timer.is_idle());
+
+        // The socket sends no probe that has no octet. It sends a keep-alive
+        // when one is due, which the remote answers.
+        recv_nothing!(s, time 6000);
+        recv!(
+            s,
+            time 6010,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"\x00"[..],
+                ..RECV_TEMPL
+            }]
+        );
+
+        // It probes the window again for an octet that it is given later.
+        s.send_slice(b"b").unwrap();
+        assert!(s.timer.is_zero_window_probe());
+    }
+
+    #[test]
+    fn test_zero_window_probe_exit_on_fin() {
+        let mut s = socket_established();
+
+        s.send_slice(b"a").unwrap();
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                window_len: 0,
+                ..SEND_TEMPL
+            }
+        );
+        assert!(s.timer.is_zero_window_probe());
+        s.close();
+
+        // The probe has the last octet, and the FIN follows it.
+        recv!(
+            s,
+            time 1000,
+            [TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"a"[..],
+                ..RECV_TEMPL
+            }]
+        );
+
+        // The remote takes both, and its window stays shut.
+        send!(
+            s,
+            time 1010,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 1 + 1),
+                window_len: 0,
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::FinWait2);
+        assert!(s.timer.is_idle());
+
+        // In FIN-WAIT-2 a timer of the probe that has expired is never set
+        // again, and the socket would send an ACK at every dispatch.
+        recv_nothing!(s, time 3000);
+        recv_nothing!(s, time 3001);
     }
 
     #[test]
