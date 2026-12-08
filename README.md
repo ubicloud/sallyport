@@ -227,6 +227,31 @@ act between any two system calls that the library makes on the pair.
 `listen` stands in the same way on `ctl`, which is what the library takes
 for granted of a listener's socket pair.
 
+A fourth model, `ack`, is of smoltcp and not of this library. `sock`
+takes for granted that a peer which is there acknowledges what it is
+sent. `ack` is of two sockets of the copy of smoltcp, at the two ends of
+one connection, and of a path between them that may lose segments. It
+says which segments a socket sends and which it takes, how it numbers a
+segment that has no data, and what its timers do. TLC checks that each
+octet which the peer told of a window for is acknowledged in the end:
+with a window that its scale rounds, with window probes that cross, with
+losses, and with a segment that brings again what the peer has. The
+model found two of the faults that the next section lists, which the
+deviations `ack-number` and `probe-timer` mend. A variant of it that has
+a fault is the copy without one deviation, or without a part of one, and
+TLC finds the fault in each. The deviations are those two,
+`ack-below-window` and `fast-retransmit`.
+
+The lines of `ack` that say what a socket does are in the copy, beside
+the functions of smoltcp that they describe. They were written from that
+code, and no test holds the code to them as `rake conform` holds `carry`
+to `conn`. A test of two stacks shows each fault that TLC found. The
+model begins when the handshake is over, with one end that made the
+connection and one that took it. It has no FIN, no reset, no keep-alive
+and no timeout. Its path keeps the order of the segments. Its numbers
+are small: at the most three octets each way, a buffer of four octets,
+and two lost segments.
+
 The code is held to `conn` as the kernel is held to `pair`. `carry` is
 the function that moves the bytes of an open connection and decides how
 the connection ends. It makes a pass in four steps, and the model has
@@ -349,7 +374,8 @@ copy in this repository mends a fault where a deviation is named, and
   there too, unless that is beyond the window by as much as the scale
   counts. A peer has then taken its window back, and takes an ACK at no
   number but that of the first byte which it has not acknowledged
-  (`bytes_past_a_window_that_its_unit_shut_are_acknowledged`).
+  (`bytes_past_a_window_that_its_unit_shut_are_acknowledged`). The model
+  `ack` found this.
 - A fast retransmission is a whole segment from the first byte that is
   not acknowledged, whatever was sent before and whatever window the
   peer has. When less than a segment was in flight, it sends bytes for
@@ -391,7 +417,8 @@ copy in this repository mends a fault where a deviation is named, and
   `test_zero_window_probe_exit_on_fin` among the tests of the copy). The
   tunnel also ends a stream only when its bytes are acknowledged, so its
   FIN is on no probe
-  (`a_fin_does_not_ride_on_the_probe_of_a_shut_window`).
+  (`a_fin_does_not_ride_on_the_probe_of_a_shut_window`). The model `ack`
+  found the case that has no FIN.
 - A socket's timeout counts the time since the peer's last packet,
   whether or not anything waits to be acknowledged. The documentation of
   `set_timeout` says that a connection does not time out while its
