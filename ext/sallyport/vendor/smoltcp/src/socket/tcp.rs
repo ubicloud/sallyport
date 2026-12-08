@@ -1506,13 +1506,21 @@ impl<'a> Socket<'a> {
     /// then sent again, it takes no segment that is numbered from there, nor the
     /// acknowledgement in it.
     ///
-    /// While the socket probes a window that the remote has shut, it is
-    /// remote_last_seq, which is then the first octet that is not acknowledged.
-    /// A remote whose window is shut takes a segment at no other number, and the
-    /// highest sequence number sent can be beyond it: the remote may have taken
-    /// its window back from octets that were sent.
+    /// While the socket probes a window that the remote has shut, the highest
+    /// sequence number sent can be beyond that window. remote_last_seq is then
+    /// the first octet that is not acknowledged.
+    ///
+    /// A remote that scales its window tells of it in units, and so hides up to
+    /// one octet less than a unit. It takes the octets that it hid (RFC 7323,
+    /// 2.4), and then takes a segment at no number but the one after them. So
+    /// the number stays the highest sent while that is less than a unit beyond.
+    ///
+    /// A remote can also take its window back. If it does so from a unit or
+    /// more, it has not taken those octets, and it takes a segment at no
+    /// number but remote_last_seq.
     fn empty_segment_seq(&self) -> TcpSeqNumber {
-        if self.timer.is_zero_window_probe() {
+        let unit = 1 << self.remote_win_scale.unwrap_or(0);
+        if self.timer.is_zero_window_probe() && self.remote_max_seq - self.remote_last_seq >= unit {
             self.remote_last_seq
         } else {
             self.remote_max_seq
@@ -7472,6 +7480,81 @@ mod test {
                 ..RECV_TEMPL
             }]
         );
+    }
+
+    #[test]
+    fn test_ack_while_unit_of_window_hides_octets_has_highest_seq() {
+        // The remote tells of its window in units of 8 octets. It acknowledges 8
+        // octets of the socket, and the socket has sent some octets beyond them.
+        for (beyond, hidden) in [(7, true), (8, false)] {
+            let mut s = socket_established();
+            s.set_nagle_enabled(false);
+            s.remote_mss = 8;
+            s.remote_win_scale = Some(3);
+            s.send_slice(&b"abcdefgh01234567"[..8 + beyond]).unwrap();
+            recv!(
+                s,
+                time 0,
+                Ok(TcpRepr {
+                    seq_number: LOCAL_SEQ + 1,
+                    ack_number: Some(REMOTE_SEQ + 1),
+                    payload: &b"abcdefgh"[..],
+                    ..RECV_TEMPL
+                })
+            );
+            recv!(
+                s,
+                time 0,
+                Ok(TcpRepr {
+                    seq_number: LOCAL_SEQ + 1 + 8,
+                    ack_number: Some(REMOTE_SEQ + 1),
+                    payload: &b"01234567"[..beyond],
+                    ..RECV_TEMPL
+                })
+            );
+            // The remote takes the first segment, and tells of a window that is
+            // shut.
+            send!(
+                s,
+                time 10,
+                TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(LOCAL_SEQ + 1 + 8),
+                    window_len: 0,
+                    ..SEND_TEMPL
+                }
+            );
+            // The retransmission timer expires, and the socket waits to probe the
+            // window.
+            recv_nothing!(s, time 1100);
+            assert!(s.timer.is_zero_window_probe());
+            // A remote with room for 7 octets tells of none, because that is less
+            // than a unit. It has taken the 7 octets, and takes an ACK at the
+            // number after them alone. If 8 octets were sent where the remote
+            // now tells of none, it has taken its window back, and has not
+            // taken those octets.
+            send!(
+                s,
+                time 1200,
+                TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(LOCAL_SEQ + 1 + 8),
+                    window_len: 0,
+                    payload: &b"x"[..],
+                    ..SEND_TEMPL
+                }
+            );
+            recv!(
+                s,
+                time 1200,
+                [TcpRepr {
+                    seq_number: LOCAL_SEQ + 1 + 8 + if hidden { beyond } else { 0 },
+                    ack_number: Some(REMOTE_SEQ + 1 + 1),
+                    window_len: 63,
+                    ..RECV_TEMPL
+                }]
+            );
+        }
     }
 
     #[test]
