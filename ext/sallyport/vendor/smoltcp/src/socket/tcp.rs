@@ -815,7 +815,9 @@ impl<'a> Socket<'a> {
     }
 
     // TLA-ack> \* scaled_window. The buffer has room for Free octets, and the socket tells
-    // TLA-ack> \* of as many of them as its units count.
+    // TLA-ack> \* of as many of them as its units count. The code counts an octet when
+    // TLA-ack> \* the socket takes it. An octet that the socket holds is in that room, and
+    // TLA-ack> \* the window stays as wide.
     // TLA-ack> Free(k) == Room - (k.rcv - k.read)
     // TLA-ack> Tells(k) == (Free(k) \div Unit) * Unit
     /// Return the current window field value, including scaling according to RFC 1323.
@@ -1798,31 +1800,46 @@ impl<'a> Socket<'a> {
     // TLA-ack>       two == IF shut /\ (one = "idle" \/ news) THEN "probe" ELSE one
     // TLA-ack>       done == g.win # 0 \/ (g.ack = Data /\ Fault # "probes on")
     // TLA-ack>   IN IF two = "probe" /\ done THEN "idle" ELSE two
-    // TLA-ack> \* The octets that the socket takes of a segment. It takes them in order,
-    // TLA-ack> \* and as far as the window goes. Only the fault "sends anew" has a
-    // TLA-ack> \* segment go further.
-    // TLA-ack> Taken(k, g) ==
-    // TLA-ack>   IF g.len > 0 /\ g.seq <= k.rcv THEN Min(g.seq + g.len, Edge(k)) - k.rcv ELSE 0
+    // TLA-ack> \* The code trims a segment to the window. Part is the octets of a segment
+    // TLA-ack> \* that are in the window. Only the fault "sends anew" has a segment go
+    // TLA-ack> \* further than the window.
+    // TLA-ack> Part(k, g) == {n \in k.rcv..Edge(k) : n >= g.seq /\ n < g.seq + g.len /\ n < Edge(k)}
+    // TLA-ack> \* The first octet from n that the socket does not hold. The buffer has
+    // TLA-ack> \* room for Room octets, so that octet is no further than Room from n.
+    // TLA-ack> Past(k, n) == CHOOSE m \in n..(n + Room) : m \notin k.held /\ \A i \in n..m : i = m \/ i \in k.held
+    // TLA-ack> \* The socket takes octets in order. Of a segment it takes the octets from
+    // TLA-ack> \* rcv on, as far as the window goes. It then takes the octets that it
+    // TLA-ack> \* holds from there on. Top is the octet that it expects after the segment.
+    // TLA-ack> Top(k, g) ==
+    // TLA-ack>   IF g.len > 0 /\ g.seq <= k.rcv THEN Past(k, Min(g.seq + g.len, Edge(k))) ELSE k.rcv
     // TLA-ack> \* The socket after a segment that it processes. fast says that the segment
-    // TLA-ack> \* is the third duplicate ACK.
+    // TLA-ack> \* is the third duplicate ACK. The assembler adds the octets of the segment
+    // TLA-ack> \* to the octets that the socket holds. The socket takes the octets before
+    // TLA-ack> \* Top, and holds the rest.
     // TLA-ack> Heard(k, g, fast) ==
     // TLA-ack>   [k EXCEPT !.una = g.ack, !.nxt = Max(@, g.ack), !.max = Max(@, g.ack),
     // TLA-ack>             !.win = g.win, !.dup = IF Again(k, g) THEN @ \/ fast ELSE FALSE,
     // TLA-ack>             !.timer = After(k, g, IF fast THEN "fast" ELSE @),
-    // TLA-ack>             !.rcv = @ + Taken(k, g), !.owes = @ \/ Taken(k, g) > 0]
+    // TLA-ack>             !.rcv = Top(k, g), !.held = (@ \cup Part(k, g)) \ (k.rcv..Top(k, g)),
+    // TLA-ack>             !.owes = @ \/ Top(k, g) > k.rcv]
     // TLA-ack> \* A segment that is not in the window is answered and not processed: at
-    // TLA-ack> \* once if it has data, and else with a challenge ACK. A segment that is
-    // TLA-ack> \* processed is answered at once if its data is out of order. The ACK of
-    // TLA-ack> \* data that is in order waits for dispatch. An ACK gets no answer, but
-    // TLA-ack> \* one that is numbered below the window gets a challenge ACK.
+    // TLA-ack> \* once if it has data, and else with a challenge ACK. The data of a
+    // TLA-ack> \* segment that is processed is answered at once if the socket held octets
+    // TLA-ack> \* before it, or holds octets after it. So the socket answers at once data
+    // TLA-ack> \* that comes out of order, and data that fills a gap. The answer
+    // TLA-ack> \* acknowledges what the socket has taken by then, and the socket owes
+    // TLA-ack> \* nothing after it. The ACK of any other data waits for dispatch. An ACK
+    // TLA-ack> \* gets no answer, but one that is numbered below the window gets a
+    // TLA-ack> \* challenge ACK. A set binds h, the socket after the segment. TLC then
+    // TLA-ack> \* computes h once for each value of fast.
     // TLA-ack> Takes(k, g) ==
     // TLA-ack>   IF ~Inside(k, g) /\ ~Below(k, g)
     // TLA-ack>   THEN IF g.len > 0 THEN {Replies(k)} ELSE Challenges(k)
-    // TLA-ack>   ELSE UNION {LET h == Heard(k, g, fast)
-    // TLA-ack>               IN IF g.len > 0 /\ Taken(k, g) = 0 THEN {Replies(h)}
-    // TLA-ack>                  ELSE IF ~Inside(k, g) THEN Challenges(h)
-    // TLA-ack>                  ELSE {Quiet(h)}
-    // TLA-ack>               : fast \in IF Again(k, g) /\ ~k.dup THEN {FALSE, TRUE} ELSE {FALSE}}
+    // TLA-ack>   ELSE UNION {IF g.len > 0 /\ (k.held # {} \/ h.held # {}) THEN {Replies(h)}
+    // TLA-ack>               ELSE IF ~Inside(k, g) THEN Challenges(h)
+    // TLA-ack>               ELSE {Quiet(h)}
+    // TLA-ack>               : h \in {Heard(k, g, fast) :
+    // TLA-ack>                        fast \in IF Again(k, g) /\ ~k.dup THEN {FALSE, TRUE} ELSE {FALSE}}}
     pub(crate) fn process(
         &mut self,
         cx: &mut Context,

@@ -122,9 +122,10 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@0> \* it numbers a segment that has no data, and what its timers do. It
 // TLA-ack@0> \* begins when the handshake is over: end "a" made the connection, and
 // TLA-ack@0> \* end "b" took it. It has no FIN, no reset, no keep-alive and no
-// TLA-ack@0> \* timeout, and the path keeps the order of what it carries. A socket of
-// TLA-ack@0> \* the model keeps no data that came out of order: it answers the
-// TLA-ack@0> \* segment, and the remote sends the data again.
+// TLA-ack@0> \* timeout, and the path keeps the order of what it carries. The path can
+// TLA-ack@0> \* lose a segment, and the data of a later segment then comes out of
+// TLA-ack@0> \* order. A socket holds such data, and takes it when it has the octets
+// TLA-ack@0> \* before it.
 // TLA-ack@0> EXTENDS Naturals, Sequences
 // TLA-ack@0> CONSTANTS Data,    \* the octets that each end has to send
 // TLA-ack@0>           Room,    \* the octets that a receive buffer holds, as RECV_BUF says
@@ -132,13 +133,18 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@0>           Mss,     \* the octets that a segment holds at the most
 // TLA-ack@0>           Haste,   \* a timer expires only while fewer segments than this are on their way
 // TLA-ack@0>           Losses,  \* the segments that the path may lose
-// TLA-ack@0>           Reads,   \* the ends whose program reads what its socket holds
+// TLA-ack@0>           Reads,   \* the ends whose program reads what its socket has taken
 // TLA-ack@0>           Fault    \* the fault that a variant puts in, or "none"
 // TLA-ack@0> VARIABLE s
 // TLA-ack@0> \* RECV_BUF is a whole number of units, and so is Room. The window scale
 // TLA-ack@0> \* is a count of bits, 14 at the most, so a unit is a power of two.
 // TLA-ack@0> ASSUME Room % Unit = 0
 // TLA-ack@0> ASSUME \E n \in 0..14 : Unit = 2^n
+// TLA-ack@0> \* The assembler of the code holds four ranges of octets at the most. If a
+// TLA-ack@0> \* segment makes a fifth range, the code drops its data and sends no
+// TLA-ack@0> \* answer. A buffer of Room octets has room for Room \div 2 ranges beyond
+// TLA-ack@0> \* rcv at the most. So no segment of the model makes a fifth range.
+// TLA-ack@0> ASSUME Room \div 2 <= 4
 // TLA-ack@0> \* A socket is a record with these fields. A sequence number counts the
 // TLA-ack@0> \* octets of a stream from 0. A name in brackets is that of the copy. The
 // TLA-ack@0> \* octet of a probe counts as sent only when the remote has acknowledged
@@ -155,7 +161,10 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@0> \*          window probe runs)
 // TLA-ack@0> \*   dup    a duplicate ACK has brought a fast retransmission, and the
 // TLA-ack@0> \*          socket has processed nothing but duplicate ACKs since
-// TLA-ack@0> \*   rcv    the socket expects this octet next
+// TLA-ack@0> \*   rcv    the socket expects this octet next, and has taken each octet
+// TLA-ack@0> \*          before it
+// TLA-ack@0> \*   held   the socket holds these octets, which came out of order. Each
+// TLA-ack@0> \*          is beyond rcv (assembler)
 // TLA-ack@0> \*   read   the program has read this many octets
 // TLA-ack@0> \*   owes   the socket has taken octets since its last segment that was
 // TLA-ack@0> \*          no probe
@@ -186,7 +195,7 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@0> New(e) ==
 // TLA-ack@0>   LET made == e = "a"
 // TLA-ack@0>   IN [una |-> 0, nxt |-> 0, max |-> 0, win |-> IF made THEN Syn ELSE Room, timer |-> "idle",
-// TLA-ack@0>       dup |-> FALSE, rcv |-> 0, read |-> 0, owes |-> FALSE, hush |-> FALSE,
+// TLA-ack@0>       dup |-> FALSE, rcv |-> 0, held |-> {}, read |-> 0, owes |-> FALSE, hush |-> FALSE,
 // TLA-ack@0>       told |-> IF made THEN Room ELSE Syn * Unit, far |-> IF made THEN Room ELSE Syn]
 // TLA-ack@0> \* The state is the two sockets, the segments that are on their way from
 // TLA-ack@0> \* each end, and how many the path has lost.
@@ -220,7 +229,7 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90> Deliver(e) ==
 // TLA-ack@90>   LET o == Other(e)
 // TLA-ack@90>   IN s.way[o] # <<>> /\ s' \in Does([s EXCEPT !.way[o] = Tail(@)], e, Takes(s.sock[e], Head(s.way[o])))
-// TLA-ack@90> \* The program of an end in Reads takes all that its socket holds.
+// TLA-ack@90> \* The program of an end in Reads reads all that its socket has taken.
 // TLA-ack@90> Read(e) == LET k == s.sock[e]
 // TLA-ack@90>            IN e \in Reads /\ k.rcv > k.read /\ s' = [s EXCEPT !.sock[e].read = k.rcv]
 // TLA-ack@90> Next == \E e \in Ends : Dispatch(e) \/ Timer(e) \/ Tick(e) \/ Deliver(e) \/ Read(e)
@@ -234,15 +243,18 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90> \* The numbers of a socket are in order, and it has sent no octet that it
 // TLA-ack@90> \* does not have. The remote has taken what the socket knows to be
 // TLA-ack@90> \* acknowledged. A socket has taken no octet beyond every window that it
-// TLA-ack@90> \* told of, and its buffer has room for each octet of such a window. No
-// TLA-ack@90> \* ACK on the path is older than one that has arrived, and none is of an
-// TLA-ack@90> \* octet that the remote does not have.
+// TLA-ack@90> \* told of, and its buffer has room for each octet of such a window. A
+// TLA-ack@90> \* socket holds only octets that are beyond the one that it expects, that
+// TLA-ack@90> \* its buffer has room for, and that the remote has sent. No ACK on the
+// TLA-ack@90> \* path is older than one that has arrived, and none is of an octet that
+// TLA-ack@90> \* the remote does not have.
 // TLA-ack@90> Sound == \A e \in Ends :
 // TLA-ack@90>   LET k == s.sock[e]
 // TLA-ack@90>       o == s.sock[Other(e)]
 // TLA-ack@90>   IN /\ k.una <= k.nxt /\ k.nxt <= k.max /\ k.max <= Data
 // TLA-ack@90>      /\ k.una <= o.rcv
 // TLA-ack@90>      /\ k.read <= k.rcv /\ k.rcv <= k.far /\ k.far <= k.read + Room
+// TLA-ack@90>      /\ \A n \in k.held : n > k.rcv /\ n < k.read + Room /\ n < o.max
 // TLA-ack@90>      /\ \A i \in 1..Len(s.way[e]) : s.way[e][i].ack >= o.una /\ s.way[e][i].ack <= Data
 // TLA-ack@90> \* An ACK that a socket would send now is numbered no more than one below
 // TLA-ack@90> \* the octet that the remote expects. The remote processes no ACK that is
@@ -332,6 +344,15 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack.cfg/segments> Mss = 3
 // TLA-ack.cfg/segments> Losses = 1
 //
+// The path may lose two segments, so that a socket holds octets that came
+// out of order. A segment then also brings octets that the socket holds
+// already, or octets that end before those. The buffer has three octets,
+// which keeps the states few:
+//
+// TLA-ack.cfg/held> Room = 3
+// TLA-ack.cfg/held> Unit = 1
+// TLA-ack.cfg/held> Losses = 2
+//
 // Each of these variants is the copy without a deviation, or without a
 // part of one, and the model finds the fault in each. A retransmission
 // timeout moves back the number of an ACK that has no data, and the path
@@ -382,12 +403,13 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 //
 // TLA-ack.cfg/probes-on!Timed> Fault = "probes on"
 //
-// The variants above are small, so that a laptop checks them in a minute
-// or two, and each is there for one thing that the configuration lacks.
+// The variants above are small, so that a laptop checks them in a few
+// minutes, and each is there for one thing that the configuration lacks.
 // A large variant has several of those things at once, and TLC finds
-// between two and five million states in each. More haste, more losses
-// and longer segments take no step away: a timer may still wait, the
-// path may still lose nothing, and a segment may still be short.
+// between one and a half and four million states in each. More haste,
+// more losses and longer segments take no step away: a timer may still
+// wait, the path may still lose nothing, and a segment may still be
+// short.
 //
 // A unit is the whole buffer, as in the configuration. A timer expires
 // while a segment is on its way, the path may lose a segment, and a

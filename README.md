@@ -236,12 +236,13 @@ says which segments a socket sends and which it takes, how it numbers a
 segment that has no data, and what its timers do. TLC checks that each
 octet which the peer told of a window for is acknowledged in the end:
 with a window that its scale rounds, with window probes that cross, with
-losses, and with a segment that brings again what the peer has. The
-model found two of the faults that the next section lists, which the
-deviations `ack-number` and `probe-timer` mend. A variant of it that has
-a fault is the copy without one deviation, or without a part of one, and
-TLC finds the fault in each. The deviations are those two,
-`ack-below-window` and `fast-retransmit`.
+losses, with data that comes out of order, and with a segment that
+brings again what the peer has. The model found two of the faults that
+the next section lists, which the deviations `ack-number` and
+`probe-timer` mend. A variant of it that has a fault is the copy without
+one deviation, or without a part of one, and TLC finds the fault in
+each. The deviations are those two, `ack-below-window` and
+`fast-retransmit`.
 
 The lines of `ack` that say what a socket does are in the copy, beside
 the functions of smoltcp that they describe. They were written from that
