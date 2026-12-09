@@ -149,6 +149,10 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@0> \* RECV_BUF is a whole number of units, and so is Room. The window scale
 // TLA-ack@0> \* is a count of bits, 14 at the most, so a unit is a power of two.
 // TLA-ack@0> ASSUME \A e \in Ends : Room[e] % Unit[e] = 0 /\ \E n \in 0..14 : Unit[e] = 2^n
+// TLA-ack@0> \* The window field of a segment has 16 bits, and a socket of the code
+// TLA-ack@0> \* tells of 65535 units at the most. The model has no such limit, so a
+// TLA-ack@0> \* buffer holds no more units than that.
+// TLA-ack@0> ASSUME \A e \in Ends : Room[e] \div Unit[e] <= 65535
 // TLA-ack@0> \* The assembler of the code holds four ranges of octets at the most. If a
 // TLA-ack@0> \* segment makes a fifth range, the code drops its data and sends no
 // TLA-ack@0> \* answer. The octets that a socket holds are beyond rcv, and before the
@@ -185,12 +189,14 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@0> \*          (remote_adv_edge)
 // TLA-ack@0> \*   hush   it sent a challenge ACK less than a second ago
 // TLA-ack@0> \*          (challenge_ack_timer)
-// TLA-ack@0> \* Syn is the window that the SYN-ACK of "b" tells of. A SYN has no scale.
-// TLA-ack@0> \* Syn is the widest window that is also no further than any edge that "b"
-// TLA-ack@0> \* tells of later. A socket of the code has the least unit that lets its
-// TLA-ack@0> \* window tell of all its buffer. Syn is then the window of the code. A
-// TLA-ack@0> \* small configuration has a unit that no socket has with its buffer.
-// TLA-ack@0> Syn == Room["b"] - Unit["b"] + 1
+// TLA-ack@0> \* Syn is the window that the SYN-ACK of "b" tells of. A SYN has no scale,
+// TLA-ack@0> \* so its window is 65535 octets at the most, and the code tells of all
+// TLA-ack@0> \* the buffer as far as that goes. Syn is the widest window that is also
+// TLA-ack@0> \* no further than any edge that "b" tells of later. A socket of the code
+// TLA-ack@0> \* has the least unit that lets its window tell of all its buffer. Syn is
+// TLA-ack@0> \* then the window of the code. A small configuration has a unit that no
+// TLA-ack@0> \* socket has with its buffer.
+// TLA-ack@0> Syn == Min(Room["b"] - Unit["b"] + 1, 65535)
 // TLA-ack@0> \* New is a socket when the handshake is over. End "a" knows of the
 // TLA-ack@0> \* window of the SYN-ACK, and its ACK of that segment told of all its
 // TLA-ack@0> \* buffer. End "b" knows of all the buffer of "a". The last segment of
@@ -421,6 +427,20 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack.cfg/scales> Room = [a |-> 2, b |-> 2]
 // TLA-ack.cfg/scales> Unit = [a |-> 1, b |-> 2]
 // TLA-ack.cfg/scales> Losses = 1
+//
+// The ends have sizes that a socket of the code has, so that a test of the
+// code can begin with a handshake. End "b" has a buffer of RECV_BUF
+// octets, of which the window of the SYN-ACK tells only a part. End "a"
+// has a buffer of 65536 octets, which has a unit of two octets. A segment
+// holds as much as the MSS that the library gives with its MTU. A timer
+// expires while a segment is on its way, and the path may lose a segment:
+//
+// TLA-ack.cfg/handshake> Data = [a |-> 2, b |-> 1]
+// TLA-ack.cfg/handshake> Room = [a |-> 65536, b |-> 262144]
+// TLA-ack.cfg/handshake> Unit = [a |-> 2, b |-> 8]
+// TLA-ack.cfg/handshake> Mss = 1380
+// TLA-ack.cfg/handshake> Haste = 2
+// TLA-ack.cfg/handshake> Losses = 1
 //
 // Each of these variants is the copy without a deviation, or without a
 // part of one, and the model finds the fault in each. A retransmission

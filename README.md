@@ -252,7 +252,9 @@ all its octets from the start, and the ends can differ in the size of
 their buffers and of the unit of their windows. The model has no FIN, no
 reset, no keep-alive and no timeout. Its path keeps the order of the
 segments. Its numbers are small: at the most four octets each way, a
-buffer of four octets, and two lost segments.
+buffer of four octets, and two lost segments. One variant has sizes that
+a socket of the library can have, and one end has the buffer of the
+library, so that a test can begin with a handshake.
 
 The code is held to `conn` as the kernel is held to `pair`. `carry` is
 the function that moves the bytes of an open connection and decides how
@@ -273,22 +275,24 @@ The copy of smoltcp is held to `ack` by a test of its own, which
 socket, in each state that it reaches of the small configurations that
 have no fault. A timer has its step wherever it runs, though the model
 lets a timer expire only while few segments are on their way. The test
-has two parts. The first joins two sockets of the copy by a path. From
-each state that it brings them to, it tries each event that the model
-has there: a socket is dispatched, a timer expires, the second after a
-challenge ACK ends, a segment arrives or is lost, or a program reads.
-The second part makes a socket for each step that TLC wrote, in the
-state of that step, and has the event of the step happen to it. Where
-the model has a step for the socket afterwards, the test then dispatches
-it once more. That shows what the event left in a field that the model
-does not name. In both parts the segment that the socket sends, and the
-socket afterwards, must be an outcome that TLC wrote for the step. The
-test has two rules of its own. The model has the numbers of the octets
-and not the octets, so the octets that a socket sends, takes, holds and
-gives to a program must be those of the stream. The model has no clock,
-so no timer of a socket may be due after an event. A change that makes a
-socket do what the model does not allow in one of those states fails the
-test.
+has two parts. The first joins two sockets of the copy by a path. Where
+the ends have sizes that a socket of the copy can have, the sockets
+begin with a handshake on that path, and must then be the new sockets of
+the model. From each state that it brings them to, it tries each event
+that the model has there: a socket is dispatched, a timer expires, the
+second after a challenge ACK ends, a segment arrives or is lost, or a
+program reads. The second part makes a socket for each step that TLC
+wrote, in the state of that step, and has the event of the step happen
+to it. Where the model has a step for the socket afterwards, the test
+then dispatches it once more. That shows what the event left in a field
+that the model does not name. In both parts the segment that the socket
+sends, and the socket afterwards, must be an outcome that TLC wrote for
+the step. The test has two rules of its own. The model has the numbers
+of the octets and not the octets, so the octets that a socket sends,
+takes, holds and gives to a program must be those of the stream. The
+model has no clock, so no timer of a socket may be due after an event. A
+change that makes a socket do what the model does not allow in one of
+those states fails the test.
 
 That test shows less than the test of `conn` does. It goes one way. The
 model allows a socket more than the code does, such as a segment that is
@@ -304,14 +308,15 @@ miss a state that those alone lead to. The second part comes to every
 step, but in a socket that the test made. What the model does not say of
 a socket is there as in a new socket, such as the congestion window.
 Only the buffers of a socket begin one octet into their storage, so that
-what they hold can go around the end of it. The test sets the fields of
-its sockets to the sizes of the model, which no handshake gives: the MSS
-of a remote is 48 octets at the least, and a small buffer gets no window
-scale. A segment goes from one socket to the other as the record that
-smoltcp has of it, and not in the form that it has on the wire. TLC
-takes for granted that a socket which has cause to send is dispatched,
-and that a timer which runs expires. That is the work of `Stack::poll`
-and of the thread that calls it, which the test does not reach.
+what they hold can go around the end of it. Where no handshake can give
+the sizes of the model, the test sets the fields of its sockets to them:
+the MSS of a remote is 48 octets at the least, and a small buffer gets
+no window scale. A segment goes from one socket to the other as the
+record that smoltcp has of it, and not in the form that it has on the
+wire. TLC takes for granted that a socket which has cause to send is
+dispatched, and that a timer which runs expires. That is the work of
+`Stack::poll` and of the thread that calls it, which the test does not
+reach.
 
 A model is written in the source, as comments beside the code that each
 line describes:
