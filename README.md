@@ -186,6 +186,7 @@ socket.
 | `sudo env "PATH=$PATH" ruby -Ilib -Itest test/test_kernel.rb` | The tests against the TCP of the Linux kernel, behind wireguard-go in a network namespace. | `rake fixtures`, root |
 | `rake vpp`, then `sudo env "PATH=$PATH" ruby -Ilib -Itest test/test_vpp.rb` | The tests against VPP, which the task fetches as packages for Ubuntu 24.04. | root, ethtool |
 | `rake tla` | TLC on the TLA+ models. The task fetches TLC. | Java |
+| `rake tla:large` | TLC on the large variants of the models, which takes about ten minutes on thirty cores. | Java |
 | `rake conform` | The code that moves the bytes of a connection, in every state that TLC reaches of the model of it. | Java, Cargo |
 | `rake vendored` | The tests that smoltcp and boringtun have of their own, on the copies in `ext/sallyport/vendor`. First `rake deviations` checks that each change of a copy is of a deviation that has a class, and that the copies are laid out as rustfmt lays them out. | Cargo, the whole history |
 
@@ -249,7 +250,7 @@ to `conn`. A test of two stacks shows each fault that TLC found. The
 model begins when the handshake is over, with one end that made the
 connection and one that took it. It has no FIN, no reset, no keep-alive
 and no timeout. Its path keeps the order of the segments. Its numbers
-are small: at the most three octets each way, a buffer of four octets,
+are small: at the most four octets each way, a buffer of four octets,
 and two lost segments.
 
 The code is held to `conn` as the kernel is held to `pair`. `carry` is
@@ -280,11 +281,15 @@ it. Its first lines say how the comments are written. A model has
 variants, and most of them have a fault that the code avoids. TLC must
 find the fault in each, which shows that the model can.
 
-The configurations in the source are small, so that CI checks them in a
-few minutes. For a larger one, change the constants in the lines that
-begin `TLA-conn.cfg>` or `TLA-wake.cfg>`, or run `rake tla:extract` and
-give TLC a configuration of your own beside the modules in `tmp/tla`.
-`TLC_OPTS` and `JAVA_OPTS` pass options to TLC and to Java.
+The configurations that `rake tla` checks are small, so that a laptop
+checks them in a few minutes. `conn` and `ack` also have large variants,
+in lines that begin `TLA-conn.large/` or `TLA-ack.large/`. Those of `ack`
+have together what its small variants have one at a time.
+`rake tla:large` checks them, which takes TLC about ten minutes on
+thirty cores, and more than half an hour on four. For a configuration of
+your own, run `rake tla:extract` and give TLC one beside the modules in
+`tmp/tla`. `TLC_OPTS` and `JAVA_OPTS` pass options to TLC and to Java,
+and `TLA_JOBS` is how many runs of TLC are made at once.
 
 ## What the other implementations showed
 

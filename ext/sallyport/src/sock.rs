@@ -376,6 +376,84 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // (`an_end_whose_last_byte_probed_a_shut_window_hears_its_peer`):
 //
 // TLA-ack.cfg/probes-on!Timed> Fault = "probes on"
+//
+// The variants above are small, so that a laptop checks them in a minute
+// or two, and each is there for one thing that the configuration lacks.
+// A large variant has several of those things at once, and TLC finds
+// between two and five million states in each. More haste, more losses
+// and longer segments take no step away: a timer may still wait, the
+// path may still lose nothing, and a segment may still be short.
+//
+// A unit is the whole buffer, as in the configuration. A timer expires
+// while a segment is on its way, the path may lose a segment, and a
+// segment can hold all that an end has to send:
+//
+// TLA-ack.large/coarse> Mss = 3
+// TLA-ack.large/coarse> Haste = 2
+// TLA-ack.large/coarse> Losses = 1
+//
+// The same, and a window has no scale:
+//
+// TLA-ack.large/fine> Unit = 1
+// TLA-ack.large/fine> Mss = 3
+// TLA-ack.large/fine> Haste = 2
+// TLA-ack.large/fine> Losses = 1
+//
+// The same, and a buffer holds two units:
+//
+// TLA-ack.large/halves> Room = 4
+// TLA-ack.large/halves> Unit = 2
+// TLA-ack.large/halves> Mss = 3
+// TLA-ack.large/halves> Haste = 2
+// TLA-ack.large/halves> Losses = 1
+//
+// Each end has four octets to send, and a buffer of one unit that holds
+// them. A segment can hold them all, and the path may lose a segment. A
+// timer expires only while no segment is on its way:
+//
+// TLA-ack.large/four> Data = 4
+// TLA-ack.large/four> Room = 4
+// TLA-ack.large/four> Unit = 4
+// TLA-ack.large/four> Mss = 4
+// TLA-ack.large/four> Losses = 1
+//
+// One program reads, from a buffer that holds less than the remote has to
+// send, so the window of that end opens again and the other stays shut. A
+// segment can fill such a buffer, which is one unit. A timer expires
+// while a segment is on its way, and the path may lose a segment. The two
+// ends know of different windows when the handshake is over, so there is
+// a variant for each:
+//
+// TLA-ack.large/a-reads> Room = 2
+// TLA-ack.large/a-reads> Unit = 2
+// TLA-ack.large/a-reads> Mss = 2
+// TLA-ack.large/a-reads> Haste = 2
+// TLA-ack.large/a-reads> Losses = 1
+// TLA-ack.large/a-reads> Reads = {"a"}
+//
+// TLA-ack.large/b-reads> Room = 2
+// TLA-ack.large/b-reads> Unit = 2
+// TLA-ack.large/b-reads> Mss = 2
+// TLA-ack.large/b-reads> Haste = 2
+// TLA-ack.large/b-reads> Losses = 1
+// TLA-ack.large/b-reads> Reads = {"b"}
+//
+// Each program reads, from such a buffer. The path loses nothing, and a
+// timer expires only while no segment is on its way:
+//
+// TLA-ack.large/both-read> Room = 2
+// TLA-ack.large/both-read> Unit = 2
+// TLA-ack.large/both-read> Mss = 2
+// TLA-ack.large/both-read> Reads = {"a", "b"}
+//
+// Each program reads, from a buffer that holds one octet. A timer expires
+// while a segment is on its way, and the path may lose a segment:
+//
+// TLA-ack.large/one-octet> Room = 1
+// TLA-ack.large/one-octet> Unit = 1
+// TLA-ack.large/one-octet> Haste = 2
+// TLA-ack.large/one-octet> Losses = 1
+// TLA-ack.large/one-octet> Reads = {"a", "b"}
 
 /// The stream to the peer, as carry sees it.
 #[derive(Clone, Copy, Debug, PartialEq)]

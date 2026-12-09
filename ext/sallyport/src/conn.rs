@@ -714,6 +714,13 @@ impl Phase {
 // TLA-conn.cfg/roomy> PairCap = 2
 // TLA-conn.cfg/roomy> PROPERTIES SaidOnce Kept
 //
+// A large variant has the same room, and checks every property:
+//
+// TLA-conn.large/roomy-in-the-end> Budget = 3
+// TLA-conn.large/roomy-in-the-end> TxCap = 2
+// TLA-conn.large/roomy-in-the-end> RxCap = 2
+// TLA-conn.large/roomy-in-the-end> PairCap = 2
+//
 // Each of these variants has a fault that the code avoids, and the model
 // finds each. A socket is removed as soon as Ruby's part is over:
 //

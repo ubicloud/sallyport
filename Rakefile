@@ -143,6 +143,11 @@ namespace :tla do
     mv "#{jar}.new", jar
   end
 
+  desc "Check the large variants of the models with TLC (needs Java, and many cores)"
+  task large: :tools do
+    sh "tools/tla", "large", "conn", "ack"
+  end
+
   desc "Write the models into tmp/tla, and do not check them"
   task :extract do
     sh "tools/tla", "extract"

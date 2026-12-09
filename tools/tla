@@ -30,8 +30,13 @@
 #                       A line of a variant that begins with a keyword of
 #                       TLC's configuration is a statement. It takes the
 #                       place of the model's statement of that kind. A
-#                       large variant can so leave out the properties
-#                       that TLC takes long to check.
+#                       variant that has many states can so leave out the
+#                       properties that TLC takes long to check.
+#   TLA-NAME.large/V> CONSTANT = VALUE
+#                       V is a large variant. TLC takes long over it on a
+#                       small computer, so "check" leaves it out, and
+#                       "large" checks it. Its lines are those of any
+#                       variant, and it too can be one that must fail.
 #
 # A module that has no configuration is not checked alone. Another model
 # has to name it, as "INSTANCE NAME", and is checked with it.
@@ -43,7 +48,9 @@
 #   tools/tla extract [DIR]     Write the modules, into tmp/tla if no
 #                               directory is given.
 #   tools/tla check [MODEL...]  Write them, and run TLC on each model and
-#                               on each of its variants.
+#                               on each of its variants that is not large.
+#   tools/tla large [MODEL...]  Write them, and run TLC on each large
+#                               variant.
 #   tools/tla values MODEL SET  Write them, and have TLC write what a test
 #                               of the code needs of the model. SET is a
 #                               name that the model defines. In each state
@@ -53,12 +60,15 @@
 #                               go into tmp/tla/MODEL.SET, one to a line,
 #                               each line once. TLC reaches the states of
 #                               the model's configuration and of each
-#                               variant that has no fault.
+#                               variant that has no fault and is not large.
 #
 # TLC is tla2tools.jar, which is looked for at $TLA2TOOLS and then at
 # tmp/tla2tools.jar, where "rake tla:tools" puts it. $TLC_OPTS and
-# $JAVA_OPTS add options, for more workers or more memory.
+# $JAVA_OPTS add options, for more workers or more memory. $TLA_JOBS is
+# how many runs of TLC the tool makes at once, which is otherwise one for
+# each core of the computer, and eight at the most.
 
+require "etc"
 require "fileutils"
 require "set"
 
@@ -66,19 +76,25 @@ ROOT = File.expand_path("..", __dir__)
 SOURCES = Dir.glob(%w[ext/sallyport/src/**/*.rs ext/sallyport/vendor/**/*.rs lib/**/*.rb], base: ROOT).sort.freeze
 COMMENT = %r{\A\s*(?://[/!]?|#)\s*}
 PRAGMA = %r{#{COMMENT}TLA-(?<model>\w+)
-            (?:@(?<section>\d+)|(?<cfg>\.cfg)(?:/(?<variant>[\w-]+)(?:!(?<fails>\w+))?)?)?
+            (?:@(?<section>\d+)|\.(?<cfg>cfg|large)(?:/(?<variant>[\w-]+)(?:!(?<fails>\w+))?)?)?
             >(?:\ (?<text>.*))?\z}x
 # A line may hold a pragma that is misspelt or misplaced. This finds
 # something like the prefix anywhere in a line.
-NEARLY = /\bT(?:LA|AL)[-_ +:.]{0,2}\w+(?:@\S*|\.cfg\S*)?\s?>/i
+NEARLY = /\bT(?:LA|AL)[-_ +:.]{0,2}\w+(?:@\S*|\.\w+\S*)?\s?>/i
 # The words that begin a statement of a configuration, and those of them
 # that say what is checked.
 KEYWORDS = %w[SPECIFICATION INIT NEXT CONSTANT CONSTANTS INVARIANT INVARIANTS PROPERTY PROPERTIES CHECK_DEADLOCK
               CONSTRAINT CONSTRAINTS ACTION_CONSTRAINT ACTION_CONSTRAINTS SYMMETRY VIEW ALIAS POSTCONDITION].freeze
 CHECKS = %w[INVARIANT INVARIANTS PROPERTY PROPERTIES].freeze
+# TLC has work for every core while it looks for the states. It has work
+# for one core while it starts, and when it then checks what happens in
+# the end. So the tool makes several runs at once. Sixteen at once were
+# no faster than eight on thirty cores, and each run then has less memory.
+JOBS = Integer(ENV.fetch("TLA_JOBS") { [Etc.nprocessors, 8].min }, exception: false)
+abort "TLA_JOBS is how many runs of TLC are made at once, which is one or more" unless JOBS&.positive?
 
 Model = Struct.new(:name, :lines, :cfg, :variants)
-Variant = Struct.new(:name, :fails, :changes, :statements)
+Variant = Struct.new(:name, :fails, :large, :changes, :statements)
 
 # Reads every pragma of the sources. A line that is nearly a pragma stops
 # the tool, since a model that has lost a line may still pass, and it
@@ -93,10 +109,12 @@ def gather
       abort "#{here}: this looks like a pragma, and is not one" if !pragma && NEARLY.match?(line)
       next unless pragma
 
-      model, text = models[pragma[:model]], pragma[:text].to_s
+      model, text, large = models[pragma[:model]], pragma[:text].to_s, pragma[:cfg] == "large"
+      abort "#{here}: what is large is a variant, as in TLA-#{model.name}.large/NAME>" if large && !pragma[:variant]
       if pragma[:variant]
-        variant = (model.variants[pragma[:variant]] ||= Variant.new(pragma[:variant], pragma[:fails], [], []))
+        variant = (model.variants[pragma[:variant]] ||= Variant.new(pragma[:variant], pragma[:fails], large, [], []))
         abort "#{here}: the variant #{variant.name} is said to fail in two ways" unless variant.fails == pragma[:fails]
+        abort "#{here}: the variant #{variant.name} is large in one line, and is not in another" unless variant.large == large
         next if text.strip.empty?
 
         keyword, rest = text.strip.split(/\s+/, 2)
@@ -195,24 +213,38 @@ def extract(dir)
   end
 end
 
+# Returns where TLC is.
+def jar
+  # TLC runs in another directory, so the path is made whole.
+  path = File.expand_path(ENV.fetch("TLA2TOOLS", File.join(ROOT, "tmp/tla2tools.jar")))
+  abort "there is no #{path}: run `rake tla:tools`, or set TLA2TOOLS" unless File.exist?(path)
+  path
+end
+
 # Returns the command that runs TLC on a module with a configuration.
 # TLC keeps its states in a directory that is named for the run.
 def command(dir, run, cfg, tla)
-  # TLC runs in another directory, so the path is made whole.
-  jar = File.expand_path(ENV.fetch("TLA2TOOLS", File.join(ROOT, "tmp/tla2tools.jar")))
-  abort "there is no #{jar}: run `rake tla:tools`, or set TLA2TOOLS" unless File.exist?(jar)
-  states = File.join(dir, "states", run)
+  states, tmp = File.join(dir, "states", run), File.join(dir, "tmp", run)
   FileUtils.rm_rf(states)
+  # TLC writes the modules that it brings, such as Naturals, where Java
+  # keeps temporary files, and removes them when it ends. A run that ends
+  # would remove them under a run that starts, so each run has a
+  # directory of its own for them.
+  FileUtils.mkdir_p(tmp)
+  # Java lets a heap grow to a quarter of the memory. The runs that are
+  # made at once may together have half of the memory.
+  heap = [25, 50.0 / JOBS].min
   # TLC is told to check what happens in the end once, when it has every
   # state. It otherwise checks that again and again as the states grow,
   # which takes most of its time.
-  ["java", "-XX:+UseParallelGC", *ENV.fetch("JAVA_OPTS", "").split, "-cp", jar, "tlc2.TLC",
+  ["java", "-XX:+UseParallelGC", "-XX:MaxRAMPercentage=#{heap}", "-Djava.io.tmpdir=#{tmp}",
+   *ENV.fetch("JAVA_OPTS", "").split, "-cp", jar, "tlc2.TLC",
    "-config", cfg, "-metadir", states, "-workers", "auto", "-lncheck", "final",
    *ENV.fetch("TLC_OPTS", "").split, tla]
 end
 
-# Runs TLC, and says in a line what came of it. Returns whether that was
-# what should come of it.
+# Runs TLC. Returns whether what came of it was what should come of it,
+# and a line that says what did.
 def tlc(dir, model, variant, statements)
   label = [model.name, variant&.name].compact.join("/")
   name = label.tr("/", ".")
@@ -220,29 +252,51 @@ def tlc(dir, model, variant, statements)
   log = File.join(dir, "#{name}.log")
   passed = system(*command, chdir: dir, out: log, err: %i[child out])
   text = File.read(log)
-  count = text[/^\d+ states generated.*$/] || "no states"
+  count = [text[/^\d+ states generated.*$/] || "no states", text[/^Finished in .+?(?= at )/]].compact.join(" ")
   names = checked(statements).join(" ")
   if variant&.fails
     # Only the one property is checked, and TLC ends with one of these
     # two statuses when a property is violated. Its words for that vary.
     found = [12, 13].include?($?.exitstatus)
-    return puts("ok    #{label}: #{names} fails, as it must -- #{count}") || true if !passed && found
+    return [true, "ok    #{label}: #{names} fails, as it must -- #{count}"] if !passed && found
 
-    puts "FAIL  #{label}: #{names} was to fail, and #{passed ? "it holds" : "TLC stopped for another reason"}: see #{log}"
+    [false, "FAIL  #{label}: #{names} was to fail, and #{passed ? "it holds" : "TLC stopped for another reason"}: see #{log}"]
   elsif passed
-    return puts("ok    #{label}: #{names} -- #{count}") || true
+    [true, "ok    #{label}: #{names} -- #{count}"]
   else
-    puts "FAIL  #{label}: #{text[/^Error: .*$/] || "TLC did not run"}: see #{log}"
+    [false, "FAIL  #{label}: #{text[/^Error: .*$/] || "TLC did not run"}: see #{log}"]
   end
-  false
+end
+
+# Runs TLC on each of the runs, some of them at once, and says what came
+# of each, in their order. Returns whether all came out as they should.
+def check(dir, runs)
+  # A thread cannot stop the tool, so TLC is looked for before the runs.
+  jar
+  # What comes of a run goes into a queue of its own, and the lines are
+  # so said in the order of the runs.
+  outcomes = runs.map { Queue.new }
+  work = Queue.new(runs.zip(outcomes)).close
+  JOBS.times do
+    Thread.new do
+      while (run = work.pop)
+        run.last << tlc(dir, *run.first)
+      end
+    end
+  end
+  outcomes.map do |outcome|
+    passed, line = outcome.pop
+    puts line
+    passed
+  end.all?
 end
 
 # Has TLC write the elements that a set of the model has in the states
 # that it reaches, and says in a line how many there are. The states are
 # those of the model's configuration and of each variant that has no
-# fault.
+# fault and is not large.
 def values(dir, name, set)
-  runs = extract(dir).select { |model, variant, _| model.name == name && !variant&.fails }
+  runs = extract(dir).select { |model, variant, _| model.name == name && !variant&.fails && !variant&.large }
   abort "there is no model #{name}" if runs.empty?
   abort "the model #{name} defines no #{set}" unless runs[0][0].lines.any? { |line| line.last.match?(/\A#{set} ==/) }
   # TLC prints each element as it meets the state, and ToString puts an
@@ -275,16 +329,20 @@ def values(dir, name, set)
 end
 
 dir = File.join(ROOT, "tmp/tla")
-case ARGV.shift
+case (verb = ARGV.shift)
 when "extract"
   extract(ARGV.first || dir)
-when "check"
+when "check", "large"
   runs = extract(dir)
   unknown = ARGV - runs.map { |model, _| model.name }
   abort "there is no model #{unknown.join(" or ")}" unless unknown.empty?
-  runs.select! { |model, _| ARGV.empty? || ARGV.include?(model.name) }
-  results = runs.map { |model, variant, statements| tlc(dir, model, variant, statements) }
-  exit results.all?
+  large = verb == "large"
+  runs.select! { |model, variant, _| (ARGV.empty? || ARGV.include?(model.name)) && large == !!variant&.large }
+  # A model that is named is one that is checked.
+  bare = ARGV - runs.map { |model, _| model.name }
+  abort "the model #{bare.join(" or ")} has no large variant" unless bare.empty?
+  abort "no model has a large variant" if large && runs.empty?
+  exit check(dir, runs)
 when "values"
   abort "tools/tla values MODEL SET" unless ARGV.size == 2
   values(dir, *ARGV)
