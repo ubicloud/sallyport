@@ -257,15 +257,17 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90> Tick(e) == s' \in Does(s, e, Ticks(s.sock[e]))
 // TLA-ack@90> \* A remote that is any TCP sends any segment of the kind that the model
 // TLA-ack@90> \* has: octets of its stream, an ACK and a window. An ACK one below una
-// TLA-ack@90> \* stands for each older one, and an ACK one beyond the octets of the
-// TLA-ack@90> \* socket stands for each further one. A window is a count of the units
-// TLA-ack@90> \* of the remote. The widest is wider than all that the socket has to
-// TLA-ack@90> \* send, and it stands for each wider one.
+// TLA-ack@90> \* stands for each older one that the socket ignores. An ACK that is
+// TLA-ack@90> \* older than una by one more than widest stands for each that it does
+// TLA-ack@90> \* not, where the numbers go that far. An ACK one beyond the octets of
+// TLA-ack@90> \* the socket stands for each further one. A window is a count of the
+// TLA-ack@90> \* units of the remote. The widest is wider than all that the socket has
+// TLA-ack@90> \* to send, and it stands for each wider one.
 // TLA-ack@90> Any(e, k) ==
 // TLA-ack@90>   LET o == Other(e)
 // TLA-ack@90>       wins == {n * Unit[o] : n \in 0..(Data[e] \div Unit[o] + 1)}
-// TLA-ack@90>   IN {g \in [seq : 0..Data[o], len : 0..Data[o], ack : Less(k.una, 1)..(Data[e] + 1), win : wins] :
-// TLA-ack@90>         g.seq + g.len <= Data[o]}
+// TLA-ack@90>       acks == Less(k.una, 1)..(Data[e] + 1) \cup IF k.una > k.widest THEN {k.una - k.widest - 1} ELSE {}
+// TLA-ack@90>   IN {g \in [seq : 0..Data[o], len : 0..Data[o], ack : acks, win : wins] : g.seq + g.len <= Data[o]}
 // TLA-ack@90> \* A segment may arrive at the socket of end e now if it is the oldest of
 // TLA-ack@90> \* those on their way from a socket, or if it comes from any TCP. Off(e) is
 // TLA-ack@90> \* the state with the segment that arrives off the path.
@@ -494,7 +496,9 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // End "b" is any TCP, and has units of two octets. When it takes its
 // window back by one octet, the socket of "a" numbers a segment that has
 // no data from max, and when by two, from nxt. End "b" also sends an
-// octet, with an ACK that is new or with one that is older than una:
+// octet with an ACK that is new, with one that is older than una, and
+// with one that is older than una by more than the widest window that
+// it told of:
 //
 // TLA-ack.cfg/any-b> Data = [a |-> 2, b |-> 1]
 // TLA-ack.cfg/any-b> Room = [a |-> 2, b |-> 2]
