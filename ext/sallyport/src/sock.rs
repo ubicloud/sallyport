@@ -208,11 +208,12 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 //
 // TLA-ack@90> \* The path carries a segment to the other end, or loses it while it may
 // TLA-ack@90> \* lose more.
+// TLA-ack@90> CanLose(t) == t.lost < Losses
 // TLA-ack@90> Put(t, e, o) ==
 // TLA-ack@90>   LET u == [t EXCEPT !.sock[e] = o.k]
 // TLA-ack@90>   IN IF o.out = <<>> THEN {u}
 // TLA-ack@90>      ELSE {[u EXCEPT !.way[e] = @ \o o.out]}
-// TLA-ack@90>           \cup (IF t.lost < Losses THEN {[u EXCEPT !.lost = @ + 1]} ELSE {})
+// TLA-ack@90>           \cup (IF CanLose(t) THEN {[u EXCEPT !.lost = @ + 1]} ELSE {})
 // TLA-ack@90> Does(t, e, outcomes) == UNION {Put(t, e, o) : o \in outcomes}
 // TLA-ack@90> \* Stack::poll has smoltcp dispatch the sockets. A socket that is
 // TLA-ack@90> \* dispatched sends one segment, if it has one to send.
@@ -221,17 +222,21 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90> \* With a Haste of 1 it waits until the path is empty, so it never
 // TLA-ack@90> \* expires before an answer could come.
 // TLA-ack@90> Underway(t) == Len(t.way["a"]) + Len(t.way["b"])
-// TLA-ack@90> Timer(e) == Underway(s) < Haste /\ s' \in Does(s, e, Expires(s.sock[e]) \cup Probes(s.sock[e]))
+// TLA-ack@90> CanExpire(t) == Underway(t) < Haste
+// TLA-ack@90> \* The timer of a socket expires, whichever of the two runs.
+// TLA-ack@90> Fires(k) == Expires(k) \cup Probes(k)
+// TLA-ack@90> Timer(e) == CanExpire(s) /\ s' \in Does(s, e, Fires(s.sock[e]))
 // TLA-ack@90> \* The second in which a socket sends no other challenge ACK is over. The
 // TLA-ack@90> \* model has no clock, so that second can end at any time, or never.
-// TLA-ack@90> Tick(e) == s.sock[e].hush /\ s' = [s EXCEPT !.sock[e].hush = FALSE]
+// TLA-ack@90> Ticks(k) == IF k.hush THEN {Quiet([k EXCEPT !.hush = FALSE])} ELSE {}
+// TLA-ack@90> Tick(e) == s' \in Does(s, e, Ticks(s.sock[e]))
 // TLA-ack@90> \* Of the segments on their way to an end, the oldest arrives.
 // TLA-ack@90> Deliver(e) ==
 // TLA-ack@90>   LET o == Other(e)
 // TLA-ack@90>   IN s.way[o] # <<>> /\ s' \in Does([s EXCEPT !.way[o] = Tail(@)], e, Takes(s.sock[e], Head(s.way[o])))
 // TLA-ack@90> \* The program of an end in Reads reads all that its socket has taken.
-// TLA-ack@90> Read(e) == LET k == s.sock[e]
-// TLA-ack@90>            IN e \in Reads /\ k.rcv > k.read /\ s' = [s EXCEPT !.sock[e].read = k.rcv]
+// TLA-ack@90> Drains(e, k) == IF e \in Reads /\ k.rcv > k.read THEN {Quiet([k EXCEPT !.read = k.rcv])} ELSE {}
+// TLA-ack@90> Read(e) == s' \in Does(s, e, Drains(e, s.sock[e]))
 // TLA-ack@90> Next == \E e \in Ends : Dispatch(e) \/ Timer(e) \/ Tick(e) \/ Deliver(e) \/ Read(e)
 // TLA-ack@90> \* A socket that has cause to send is dispatched, the path delivers what
 // TLA-ack@90> \* it carries, and a program that reads does read. A timer that could
@@ -284,6 +289,42 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90> \* ends, by less than a unit.
 // TLA-ack@90> Goal(e) == IF Other(e) \in Reads THEN Data ELSE Min(Data, s.sock[Other(e)].far)
 // TLA-ack@90> Acknowledged == <>[](\A e \in Ends : s.sock[e].una >= Goal(e))
+// TLA-ack@90> \* Steps is what a test of two real sockets asks of the model in a state,
+// TLA-ack@90> \* and "tools/tla values" has TLC write it. Each element has the constants
+// TLA-ack@90> \* of its configuration, so one file holds the elements of them all.
+// TLA-ack@90> Sizes == [data |-> Data, room |-> Room, unit |-> Unit, mss |-> Mss, haste |-> Haste,
+// TLA-ack@90>           losses |-> Losses, reads |-> Reads, fault |-> Fault]
+// TLA-ack@90> \* A dispatched socket may have no cause to send. It may then send nothing.
+// TLA-ack@90> Idles(k) == IF Due(k) THEN {} ELSE {Quiet(k)}
+// TLA-ack@90> \* Of(e) has one element for each step that the socket of end e may take
+// TLA-ack@90> \* now, and each element names that step. outs is each outcome that the
+// TLA-ack@90> \* model allows of the step, and a step has an element where the model
+// TLA-ack@90> \* allows one. So a timer has an element if it runs, a tick if the socket
+// TLA-ack@90> \* is in that second, and a read if the program reads and has an octet to
+// TLA-ack@90> \* read. A timer that runs has its element in each state. The model lets
+// TLA-ack@90> \* it expire only where CanExpire holds, which Path says.
+// TLA-ack@90> \*   new       the socket when the handshake is over
+// TLA-ack@90> \*   dispatch  the socket is dispatched
+// TLA-ack@90> \*   timer     its timer expires
+// TLA-ack@90> \*   tick      the second after its challenge ACK is over
+// TLA-ack@90> \*   read      its program reads
+// TLA-ack@90> \*   deliver   the segment g arrives, which is the oldest on its way to it
+// TLA-ack@90> Of(e) ==
+// TLA-ack@90>   LET k == s.sock[e]
+// TLA-ack@90>       in == s.way[Other(e)]
+// TLA-ack@90>       Step(act, outs) == IF outs = {} THEN {} ELSE {[c |-> Sizes, act |-> act, k |-> k, outs |-> outs]}
+// TLA-ack@90>   IN {[c |-> Sizes, act |-> "new", e |-> e, k |-> New(e)]}
+// TLA-ack@90>      \cup Step("dispatch", Dispatches(k) \cup Idles(k))
+// TLA-ack@90>      \cup Step("timer", Fires(k))
+// TLA-ack@90>      \cup Step("tick", Ticks(k))
+// TLA-ack@90>      \cup Step("read", Drains(e, k))
+// TLA-ack@90>      \cup (IF in = <<>> THEN {}
+// TLA-ack@90>            ELSE {[c |-> Sizes, act |-> "deliver", k |-> k, g |-> Head(in), outs |-> Takes(k, Head(in))]})
+// TLA-ack@90> \* What the path may do, by what a test sees of it: how many segments are
+// TLA-ack@90> \* on their way from each end, and how many are lost.
+// TLA-ack@90> Path == [c |-> Sizes, act |-> "path", way |-> [e \in Ends |-> Len(s.way[e])], lost |-> s.lost,
+// TLA-ack@90>          expires |-> CanExpire(s), loses |-> CanLose(s)]
+// TLA-ack@90> Steps == {Path} \cup UNION {Of(e) : e \in Ends}
 //
 // The window scale rounds a window down to its unit. In this
 // configuration a unit is the whole buffer, which is four octets. So a
