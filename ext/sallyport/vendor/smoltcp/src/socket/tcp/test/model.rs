@@ -108,6 +108,14 @@ impl Value {
         }
     }
 
+    /// Whether a record has a field of that name.
+    fn has(&self, name: &str) -> bool {
+        match self {
+            Value::Rec(fields) => fields.contains_key(name),
+            _ => panic!("{self} is no record"),
+        }
+    }
+
     fn int(&self, name: &str) -> i64 {
         match self.field(name) {
             Value::Int(n) => *n,
@@ -600,6 +608,9 @@ impl<'a> World<'a> {
         s.congestion_controller.inner_mut().set_mss(s.remote_mss);
         s.remote_win_scale = Some(Self::shift(c, 1 - e));
         s.remote_win_len = k.int("win") as usize;
+        if k.has("widest") {
+            s.remote_win_max = k.int("widest") as usize;
+        }
         s.remote_win_shift = shift;
         // The transmit buffer has the octets that are not acknowledged.
         let data: Vec<u8> = (k.int("una")..size(c, "data", e))
@@ -845,6 +856,7 @@ impl<'a> World<'a> {
             ("nxt", Value::Int(Self::number(e, s.remote_last_seq))),
             ("max", Value::Int(Self::number(e, s.remote_max_seq))),
             ("win", Value::Int(s.remote_win_len as i64)),
+            ("widest", Value::Int(s.remote_win_max as i64)),
             ("timer", Value::str(timer)),
             ("dup", Value::Bool(s.local_rx_dup_acks >= 3)),
             ("rcv", Value::Int(rcv)),
