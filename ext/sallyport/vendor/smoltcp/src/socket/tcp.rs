@@ -1506,9 +1506,9 @@ impl<'a> Socket<'a> {
 
     // TLA-ack> \* empty_segment_seq. The number is max. A socket that probes numbers from
     // TLA-ack> \* nxt if max is a unit of the remote's window or more beyond it: the
-    // TLA-ack> \* remote has then taken its window back. Timed and Near say that no
-    // TLA-ack> \* socket of the model is in that state, so only a fault has one number
-    // TLA-ack> \* from nxt. The fault "rewound number" is smoltcp as its project has it,
+    // TLA-ack> \* remote has then taken its window back. A remote that is any TCP can do
+    // TLA-ack> \* that. Between two sockets, Timed and Near say that no socket is in
+    // TLA-ack> \* that state, so only a fault has one number from nxt there. The fault "rewound number" is smoltcp as its project has it,
     // TLA-ack> \* which numbers from nxt at all times. The fault "shut number" is the
     // TLA-ack> \* deviation "ack-number" as it first was, which numbered from nxt for
     // TLA-ack> \* every socket that probes.
@@ -1760,9 +1760,10 @@ impl<'a> Socket<'a> {
     // TLA-ack> \* process: what a socket does with a segment g of the remote.
     // TLA-ack> \*
     // TLA-ack> \* The code first tests the ACK number of the segment. It drops a segment
-    // TLA-ack> \* whose ACK is older than una, and it sends a challenge ACK for one that
-    // TLA-ack> \* acknowledges an octet which the socket does not have. Sound says that
-    // TLA-ack> \* the path of the model has neither, and the model has no such test.
+    // TLA-ack> \* whose ACK is older than una, data and all. It sends a challenge ACK for
+    // TLA-ack> \* one that acknowledges an octet which the socket does not have, and
+    // TLA-ack> \* that octet is beyond Data[e]. A remote that is a socket sends neither,
+    // TLA-ack> \* as Sound says.
     // TLA-ack> \*
     // TLA-ack> \* The window ends at the edge that told gives, or at far if that is
     // TLA-ack> \* further, and no further than the buffer does. That is the deviation
@@ -1802,8 +1803,9 @@ impl<'a> Socket<'a> {
     // TLA-ack>       done == g.win # 0 \/ (g.ack = Data[e] /\ Fault # "probes on")
     // TLA-ack>   IN IF two = "probe" /\ done THEN "idle" ELSE two
     // TLA-ack> \* The code trims a segment to the window. Part is the octets of a segment
-    // TLA-ack> \* that are in the window. Only the fault "sends anew" has a segment go
-    // TLA-ack> \* further than the window.
+    // TLA-ack> \* that are in the window. A remote that is any TCP sends a segment that
+    // TLA-ack> \* goes further than the window. Between two sockets, only the fault
+    // TLA-ack> \* "sends anew" has one.
     // TLA-ack> Part(e, k, g) == {n \in g.seq..(g.seq + g.len - 1) : n >= k.rcv /\ n < Edge(e, k)}
     // TLA-ack> \* The first octet from n that the socket does not hold. The socket holds
     // TLA-ack> \* as many octets as k.held has, so that octet is no further than that.
@@ -1823,18 +1825,21 @@ impl<'a> Socket<'a> {
     // TLA-ack>             !.timer = After(e, k, g, IF fast THEN "fast" ELSE @),
     // TLA-ack>             !.rcv = Top(e, k, g), !.held = (@ \cup Part(e, k, g)) \ (k.rcv..Top(e, k, g)),
     // TLA-ack>             !.owes = @ \/ Top(e, k, g) > k.rcv]
-    // TLA-ack> \* A segment that is not in the window is answered and not processed: at
-    // TLA-ack> \* once if it has data, and else with a challenge ACK. The data of a
-    // TLA-ack> \* segment that is processed is answered at once if the socket held octets
-    // TLA-ack> \* before it, or holds octets after it. So the socket answers at once data
-    // TLA-ack> \* that comes out of order, and data that fills a gap. The answer
-    // TLA-ack> \* acknowledges what the socket has taken by then, and the socket owes
-    // TLA-ack> \* nothing after it. The ACK of any other data waits for dispatch. An ACK
-    // TLA-ack> \* gets no answer, but one that is numbered below the window gets a
-    // TLA-ack> \* challenge ACK. A set binds h, the socket after the segment. TLC then
-    // TLA-ack> \* computes h once for each value of fast.
+    // TLA-ack> \* If the ACK of a segment passes the test and the segment is not in the
+    // TLA-ack> \* window, the socket answers the segment and does not process it: at once
+    // TLA-ack> \* if it has data, and else with a challenge ACK. The data of a segment
+    // TLA-ack> \* that is processed is answered at once if the socket held octets before
+    // TLA-ack> \* it, or holds octets after it. So the socket answers at once data that
+    // TLA-ack> \* comes out of order, and data that fills a gap. The answer acknowledges
+    // TLA-ack> \* what the socket has taken by then, and the socket owes nothing after it.
+    // TLA-ack> \* The ACK of any other data waits for dispatch. An ACK gets no answer, but
+    // TLA-ack> \* one that is numbered below the window gets a challenge ACK. A set binds
+    // TLA-ack> \* h, the socket after the segment. TLC then computes h once for each value
+    // TLA-ack> \* of fast.
     // TLA-ack> Takes(e, k, g) ==
-    // TLA-ack>   IF ~Inside(e, k, g) /\ ~Below(k, g)
+    // TLA-ack>   IF g.ack < k.una THEN {Quiet(k)}
+    // TLA-ack>   ELSE IF g.ack > Data[e] THEN Challenges(e, k)
+    // TLA-ack>   ELSE IF ~Inside(e, k, g) /\ ~Below(k, g)
     // TLA-ack>   THEN IF g.len > 0 THEN {Replies(e, k)} ELSE Challenges(e, k)
     // TLA-ack>   ELSE UNION {IF g.len > 0 /\ (k.held # {} \/ h.held # {}) THEN {Replies(e, h)}
     // TLA-ack>               ELSE IF ~Inside(e, k, g) THEN Challenges(e, h)

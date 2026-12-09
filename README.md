@@ -251,10 +251,14 @@ with one end that made the connection and one that took it. Each end has
 all its octets from the start, and the ends can differ in the size of
 their buffers and of the unit of their windows. The model has no FIN, no
 reset, no keep-alive and no timeout. Its path keeps the order of the
-segments. Its numbers are small: at the most four octets each way, a
-buffer of four octets, and two lost segments. One variant has sizes that
-a socket of the library can have, and one end has the buffer of the
-library, so that a test can begin with a handshake.
+segments. An end can also be any TCP in place of a socket. Such an end
+sends any segment at any time: it stands for a remote that breaks the
+rules of TCP, and for a path that delays, repeats or reorders segments.
+Two variants have such an end, and TLC checks of them only what holds of
+one socket. The numbers of the model are small: at the most five octets
+each way, a buffer of four octets, and two lost segments. One variant
+has sizes that a socket of the library can have, and one end has the
+buffer of the library, so that a test can begin with a handshake.
 
 The code is held to `conn` as the kernel is held to `pair`. `carry` is
 the function that moves the bytes of an open connection and decides how
@@ -281,18 +285,19 @@ begin with a handshake on that path, and must then be the new sockets of
 the model. From each state that it brings them to, it tries each event
 that the model has there: a socket is dispatched, a timer expires, the
 second after a challenge ACK ends, a segment arrives or is lost, or a
-program reads. The second part makes a socket for each step that TLC
-wrote, in the state of that step, and has the event of the step happen
-to it. Where the model has a step for the socket afterwards, the test
-then dispatches it once more. That shows what the event left in a field
-that the model does not name. In both parts the segment that the socket
-sends, and the socket afterwards, must be an outcome that TLC wrote for
-the step. The test has two rules of its own. The model has the numbers
-of the octets and not the octets, so the octets that a socket sends,
-takes, holds and gives to a program must be those of the stream. The
-model has no clock, so no timer of a socket may be due after an event. A
-change that makes a socket do what the model does not allow in one of
-those states fails the test.
+program reads. An end that is any TCP has no socket in the test. In each
+state it sends each segment that the model allows it. The second part
+makes a socket for each step that TLC wrote, in the state of that step,
+and has the event of the step happen to it. Where the model has a step
+for the socket afterwards, the test then dispatches it once more. That
+shows what the event left in a field that the model does not name. In
+both parts the segment that the socket sends, and the socket afterwards,
+must be an outcome that TLC wrote for the step. The test has two rules
+of its own. The model has the numbers of the octets and not the octets,
+so the octets that a socket sends, takes, holds and gives to a program
+must be those of the stream. The model has no clock, so no timer of a
+socket may be due after an event. A change that makes a socket do what
+the model does not allow in one of those states fails the test.
 
 That test shows less than the test of `conn` does. It goes one way. The
 model allows a socket more than the code does, such as a segment that is
@@ -301,22 +306,23 @@ duplicate ACK. The test shows nothing of an outcome that the model
 allows and no socket takes. For the same cause two sockets come to a
 little more than half of the steps that TLC wrote, and to no fast
 retransmission: the code waits for the third duplicate ACK, and a small
-configuration has too few octets for three. The first part goes on from
-a state once. It tells states apart without the clock, the estimate of
-the round-trip time and most of the congestion controller, so it can
-miss a state that those alone lead to. The second part comes to every
-step, but in a socket that the test made. What the model does not say of
-a socket is there as in a new socket, such as the congestion window.
-Only the buffers of a socket begin one octet into their storage, so that
-what they hold can go around the end of it. Where no handshake can give
-the sizes of the model, the test sets the fields of its sockets to them:
-the MSS of a remote is 48 octets at the least, and a small buffer gets
-no window scale. A segment goes from one socket to the other as the
-record that smoltcp has of it, and not in the form that it has on the
-wire. TLC takes for granted that a socket which has cause to send is
-dispatched, and that a timer which runs expires. That is the work of
-`Stack::poll` and of the thread that calls it, which the test does not
-reach.
+configuration has too few octets for three. A remote that is any TCP
+sends three, and brings a socket to each step that TLC wrote for it. The
+first part goes on from a state once. It tells states apart without the
+clock, the estimate of the round-trip time and most of the congestion
+controller, so it can miss a state that those alone lead to. The second
+part comes to every step, but in a socket that the test made. What the
+model does not say of a socket is there as in a new socket, such as the
+congestion window. Only the buffers of a socket begin one octet into
+their storage, so that what they hold can go around the end of it. Where
+no handshake can give the sizes of the model, the test sets the fields
+of its sockets to them: the MSS of a remote is 48 octets at the least,
+and a small buffer gets no window scale. A segment goes from one socket
+to the other as the record that smoltcp has of it, and not in the form
+that it has on the wire. TLC takes for granted that a socket which has
+cause to send is dispatched, and that a timer which runs expires. That
+is the work of `Stack::poll` and of the thread that calls it, which the
+test does not reach.
 
 A model is written in the source, as comments beside the code that each
 line describes:
