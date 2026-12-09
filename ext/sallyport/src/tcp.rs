@@ -19,7 +19,7 @@ use smoltcp::iface::{Config as IfaceConfig, Interface, PollResult, SocketHandle,
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::time::Instant as SInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -178,6 +178,11 @@ pub struct Stack {
     /// When the loop last passed over every connection.
     checked: Duration,
     local_ports: HashSet<u16>,
+    /// The connection of each pair of ends that a packet has had, by id.
+    /// A connection's ends are its own, so an entry is right while its
+    /// connection has them; `find` checks that, and drops what is wrong.
+    /// It spares a search of every connection for each packet.
+    ends: HashMap<(SocketAddr, SocketAddr), u64>,
     addrs: Vec<IpAddr>,
     /// The stack's time, and when it was last read.
     clock: Duration,
@@ -209,7 +214,13 @@ impl Stack {
         iface.routes_mut().add_default_ipv6_route(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)).expect("room for two routes");
         Stack {
             iface,
-            sockets: SocketSet::new(Vec::new()),
+            // The index has egress and poll_delay visit only the sockets
+            // that can have something to do, not every socket.
+            sockets: {
+                let mut sockets = SocketSet::new(Vec::new());
+                sockets.index();
+                sockets
+            },
             link,
             conns: Vec::new(),
             listeners: Vec::new(),
@@ -219,6 +230,7 @@ impl Stack {
             names: Vec::new(),
             checked: Duration::ZERO,
             local_ports: HashSet::new(),
+            ends: HashMap::new(),
             addrs: cfg.addrs.clone(),
             clock: Duration::ZERO,
             read_at: Instant::now(),
@@ -261,38 +273,41 @@ impl Stack {
 
     /// Tells Ruby, on its descriptor, why a connection was not begun, and
     /// closes our end.
-    pub fn refuse(fd: OwnedFd, code: u8) {
-        Pair::new(fd).say(code);
+    pub fn refuse(pair: Pair, code: u8) {
+        pair.say(code);
     }
 
-    /// Begins a connection to a TCP port for the socket pair whose end is
-    /// `fd`. Ruby learns the outcome from the first byte that it reads
+    /// Begins a connection to a TCP port for the pair whose end is
+    /// `pair`. Ruby learns the outcome from the first byte that it reads
     /// from the pair.
-    pub fn connect(&mut self, fd: OwnedFd, addr: IpAddr, port: u16) {
+    pub fn connect(&mut self, pair: Pair, addr: IpAddr, port: u16) {
         // A connection leaves from an address of the destination's family.
         // smoltcp does not see to that for IPv6: with no address to use,
         // it would send from the loopback address.
         if !self.addrs.iter().any(|ours| ours.is_ipv4() == addr.is_ipv4()) {
-            return Stack::refuse(fd, status::NO_ROUTE);
+            return Stack::refuse(pair, status::NO_ROUTE);
         }
         // The search for a free port begins at a random one.
         let first = u16::from_ne_bytes(sys::random());
         let mut ports = (0..PORTS).map(|n| FIRST_PORT + first.wrapping_add(n) % PORTS);
         let Some(local) = ports.find(|port| self.local_ports.insert(*port)) else {
-            return Stack::refuse(fd, status::NO_PORT);
+            return Stack::refuse(pair, status::NO_PORT);
         };
         let Some(s) = Sock::connecting(self.iface.context(), addr, port, local) else {
             self.local_ports.remove(&local);
-            return Stack::refuse(fd, status::NO_ROUTE);
+            return Stack::refuse(pair, status::NO_ROUTE);
         };
         let handle = self.sockets.add(s);
-        let phase = Phase::Connecting { pair: Pair::new(fd), since: self.clock };
+        let phase = Phase::Connecting { pair, since: self.clock };
         self.add(handle, Some(local), phase);
     }
 
     /// Adds a connection, which has cause for its first pass.
     fn add(&mut self, handle: SocketHandle, local_port: Option<u16>, phase: Phase) {
         self.made += 1;
+        if let Phase::Connecting { pair, .. } = &phase {
+            pair.bind(self.made);
+        }
         self.conns.push(Conn { id: self.made, handle, local_port, phase, cause: true, watched: None });
     }
 
@@ -360,8 +375,32 @@ impl Stack {
     // TLA-listen> Has(t, p) == t.shaking[p] + t.made[p] + t.given[p] > 0
     /// Says whether a socket already has the connection between these two
     /// ends.
-    fn has(&self, from: SocketAddr, to: SocketAddr) -> bool {
-        self.conns.iter().any(|c| Sock::has(self.sockets.get::<Socket>(c.handle), from, to))
+    fn has(&mut self, from: SocketAddr, to: SocketAddr) -> bool {
+        self.find(from, to).is_some()
+    }
+
+    /// Returns the place in `conns` of the connection between these two
+    /// ends, if a socket has it. That is what a search of every
+    /// connection finds, and `ends` remembers it.
+    fn find(&mut self, from: SocketAddr, to: SocketAddr) -> Option<usize> {
+        let sockets = &self.sockets;
+        let theirs = |c: &Conn| Sock::has(sockets.get::<Socket>(c.handle), from, to);
+        if let Some(&id) = self.ends.get(&(from, to)) {
+            match self.conns.binary_search_by_key(&id, |c| c.id) {
+                Ok(at) if theirs(&self.conns[at]) => return Some(at),
+                _ => {
+                    self.ends.remove(&(from, to));
+                }
+            }
+        }
+        let at = self.conns.iter().position(theirs)?;
+        // Entries of connections that have gone are dropped now and then.
+        if self.ends.len() >= 2 * self.conns.len() + 64 {
+            let conns = &self.conns;
+            self.ends.retain(|_, id| conns.binary_search_by_key(id, |c| c.id).is_ok());
+        }
+        self.ends.insert((from, to), self.conns[at].id);
+        Some(at)
     }
 
     // TLA-listen> \* smoltcp gives a SYN to the first socket that will take it. A socket
@@ -400,18 +439,17 @@ impl Stack {
             // smoltcp gives a SYN to the first socket that will take it,
             // and a listening socket takes any. So the second copy gets no
             // socket, and is left to the one that the first copy got.
-            let fresh = syn(packet).filter(|(from, to)| !self.has(*from, *to));
-            let reset = rst(packet);
+            let (syn, reset, ends) = (syn(packet), rst(packet), ends(packet));
+            let fresh = syn.filter(|(from, to)| !self.has(*from, *to));
             // The connection that the packet is for has cause for a
             // pass. It is found before smoltcp has the packet: a socket
             // that is reset has its ends no more. A packet that this
             // file cannot read is one that smoltcp gives to no socket.
-            if let Some((from, to)) = ends(packet) {
-                let sockets = &self.sockets;
-                let theirs = |c: &&mut Conn| Sock::has(sockets.get::<Socket>(c.handle), from, to);
-                if let Some(c) = self.conns.iter_mut().find(theirs) {
-                    c.cause = true;
-                }
+            // smoltcp is told which socket that is, and does not search.
+            let mut hint = None;
+            if let Some(at) = ends.and_then(|(from, to)| self.find(from, to)) {
+                self.conns[at].cause = true;
+                hint = Some(self.conns[at].handle);
             }
             let made = match fresh.map(|(_, to)| self.welcome(to.port())) {
                 // smoltcp would reset a SYN that finds no socket, and its
@@ -426,6 +464,7 @@ impl Stack {
                 Some(Welcome::Nobody) | None => false,
             };
             let now = self.now();
+            self.sockets.hint(hint);
             self.iface.poll_ingress_single(now, &mut self.link, &mut self.sockets);
             // A socket that listens now would take the next SYN to the
             // port, whatever connection that one belonged to, and it would
@@ -609,6 +648,16 @@ impl Stack {
     pub fn poll_delay(&mut self) -> Option<Duration> {
         let now = self.now();
         self.iface.poll_delay(now, &self.sockets).map(|d| Duration::from_micros(d.total_micros()))
+    }
+
+    /// Gives cause to the connections of these ids, whose pairs in memory
+    /// say that their callers moved. An id that is 0 or gone is skipped.
+    pub fn kick(&mut self, ids: impl Iterator<Item = u64>) {
+        for id in ids {
+            if let Ok(at) = self.conns.binary_search_by_key(&id, |c| c.id) {
+                self.conns[at].cause = true;
+            }
+        }
     }
 
     /// Marks what has cause for a pass, beyond what the packets gave.
@@ -821,7 +870,7 @@ mod tests {
     /// Begins a connection, and returns Ruby's end of its pair.
     fn connect(stack: &mut Stack, addr: &str, port: u16) -> UnixStream {
         let (ours, theirs) = sys::socketpair(libc::SOCK_STREAM).unwrap();
-        stack.connect(ours, addr.parse().unwrap(), port);
+        stack.connect(Pair::new(ours), addr.parse().unwrap(), port);
         let theirs = UnixStream::from(theirs);
         theirs.set_nonblocking(true).unwrap();
         theirs

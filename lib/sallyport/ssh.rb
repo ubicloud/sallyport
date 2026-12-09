@@ -5,10 +5,9 @@ require "socket"
 
 module Sallyport
   # An experiment: an SSH client in Rust, on a connection of a tunnel or
-  # on any stream socket. ext/sallyport-ssh says what it is, and
-  # bench/ssh.md how it compares with Net::SSH. Build it with
-  #
-  #   cargo build --release --manifest-path ext/sallyport-ssh/Cargo.toml
+  # on any stream socket. ext/sallyport/src/ssh.rs says what it is, and
+  # bench/ssh.md how it compares with Net::SSH. `rake compile` builds it
+  # into the library, with the feature "ssh".
   #
   # No call waits for the server. A session, a command and a forward are
   # each a descriptor, which Ruby waits on as it waits on any other: with
@@ -22,8 +21,9 @@ module Sallyport
   #   ssh.close
   class SSH
     module Native
-      PATH = File.expand_path("../../ext/sallyport-ssh/target/release/libsallyport_ssh.so", __dir__)
-      LIB = Fiddle.dlopen(PATH)
+      # The client is in sallyport's own library when that was built with
+      # the feature "ssh" (`rake compile`).
+      LIB = Sallyport::Native::LIB
       P = Fiddle::TYPE_VOIDP
       I = Fiddle::TYPE_INT
       Z = Fiddle::TYPE_SIZE_T
@@ -34,6 +34,7 @@ module Sallyport
       end
 
       OPEN = bind("sps_open", [I, P, P, P, I, I, I, I, P, P, P, Z], I)
+      OPEN_TUNNEL = bind("sps_open_tunnel", [P, P, I, P, P, P, I, I, I, I, P, P, P, Z], I)
       CLOSE = bind("sps_close", [P], Fiddle::TYPE_VOID)
       RELEASE = bind("sps_release", [P], Fiddle::TYPE_VOID)
       HUB = bind("sps_hub", [P, P, Z], I)
@@ -110,12 +111,22 @@ module Sallyport
     # With a +hub+, the session tells the hub what happens to it, and has
     # no descriptor of its own: +io+ is then the hub's. That halves the
     # descriptors of many sessions.
-    def initialize(socket, user, keys:, known_hosts: [], verify: :accept_new, timeout: 10,
-      keepalive_interval: 3, keepalive_maxcount: 5, hub: nil)
+    #
+    # +to+ is a connected stream socket, of which the session takes a
+    # copy, or a Tunnel, through which the session connects to +port+ of
+    # +host+ with no descriptor between the tunnel and the client.
+    def initialize(to, user, keys:, known_hosts: [], verify: :accept_new, timeout: 10,
+      keepalive_interval: 3, keepalive_maxcount: 5, hub: nil, host: nil, port: 22)
       out = Fiddle::Pointer.malloc(Fiddle::SIZEOF_VOIDP, Fiddle::RUBY_FREE)
-      fd = Native.call(Native::OPEN, socket.fileno, user, keys.join("\n"), known_hosts.join("\n"),
-                       VERIFY.fetch(verify), (timeout * 1000).to_i, keepalive_interval.to_i, keepalive_maxcount.to_i,
-                       hub&.ptr, out)
+      rest = [user, keys.join("\n"), known_hosts.join("\n"), VERIFY.fetch(verify), (timeout * 1000).to_i,
+              keepalive_interval.to_i, keepalive_maxcount.to_i, hub&.ptr, out]
+      fd = if to.is_a?(Tunnel)
+        raise ArgumentError, "a session through a tunnel needs its host" unless host
+
+        to.calling { |handle| Native.call(Native::OPEN_TUNNEL, handle, host.to_s, Integer(port), *rest) }
+      else
+        Native.call(Native::OPEN, to.fileno, *rest)
+      end
       @ptr = Fiddle::Pointer.new(out[0, Fiddle::SIZEOF_VOIDP].unpack1("J"))
       @state = :opening
       if (@hub = hub)

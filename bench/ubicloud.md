@@ -7,7 +7,7 @@ monitor (`lib/monitorable_resource.rb`, `lib/monitor_resource_type.rb`,
 of `scheduling/dispatcher.rb`. Each of these takes a care with sessions,
 select loops, timeouts or threads. This file lists each care, with the
 line where Ubicloud takes it, and says how the experimental client in
-`ext/sallyport-ssh` and `lib/sallyport/ssh.rb` deals with it, and which
+`ext/sallyport/src/ssh.rs` and `lib/sallyport/ssh.rb` deals with it, and which
 test of `test/test_ssh.rb` holds it to that.
 
 The lines are of ubicloud/ubicloud at commit `4670176` (2026-12-09).
@@ -98,6 +98,15 @@ and server take about half as much again.
 | Rust, one loop, hub | 9000 | 1722 (1800) | 1803 ms | 0.9 / 76.5 ms | 132% | 96% | 852 MiB | 18015 |
 | Rust, one loop, hub, 2 tunnels | 9000 | 1797 (1800) | 1.3 ms | 1.0 / 5.1 ms | 199% | 145% (2 threads) | 900 MiB | 18019 |
 | Rust, one loop, hub, 3 tunnels | 9000 | 1799 (1800) | 1.3 ms | 0.8 / 4.1 ms | 199% | 142% (3 threads) | 975 MiB | 18023 |
+| Rust in sallyport, one loop, hub | 4800 | 960 (960) | 0.6 ms | 0.7 / 2.2 ms | 82% | 32% | 654 MiB | 15 |
+| Rust in sallyport, one loop, hub | 9000 | 1799 (1800) | 1.1 ms | 0.5 / 3.4 ms | 98% | 38% | 1009 MiB | 15 |
+| Rust in sallyport, one loop, hub | 12000 | 2399 (2400) | 1.9 ms | 0.6 / 5.7 ms | 108% | 41% | 1323 MiB | 15 |
+| Rust in sallyport, one loop, hub | 16000 | 3194 (3200) | 5.7 ms | 0.7 / 7.9 ms | 113% | 42% | 1736 MiB | 15 |
+
+"Rust in sallyport" is the client in the library of the tunnel, with
+`MEM=1 HUB=1`: one tunnel, and no descriptor between the tunnel and the
+SSH client. The section below says what changed. 16000 is near the
+limit of one tunnel, which has 16384 local ports.
 
 What the numbers say:
 
@@ -114,7 +123,9 @@ What the numbers say:
   timer (`poll_delay`, 2). More tunnels, each with an engine of its own,
   take 9000 sessions at the full rate. A map from a packet's ends to its
   connection would remove sallyport's search; the passes of smoltcp
-  need a change to smoltcp, or fewer sockets an interface.
+  need a change to smoltcp, or fewer sockets an interface. The section
+  "Putting the client into sallyport" does both, and one tunnel then
+  takes 16000 sessions.
 - **Net::SSH falls behind first.** With 32 threads it is late by 92 ms
   at the 99th percentile at 4800 sessions, 414 ms at 6000, and at 9000
   it does about half the commands wanted, while the GVL and the engine
@@ -131,7 +142,8 @@ What the numbers say:
   raise it). A tunnel connection is 2 descriptors (Ruby's end and the
   engine's end of the pair). Net::SSH adds none. The Rust client added
   2 for the session's own descriptor; with a hub it adds none, so it
-  matches Net::SSH. Each command in flight takes 2 more: a loop that
+  matches Net::SSH. With the client in sallyport, a session through a
+  tunnel takes no descriptor at all. Each command in flight takes 2 more: a loop that
   starts every command that is due while the engine is behind ran out
   of descriptors at 9000 sessions, so `SSH::Loop` callers must bound
   what is in flight (`bench/flows.rb` takes `INFLIGHT`, 256), as the
@@ -145,6 +157,45 @@ What the numbers say:
   with the Rust client and 85 KiB with Net::SSH; both include the
   tunnel's engine. Net::SSH grows to 190 KiB a session at 9000, where
   its work piles up.
+
+## Putting the client into sallyport
+
+The rows "Rust in sallyport" come from four changes. Each was measured
+at 4800 and 9000 sessions, and `perf` said where the engine thread
+spent its time before the next.
+
+| Change | Engine at 4800 | At 9000: commands/s (1800), late p99, engine |
+| --- | ---: | --- |
+| Before: a socket pair a connection, hub | 92% | 1722, 1803 ms, 96% |
+| The client is in the library; a pair in memory (`mem.rs`) | 95% | 1769, 2082 ms, 93% |
+| The engine paces its turns (at most a turn each 2 ms) | 53% | 1661, 2396 ms, 85% |
+| A map from a packet's ends to its connection; smoltcp tries that socket first | 50% | 1797, 1.5 ms, 51% |
+| smoltcp keeps an index of the sockets that are due (`socket-index`) | 32% | 1799, 1.1 ms, 38% |
+
+- **The pair in memory** takes the descriptors away: 15 for the whole
+  process, at any number of sessions, against 2 a session. It takes
+  the copies through the kernel too. Opening costs 0.45 to 0.65 ms of
+  CPU a session, against 1.0 to 1.7 ms. It did not take the engine's
+  work away, as that was in passes over every connection.
+- **Pacing.** With no descriptor to poll, each move of a caller woke
+  the engine for a whole pass. The engine now waits, before a turn,
+  as long as the last turn took, up to 2 ms, and takes in what came
+  in the meantime. So the work of a pass is shared by more moves.
+- **The map** (`tcp.rs`, `Stack::find`) and the hint to smoltcp take
+  away the two linear searches for the connection of a packet. `perf`
+  at 9000 had them at 56% and 36% of the engine.
+- **The index of smoltcp** takes away its egress pass over every
+  socket, and the minimum over every socket's timer. An egress visits
+  the sockets that changed and those whose time is due. The engine is
+  now 32% to 42% of a CPU from 4800 to 16000 sessions; the SSH client's
+  threads and Ruby are each about as much, and the peer and server
+  (wireguard-go, lightsshd and the kernel) take as much as the whole
+  client process.
+
+A pair in memory keeps the contract of `PairCalls`, so the model "pair"
+holds of it; `mem.rs` has the tests of `pair.rs` for it. Each move of
+the caller queues the pair once on the thread's list and wakes the
+thread; a wake that is too many costs a pass, and none is missing.
 
 ## What has no answer yet
 

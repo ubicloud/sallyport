@@ -165,6 +165,14 @@ module Sallyport
       end
     end
 
+    # Runs the block with the tunnel's handle, for a call into the
+    # library that runs over the tunnel without a descriptor: the SSH
+    # client's sps_open_tunnel. The tunnel stays open while the block
+    # runs, and the library keeps what it needs after.
+    def calling
+      synchronize { Thread.handle_interrupt(Object => :never) { yield handle } }
+    end
+
     # Connects as Net::SSH asks its proxy to, so that a tunnel can be
     # given to Net::SSH.start as the proxy. Net::SSH passes on the options
     # that it was started with, and the timeout among them is used here.

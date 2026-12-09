@@ -7,12 +7,19 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+# The SSH client (src/ssh.rs), which runs its sessions through the
+# tunnel with no descriptors between them.
+ssh = ["dep:russh", "dep:tokio"]
+
 [dependencies]
 base64 = "0.22"
 # boringtun and smoltcp are built from the copies in vendor. The README
 # there says where each is from, and under which license it is.
 boringtun = { path = "vendor/boringtun/boringtun", default-features = false }
 libc = "0.2"
+russh = { version = "0.66", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "macros", "time"], optional = true }
 smoltcp = { path = "vendor/smoltcp", default-features = false, features = [
   "std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-cubic",
   "iface-max-addr-count-8", "iface-max-route-count-2",

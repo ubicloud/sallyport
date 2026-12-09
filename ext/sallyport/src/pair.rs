@@ -8,9 +8,11 @@
 //! Each method here says what carry relies on, and the tests below hold
 //! Linux to it.
 
+use crate::mem;
 use crate::sock::Moved;
 use crate::sys;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::sync::Arc;
 
 // The module "pair" is this contract as the model "conn" has it. The
 // lines of the module are here and beside the calls below.
@@ -126,10 +128,26 @@ pub trait PairCalls {
 
 /// Our end of the pair, and what it has said so far.
 pub struct Pair {
-    fd: OwnedFd,
+    kind: Kind,
     done: bool,
     deaf: bool,
     told: bool,
+}
+
+/// A pair is a socket pair, whose other end Ruby holds, or a pair in
+/// memory, whose other end a caller in this library holds (mem.rs). Both
+/// keep the contract of this file.
+enum Kind {
+    Fd(OwnedFd),
+    Mem(Arc<mem::Core>),
+}
+
+impl Drop for Pair {
+    fn drop(&mut self) {
+        if let Kind::Mem(core) = &self.kind {
+            core.drop_ours();
+        }
+    }
 }
 
 impl PairCalls for Pair {
@@ -145,7 +163,15 @@ impl PairCalls for Pair {
     /// end or shut down its writing, or if we have shut down our reading
     /// (`a_read_gives_the_bytes_and_then_says_why_there_are_no_more`).
     fn read(&mut self, buf: &mut [u8]) -> Took {
-        match sys::read(self.fd.as_raw_fd(), buf) {
+        let fd = match &self.kind {
+            Kind::Fd(fd) => fd.as_raw_fd(),
+            Kind::Mem(core) => {
+                let took = core.read(buf);
+                self.done |= took == Took::End;
+                return took;
+            }
+        };
+        match sys::read(fd, buf) {
             n if n > 0 => Took::Bytes(n as usize),
             0 => {
                 self.done = true;
@@ -168,7 +194,10 @@ impl PairCalls for Pair {
     /// can still read what it is given
     /// (`a_pair_whose_reading_we_stop_refuses_what_ruby_writes`).
     fn stop(&mut self) {
-        sys::shutdown(self.fd.as_raw_fd(), libc::SHUT_RD);
+        match &self.kind {
+            Kind::Fd(fd) => sys::shutdown(fd.as_raw_fd(), libc::SHUT_RD),
+            Kind::Mem(core) => core.stop(),
+        }
         self.done = true;
     }
 
@@ -185,14 +214,16 @@ impl PairCalls for Pair {
     /// hangup: Linux shuts down the end that closes before it tells the
     /// other. No test can hold that moment.
     fn write(&mut self, buf: &[u8]) -> Gave {
-        match sys::send(self.fd.as_raw_fd(), buf) {
-            n if n > 0 => Gave::Bytes(n as usize),
-            0 | sys::AGAIN => Gave::Full,
-            _ => {
-                self.deaf = true;
-                Gave::Refused
-            }
-        }
+        let gave = match &self.kind {
+            Kind::Fd(fd) => match sys::send(fd.as_raw_fd(), buf) {
+                n if n > 0 => Gave::Bytes(n as usize),
+                0 | sys::AGAIN => Gave::Full,
+                _ => Gave::Refused,
+            },
+            Kind::Mem(core) => core.write(buf),
+        };
+        self.deaf |= gave == Gave::Refused;
+        gave
     }
 
     /// Says whether the pair has refused a write.
@@ -205,7 +236,10 @@ impl PairCalls for Pair {
     /// Ends what Ruby reads, after the bytes that were written already
     /// (`ruby_reads_the_end_after_what_it_was_given`).
     fn end(&mut self) {
-        sys::shutdown(self.fd.as_raw_fd(), libc::SHUT_WR);
+        match &self.kind {
+            Kind::Fd(fd) => sys::shutdown(fd.as_raw_fd(), libc::SHUT_WR),
+            Kind::Mem(core) => core.end(),
+        }
         self.told = true;
     }
 
@@ -226,7 +260,11 @@ impl PairCalls for Pair {
     /// of bytes that Ruby left unread when it closed, until a read has
     /// told of them (`a_read_gives_the_bytes_and_then_says_why_there_are_no_more`).
     fn hangup(&self) -> Hangup {
-        match sys::revents(self.fd.as_raw_fd(), 0) {
+        let fd = match &self.kind {
+            Kind::Fd(fd) => fd.as_raw_fd(),
+            Kind::Mem(core) => return core.hangup(),
+        };
+        match sys::revents(fd, 0) {
             r if r & libc::POLLERR != 0 => Hangup::Unread,
             r if r & libc::POLLHUP != 0 => Hangup::Yes,
             _ => Hangup::No,
@@ -236,7 +274,20 @@ impl PairCalls for Pair {
 
 impl Pair {
     pub fn new(fd: OwnedFd) -> Pair {
-        Pair { fd, done: false, deaf: false, told: false }
+        Pair { kind: Kind::Fd(fd), done: false, deaf: false, told: false }
+    }
+
+    /// Our end of a pair in memory.
+    pub fn mem(core: Arc<mem::Core>) -> Pair {
+        Pair { kind: Kind::Mem(core), done: false, deaf: false, told: false }
+    }
+
+    /// Gives a pair in memory its connection's id, by which it tells the
+    /// thread that the caller moved.
+    pub fn bind(&self, id: u64) {
+        if let Kind::Mem(core) = &self.kind {
+            core.bind(id);
+        }
     }
 
     // TLA-pair> \* Pair::shut
@@ -247,7 +298,10 @@ impl Pair {
     /// hangup. Ruby reads what it was given and then the end, and a write
     /// by Ruby fails (`a_pair_that_we_shut_down_is_as_one_that_ruby_closed`).
     pub fn shut(&self) {
-        sys::shutdown(self.fd.as_raw_fd(), libc::SHUT_RDWR);
+        match &self.kind {
+            Kind::Fd(fd) => sys::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR),
+            Kind::Mem(core) => core.shut(),
+        }
     }
 
     /// Sends the status that is the first byte of a connection that Ruby
@@ -255,7 +309,10 @@ impl Pair {
     /// in it takes a byte, unless Ruby has shut down its reading or the
     /// system has no memory for it.
     pub fn say(&self, status: u8) -> bool {
-        sys::send(self.fd.as_raw_fd(), &[status]) == 1
+        match &self.kind {
+            Kind::Fd(fd) => sys::send(fd.as_raw_fd(), &[status]) == 1,
+            Kind::Mem(core) => core.say(status),
+        }
     }
 
     // TLA-pair> \* poll reports that there is something to read when a read would not say
@@ -269,13 +326,22 @@ impl Pair {
     /// when Ruby has no more than about a quarter of the pair left to
     /// read. And it does not report that the pair would refuse a write
     /// (`poll_reports_room_later_than_a_write_finds_it`).
-    pub fn raw(&self) -> RawFd {
-        self.fd.as_raw_fd()
+    ///
+    /// A pair in memory has no descriptor, and poll does not watch it:
+    /// its caller tells the thread itself (mem.rs).
+    pub fn raw(&self) -> Option<RawFd> {
+        match &self.kind {
+            Kind::Fd(fd) => Some(fd.as_raw_fd()),
+            Kind::Mem(_) => None,
+        }
     }
 
     /// Returns how many bytes that Ruby wrote wait to be read.
     pub fn waiting(&self) -> usize {
-        sys::readable(self.fd.as_raw_fd())
+        match &self.kind {
+            Kind::Fd(fd) => sys::readable(fd.as_raw_fd()),
+            Kind::Mem(core) => core.waiting(),
+        }
     }
 }
 
@@ -296,12 +362,12 @@ mod tests {
 
     /// Says whether poll reports that our end has room for a write.
     fn room(ours: &Pair) -> bool {
-        sys::revents(ours.raw(), libc::POLLOUT) & libc::POLLOUT != 0
+        sys::revents(ours.raw().unwrap(), libc::POLLOUT) & libc::POLLOUT != 0
     }
 
     /// Says whether poll reports that our end has something to read.
     fn readable(ours: &Pair) -> bool {
-        sys::revents(ours.raw(), libc::POLLIN) & libc::POLLIN != 0
+        sys::revents(ours.raw().unwrap(), libc::POLLIN) & libc::POLLIN != 0
     }
 
     /// Writes to our end until the pair is full, and returns how many

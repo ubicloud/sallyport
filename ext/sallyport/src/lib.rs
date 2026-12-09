@@ -11,14 +11,18 @@ mod conn;
 mod ctl;
 mod engine;
 mod keys;
+mod mem;
 mod packet;
 mod pair;
 mod peers;
 mod sock;
+#[cfg(feature = "ssh")]
+mod ssh;
 mod sys;
 mod tcp;
 
 use engine::{Cmd, Engine, Knobs, Of, Shared};
+use pair::Pair;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::net::IpAddr;
 use std::os::fd::{IntoRawFd, OwnedFd, RawFd};
@@ -44,6 +48,22 @@ pub struct Handle {
 // TLA-wake> \* command by then, and may even have ended.
 // TLA-wake> CWake(c) == /\ s.cpc[c] = "wake" /\ s' = Woke([s EXCEPT !.cpc[c] = "return"])
 impl Handle {
+    /// Begins a connection whose pair is in memory, for a caller in this
+    /// library, and returns the caller's end. The first byte read from it
+    /// is the status, as sp_connect has it.
+    #[cfg(feature = "ssh")]
+    fn connect_mem(&self, addr: IpAddr, port: u16) -> Result<mem::Stream, c_int> {
+        let core = mem::Core::new(self.shared.clone());
+        let mut cmds = self.shared.cmds.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shared.dead.load(Ordering::Acquire) {
+            return Err(libc::ENETDOWN);
+        }
+        cmds.push(Cmd::Connect { pair: Pair::mem(core.clone()), addr, port });
+        drop(cmds);
+        self.shared.wake();
+        Ok(mem::Stream::new(core))
+    }
+
     /// Makes a socket pair, queues the command that carries our end of
     /// it for the tunnel's thread, and returns Ruby's end. An error is an
     /// errno, which is ENETDOWN if the thread has ended and the system's
@@ -198,7 +218,7 @@ pub unsafe extern "C" fn sp_connect(h: *mut c_void, addr: *const c_char, port: c
     let addr = text(addr).and_then(|addr| addr.parse::<IpAddr>().ok());
     let port = u16::try_from(port).ok().filter(|port| *port != 0);
     let begun = match (addr, port) {
-        (Some(addr), Some(port)) => h.pair(libc::SOCK_STREAM, |fd| Cmd::Connect { fd, addr, port }),
+        (Some(addr), Some(port)) => h.pair(libc::SOCK_STREAM, |fd| Cmd::Connect { pair: Pair::new(fd), addr, port }),
         _ => Err(libc::EINVAL),
     };
     begun.unwrap_or_else(|errno| {

@@ -14,7 +14,7 @@ time goes.
 - The client `netssh` is Net::SSH 8.3.0, with the x25519, ed25519 and
   bcrypt_pbkdf gems.
 - The client `native` is russh 0.66 (with aws-lc-rs) on a tokio runtime
-  of two threads, in `ext/sallyport-ssh`. Ruby binds it with Fiddle in
+  of two threads, then in `ext/sallyport-ssh` (now in `ext/sallyport/src/ssh.rs`). Ruby binds it with Fiddle in
   `lib/sallyport/ssh.rb`. It takes a copy of the descriptor that
   `Tunnel#connect` gives. Each command is a socket pair to Ruby, as a
   connection of sallyport is. It does not check the host key yet.
@@ -108,8 +108,7 @@ Not done here, and worth doing next:
 mise use conda:openssh conda:ruby@4.0          # sshd and Ruby, from conda-forge
 gem install net-ssh x25519 ed25519 bcrypt_pbkdf fiddle
 useradd -r -d /var/empty -s /usr/sbin/nologin sshd; mkdir -p /var/empty
-rake compile
-cargo build --release --manifest-path ext/sallyport-ssh/Cargo.toml
+rake compile                                   # with the feature "ssh"
 go build -C bench/support/sshpeer -o ../../../tmp/bin/sshpeer .
 sudo env "PATH=$PATH" ruby --yjit bench/ssh.rb netssh tunnel 256
 sudo env "PATH=$PATH" ruby --yjit bench/ssh.rb native tunnel 256

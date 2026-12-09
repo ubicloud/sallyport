@@ -573,7 +573,7 @@ impl Phase {
                 (pair, asks(pair, room, holds, left.is_some())?)
             }
         };
-        Some(libc::pollfd { fd: pair.raw(), events, revents: 0 })
+        Some(libc::pollfd { fd: pair.raw()?, events, revents: 0 })
     }
 }
 

@@ -1,5 +1,9 @@
-//! sallyport-ssh: an SSH client in Rust, for a connection that sallyport
-//! made, behind a C ABI that Ruby binds with Fiddle.
+//! An SSH client in Rust, behind a C ABI that Ruby binds with Fiddle.
+//!
+//! A session runs over a connection of a tunnel, through a pair in
+//! memory (mem.rs): no descriptor stands between the tunnel's thread and
+//! the client (sps_open_tunnel). It can also run over any stream socket
+//! that Ruby hands it (sps_open).
 //!
 //! This is an experiment, to compare with Net::SSH. It is russh on a
 //! runtime of tokio that the library starts once. The SSH protocol and
@@ -45,18 +49,23 @@
 //! server opened the channel, and then it carries the channel's bytes.
 //! Any other first byte is followed by the reason, and the end.
 
+use crate::mem;
 use russh::client::{self, Handle};
 use russh::keys::{decode_secret_key, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{cipher, ChannelMsg, Disconnect, Preferred, Sig};
 use std::borrow::Cow;
 use std::ffi::{c_char, c_int, CStr};
+use std::future::Future;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::UnixStream as StdUnixStream;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch, Notify};
@@ -330,8 +339,8 @@ fn failure(kind: u8, text: &str) -> Vec<u8> {
 }
 
 /// Opens the session, and returns its handle and the message for Ruby.
-async fn open(
-    stream: UnixStream,
+async fn open<S: Transport>(
+    stream: impl Future<Output = Result<S, String>>,
     o: &Options,
     seen: Arc<Mutex<Option<String>>>,
     events: mpsc::UnboundedSender<Event>,
@@ -346,6 +355,7 @@ async fn open(
     };
     let client = Client { verify: o.verify, known: o.known.clone(), seen: seen.clone(), events };
     let work = async {
+        let stream = stream.await.map_err(|e| failure(b'C', &e))?;
         let mut handle = match client::connect_stream(Arc::new(config), stream, client).await {
             Ok(handle) => handle,
             Err(russh::Error::UnknownKey) => return Err(failure(b'K', "the host key does not match")),
@@ -375,7 +385,13 @@ async fn open(
 
 /// The task of a session: it opens the session, and then tells Ruby
 /// what happens to it, until it ends or Ruby closes its descriptor.
-async fn run_session(stream: UnixStream, o: Options, ctl: Ctl, state: watch::Sender<State>, close: Arc<Notify>) {
+async fn run_session<S: Transport>(
+    stream: impl Future<Output = Result<S, String>>,
+    o: Options,
+    ctl: Ctl,
+    state: watch::Sender<State>,
+    close: Arc<Notify>,
+) {
     let seen = Arc::new(Mutex::new(None));
     let (events, mut happened) = mpsc::unbounded_channel();
     let opened = tokio::select! {
@@ -471,6 +487,39 @@ fn private_keys(text: &str) -> Result<Vec<PrivateKey>, String> {
     Ok(keys)
 }
 
+/// Reads the options of a session, as sps_open takes them.
+unsafe fn options(
+    user: *const c_char,
+    keys: *const c_char,
+    known: *const c_char,
+    verify: c_int,
+    handshake_ms: c_int,
+    keepalive_s: c_int,
+    keepalive_max: c_int,
+) -> Result<Options, String> {
+    let (Some(user), Some(keys), Some(known)) = (text(user), text(keys), text(known)) else {
+        return Err("the user, the keys and the known keys are text".into());
+    };
+    let keys = private_keys(keys)?;
+    Ok(Options {
+        user: user.to_owned(),
+        keys,
+        known: known
+            .lines()
+            .map(|l| l.split_whitespace().take(2).collect::<Vec<_>>().join(" "))
+            .filter(|l| !l.is_empty())
+            .collect(),
+        verify: match verify {
+            0 => Verify::Never,
+            1 => Verify::AcceptNew,
+            _ => Verify::Always,
+        },
+        handshake: Duration::from_millis(handshake_ms.max(1) as u64),
+        keepalive: (keepalive_s > 0).then(|| Duration::from_secs(keepalive_s as u64)),
+        keepalive_max: keepalive_max.max(0) as usize,
+    })
+}
+
 /// Starts a session on a copy of `fd`, which is a connected stream
 /// socket, so the caller may close `fd` at once. `keys` holds the private
 /// keys, `known` the known host keys a line each, and `verify` is 0 to
@@ -499,33 +548,12 @@ pub unsafe extern "C" fn sps_open(
     err: *mut c_char,
     errlen: usize,
 ) -> c_int {
-    let (Some(user), Some(keys), Some(known)) = (text(user), text(keys), text(known)) else {
-        put(err, errlen, "the user, the keys and the known keys are text");
-        return -1;
-    };
-    let keys = match private_keys(keys) {
-        Ok(keys) => keys,
+    let options = match options(user, keys, known, verify, handshake_ms, keepalive_s, keepalive_max) {
+        Ok(o) => o,
         Err(e) => {
             put(err, errlen, &e);
             return -1;
         }
-    };
-    let options = Options {
-        user: user.to_owned(),
-        keys,
-        known: known
-            .lines()
-            .map(|l| l.split_whitespace().take(2).collect::<Vec<_>>().join(" "))
-            .filter(|l| !l.is_empty())
-            .collect(),
-        verify: match verify {
-            0 => Verify::Never,
-            1 => Verify::AcceptNew,
-            _ => Verify::Always,
-        },
-        handshake: Duration::from_millis(handshake_ms.max(1) as u64),
-        keepalive: (keepalive_s > 0).then(|| Duration::from_secs(keepalive_s as u64)),
-        keepalive_max: keepalive_max.max(0) as usize,
     };
     let copy = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0);
     if copy < 0 {
@@ -534,21 +562,43 @@ pub unsafe extern "C" fn sps_open(
     }
     let copy = OwnedFd::from_raw_fd(copy);
     let _guard = runtime().enter();
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let started = (|| {
+    let stream = (|| {
         let std = StdUnixStream::from(copy);
         std.set_nonblocking(true)?;
-        let stream = UnixStream::from_std(std)?;
+        UnixStream::from_std(std)
+    })();
+    match stream {
+        Ok(stream) => start(async move { Ok(stream) }, options, hub, out, err, errlen),
+        Err(e) => {
+            put(err, errlen, &e.to_string());
+            -1
+        }
+    }
+}
+
+/// Starts the task of a session over the stream that `stream` gives,
+/// and returns as sps_open does.
+unsafe fn start<S: Transport>(
+    stream: impl Future<Output = Result<S, String>> + Send + 'static,
+    options: Options,
+    hub: *const Hub,
+    out: *mut *const Session,
+    err: *mut c_char,
+    errlen: usize,
+) -> c_int {
+    let _guard = runtime().enter();
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let started = (|| {
         if hub.is_null() {
             let (ours, theirs) = seqpacket_pair()?;
-            Ok::<_, io::Error>((stream, Ctl::Own(Seq::new(ours)?), theirs.into_raw_fd()))
+            Ok::<_, io::Error>((Ctl::Own(Seq::new(ours)?), theirs.into_raw_fd()))
         } else {
             let id = NEXT.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff;
-            Ok((stream, Ctl::Hub((*hub).0.clone(), id.to_be_bytes()), id as c_int))
+            Ok((Ctl::Hub((*hub).0.clone(), id.to_be_bytes()), id as c_int))
         }
     })();
     match started {
-        Ok((stream, ctl, returned)) => {
+        Ok((ctl, returned)) => {
             let (state, watching) = watch::channel(State::Opening);
             let close = Arc::new(Notify::new());
             runtime().spawn(run_session(stream, options, ctl, state, close.clone()));
@@ -560,6 +610,100 @@ pub unsafe extern "C" fn sps_open(
             -1
         }
     }
+}
+
+/// What a session runs over.
+pub trait Transport: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Transport for T {}
+
+/// A connection of a tunnel, through a pair in memory, as tokio reads
+/// and writes it.
+struct Tunneled(mem::Stream);
+
+impl AsyncRead for Tunneled {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let room = buf.initialize_unfilled();
+        match self.0.poll_read(cx, room) {
+            Poll::Ready(Ok(n)) => {
+                buf.advance(n);
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl AsyncWrite for Tunneled {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        self.0.poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0.shutdown();
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Opens a session to `port` of `addr` through the tunnel `tunnel`
+/// (from sp_open), with no descriptor between the tunnel and the client.
+/// The rest is as sps_open has it. The tunnel's status, as sp_connect
+/// gives it, comes first: a session whose connection the tunnel could
+/// not make fails as one whose server did not answer.
+///
+/// # Safety
+/// `tunnel` came from sp_open, and is open. The text arguments are C
+/// strings, and `out` and `err` are as sps_open has them.
+#[no_mangle]
+pub unsafe extern "C" fn sps_open_tunnel(
+    tunnel: *mut std::ffi::c_void,
+    addr: *const c_char,
+    port: c_int,
+    user: *const c_char,
+    keys: *const c_char,
+    known: *const c_char,
+    verify: c_int,
+    handshake_ms: c_int,
+    keepalive_s: c_int,
+    keepalive_max: c_int,
+    hub: *const Hub,
+    out: *mut *const Session,
+    err: *mut c_char,
+    errlen: usize,
+) -> c_int {
+    let options = match options(user, keys, known, verify, handshake_ms, keepalive_s, keepalive_max) {
+        Ok(o) => o,
+        Err(e) => {
+            put(err, errlen, &e);
+            return -1;
+        }
+    };
+    let addr = text(addr).and_then(|a| a.parse().ok());
+    let port = u16::try_from(port).ok().filter(|p| *p != 0);
+    let (Some(addr), Some(port)) = (addr, port) else {
+        put(err, errlen, "the address is not an IP address, or the port not a port");
+        return -1;
+    };
+    let stream = match (*tunnel.cast::<crate::Handle>()).connect_mem(addr, port) {
+        Ok(stream) => Tunneled(stream),
+        Err(errno) => {
+            put(err, errlen, &io::Error::from_raw_os_error(errno).to_string());
+            return -1;
+        }
+    };
+    let connected = async move {
+        let mut stream = stream;
+        match stream.read_u8().await {
+            Ok(0) => Ok(stream),
+            Ok(code) => Err(format!("the tunnel could not connect (status {code})")),
+            Err(e) => Err(format!("the tunnel could not connect: {e}")),
+        }
+    };
+    start(connected, options, hub, out, err, errlen)
 }
 
 /// Ends a session, as closing its descriptor does. It is how a session

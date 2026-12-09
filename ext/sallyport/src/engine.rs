@@ -3,7 +3,9 @@
 
 use crate::config::Config;
 use crate::conn::status;
+use crate::mem;
 use crate::packet::describe;
+use crate::pair::Pair;
 use crate::peers::{Dropped, Peers};
 use crate::sys;
 use crate::tcp::Stack;
@@ -21,14 +23,30 @@ const TICK: Duration = Duration::from_millis(250);
 /// is dropped when the buffer fills, and one that has been taken is not.
 const UDP_BATCH: usize = 1024;
 
+/// The longest that a turn of the stack waits after the last, however
+/// long the last took.
+const PACE: Duration = Duration::from_millis(2);
+
 /// A command is what a call into the library asks of a tunnel's thread.
 /// It carries our end of a socket pair, which is closed if the command is
 /// dropped. The caller has the other end, and the thread answers on the
 /// pair.
 pub enum Cmd {
-    Connect { fd: OwnedFd, addr: IpAddr, port: u16 },
-    Listen { fd: OwnedFd, port: u16, backlog: usize },
-    Tell { fd: OwnedFd, of: Of },
+    /// The pair is a socket pair, or a pair in memory (mem.rs).
+    Connect {
+        pair: Pair,
+        addr: IpAddr,
+        port: u16,
+    },
+    Listen {
+        fd: OwnedFd,
+        port: u16,
+        backlog: usize,
+    },
+    Tell {
+        fd: OwnedFd,
+        of: Of,
+    },
 }
 
 /// What a caller may ask the thread to tell of the tunnel.
@@ -87,6 +105,9 @@ pub struct Shared {
     /// which is the last to hold it, once the thread has ended.
     pub eventfd: OwnedFd,
     pub stop: AtomicBool,
+    /// The pairs in memory whose callers moved since the thread last
+    /// looked (mem.rs).
+    pub kicked: Mutex<Vec<Arc<mem::Core>>>,
     /// How many milliseconds the thread may take to end its connections
     /// in order, once it is told to stop.
     pub linger: AtomicU32,
@@ -156,6 +177,14 @@ pub struct Engine {
     stirred: bool,
     /// When the stack next has a timer, as it said after its last turn.
     stack_due: Option<Instant>,
+    /// When the stack's last turn ended, and how long it took. A turn
+    /// passes over every socket, so it costs more as connections grow.
+    /// The next turn waits at least as long as the last took: then the
+    /// passes take no more than about half the thread, and what arrives
+    /// meanwhile is done in one turn. With few connections a turn is
+    /// short and nothing waits.
+    turned: Instant,
+    turn_took: Duration,
     buf: Vec<u8>,
     /// These count the datagrams that have arrived, and the packets that
     /// the stack has sent.
@@ -187,6 +216,7 @@ impl Engine {
             dead: AtomicBool::new(false),
             eventfd,
             stop: AtomicBool::new(false),
+            kicked: Mutex::default(),
             linger: AtomicU32::new(0),
         });
         let engine = Engine {
@@ -199,6 +229,8 @@ impl Engine {
             next_tick: Instant::now(),
             stirred: true,
             stack_due: None,
+            turned: Instant::now(),
+            turn_took: Duration::ZERO,
             buf: vec![0; 65536],
             datagrams: 0,
             packets: 0,
@@ -227,8 +259,8 @@ impl Engine {
         for cmd in cmds {
             self.stirred |= !matches!(cmd, Cmd::Tell { .. });
             match cmd {
-                Cmd::Connect { fd, addr, port } if self.peers.reaches(&addr) => self.stack.connect(fd, addr, port),
-                Cmd::Connect { fd, .. } => Stack::refuse(fd, status::NO_ROUTE),
+                Cmd::Connect { pair, addr, port } if self.peers.reaches(&addr) => self.stack.connect(pair, addr, port),
+                Cmd::Connect { pair, .. } => Stack::refuse(pair, status::NO_ROUTE),
                 Cmd::Listen { fd, port, backlog } => self.stack.listen(fd, port, backlog),
                 Cmd::Tell { fd, of } => {
                     // The length goes before the text, so that a caller
@@ -239,6 +271,12 @@ impl Engine {
                     self.telling.push(Telling { fd, text, sent: 0 });
                 }
             }
+        }
+        // A caller of a pair in memory moved: its connection has cause.
+        let kicked = std::mem::take(&mut *self.shared.kicked.lock().unwrap_or_else(|e| e.into_inner()));
+        if !kicked.is_empty() {
+            self.stirred = true;
+            self.stack.kick(kicked.iter().map(|core| core.unqueue()));
         }
     }
 
@@ -339,10 +377,21 @@ impl Engine {
         let reported = fds.get(2).is_none_or(|set| set.revents != 0);
         let due = self.stack_due.is_some_and(|at| Instant::now() >= at);
         if self.stirred || reported || due || ticked {
+            // The wait is short (a turn's length, at most PACE), and the
+            // kernel holds the datagrams that arrive meanwhile.
+            let early = (self.turned + self.turn_took.min(PACE)).saturating_duration_since(Instant::now());
+            if !early.is_zero() {
+                std::thread::sleep(early);
+                self.udp_in();
+                self.commands();
+            }
             self.stirred = false;
+            let began = Instant::now();
             self.stack.turn();
             self.flush();
             self.stack_due = self.stack.poll_delay().map(|delay| Instant::now() + delay);
+            self.turned = Instant::now();
+            self.turn_took = self.turned - began;
         }
         self.tell();
 

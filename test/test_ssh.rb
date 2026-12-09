@@ -3,7 +3,7 @@
 require_relative "helper"
 require "tmpdir"
 
-# The tests of the SSH client in ext/sallyport-ssh. Each holds it to a
+# The tests of the SSH client in ext/sallyport/src/ssh.rs. Each holds it to a
 # care that Ubicloud's Sshable and monitor take with Net::SSH, which
 # bench/ssh.md lists. The server is bench/support/lightsshd, on the
 # loopback interface, or OpenSSH's sshd where only it will do.
@@ -11,13 +11,17 @@ require "tmpdir"
 # They are skipped unless the client is built, lightsshd is built into
 # tmp/bin, and ssh-keygen is on PATH:
 #
-#   cargo build --release --manifest-path ext/sallyport-ssh/Cargo.toml
+#   rake compile   # builds the library with the feature "ssh"
 #   go build -C bench/support/lightsshd -o ../../../tmp/bin/lightsshd .
 class TestSSH < Minitest::Test
   include Helper
 
   LIGHTSSHD = Helper.fixture("lightsshd")
-  BUILT = File.exist?(File.expand_path("../ext/sallyport-ssh/target/release/libsallyport_ssh.so", __dir__))
+  BUILT = begin
+    !!Sallyport::Native::LIB["sps_open_tunnel"]
+  rescue Fiddle::DLError
+    false
+  end
   KEYGEN = ENV["PATH"].split(":").map { |d| File.join(d, "ssh-keygen") }.find { |p| File.executable?(p) }
 
   require "sallyport/ssh" if BUILT
@@ -241,7 +245,7 @@ class TestSSH < Minitest::Test
     @closers << -> { hub.close }
     fds = Dir.children("/proc/self/fd").size
     sessions = Array.new(8) { session(port, key, hub:) }
-    sessions.each { it.open(now + 10) }
+    sessions.each { |s| s.open(now + 10) }
     assert_equal 8, hub.size
     # The library keeps the TCP socket and its end of the pair.
     assert_operator Dir.children("/proc/self/fd").size - fds, :<=, 2 * 8
@@ -332,5 +336,50 @@ class TestSSH < Minitest::Test
     @closers << -> { ssh.close }
     assert_equal "through\n", ssh.cmd("echo through", timeout: 10)
     assert_equal 1 << 20, ssh.cmd("head -c #{1 << 20} /dev/zero", timeout: 10).bytesize
+  end
+
+  # A session that the tunnel carries with no descriptor between them:
+  # the client reads and writes the connection's pair in memory. It
+  # opens, runs commands both ways in bulk, ends when its server ends,
+  # and takes no descriptor of its own beyond the hub's.
+  def test_a_session_through_a_tunnel_in_memory
+    port, key = server
+    a, b = pair
+    listener = a.listen(22)
+    relay = Thread.new do
+      loop do
+        inside = listener.accept(timeout: 5)
+        Thread.new do
+          outside = TCPSocket.new("127.0.0.1", port)
+          [Thread.new { IO.copy_stream(inside, outside) rescue nil; outside.close_write rescue nil },
+           Thread.new { IO.copy_stream(outside, inside) rescue nil; inside.close_write rescue nil }].each(&:join)
+          [inside, outside].each(&:close)
+        end
+      end
+    end
+    @closers << -> { relay.kill.join }
+    hub = SSH::Hub.new
+    @closers << -> { hub.close }
+    fds = Dir.children("/proc/self/fd").size
+    sessions = Array.new(4) { SSH.new(b, "anyone", keys: [key], host: "10.9.0.1", hub:) }
+    @closers << -> { sessions.each(&:close) }
+    sessions.each { |s| s.open(now + 10) }
+    # The sessions take none here; the relay on the other tunnel takes
+    # two a connection, and one more for the TCP socket to the server.
+    assert_operator Dir.children("/proc/self/fd").size - fds, :<=, 4 * 3
+    sessions.each_with_index { |s, i| assert_equal "#{i}\n", s.cmd("echo #{i}", timeout: 10) }
+    assert_equal 1 << 20, sessions[0].cmd("head -c #{1 << 20} /dev/zero", timeout: 10).bytesize
+    assert_equal "x" * (1 << 20), sessions[2].cmd("cat", stdin: "x" * (1 << 20), timeout: 10)
+  end
+
+  # A tunnel that cannot make the connection fails the session, with the
+  # tunnel's reason.
+  def test_a_session_through_a_tunnel_that_cannot_connect
+    _, key = server
+    _, b = pair
+    ssh = SSH.new(b, "anyone", keys: [key], host: "10.9.0.1", port: 2222)
+    @closers << -> { ssh.close }
+    error = assert_raises(SSH::ConnectionError) { ssh.open(now + 10) }
+    assert_match(/tunnel could not connect/, error.message)
   end
 end

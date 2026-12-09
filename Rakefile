@@ -4,7 +4,7 @@ require "rake/testtask"
 
 desc "Build the Rust library"
 task :compile do
-  sh "cargo", "build", "--release", "--locked", "--manifest-path", "ext/sallyport/Cargo.toml"
+  sh "cargo", "build", "--release", "--locked", "--features", "ssh", "--manifest-path", "ext/sallyport/Cargo.toml"
 end
 
 desc "Run the Rust library's unit tests"

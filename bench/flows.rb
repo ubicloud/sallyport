@@ -9,7 +9,7 @@
 #
 #   ruby bench/flows.rb CLIENT MODEL SESSIONS [PERIOD] [SECONDS]
 #
-# CLIENT is netssh, for Net::SSH, or native, for ext/sallyport-ssh.
+# CLIENT is netssh, for Net::SSH, or native, for ext/sallyport/src/ssh.rs.
 # MODEL is how Ruby drives the sessions:
 #
 #   pool  THREADS threads (32, as the monitor's max_health_monitor_threads)
@@ -154,6 +154,12 @@ when "native"
   hub = Sallyport::SSH::Hub.new if ENV["HUB"] == "1"
   open_session = lambda do
     tunnel, host, = next_link.call
+    # MEM=1 opens the session through the tunnel with no descriptor
+    # between them (the pair is in memory).
+    if ENV["MEM"] == "1"
+      next Sallyport::SSH.new(tunnel, "rhizome", keys: [key], verify: :never, host:,
+                              keepalive_interval: Integer(ENV.fetch("KEEPALIVE", "3")), hub:)
+    end
     socket = tunnel.connect(host, 22, timeout: 10)
     # KEEPALIVE is the seconds of quiet before a keepalive (3, as in
     # Sshable), or 0 for none. Net::SSH sends them only while its loop
@@ -166,7 +172,7 @@ else
   abort "CLIENT is netssh or native"
 end
 
-puts "#{client_kind}#{" hub" if ENV["HUB"] == "1"} #{model}#{", #{links.size} tunnels" if links.size > 1}, #{sessions_wanted} sessions, a command each every #{period} s, #{RUBY_DESCRIPTION}"
+puts "#{client_kind}#{" hub" if ENV["HUB"] == "1"}#{" mem" if ENV["MEM"] == "1"} #{model}#{", #{links.size} tunnels" if links.size > 1}, #{sessions_wanted} sessions, a command each every #{period} s, #{RUBY_DESCRIPTION}"
 
 # Opening. Net::SSH's start waits, so threads open in parallel. The
 # native client opens without waiting, and as many handshakes as
