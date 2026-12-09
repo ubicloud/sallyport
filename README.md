@@ -407,6 +407,17 @@ copy in this repository mends a fault where a deviation is named, and
   on data that it sends again. The stream then ends one retransmission
   later. The deviation `fin-after-old-data` mends this
   (`a_fin_that_comes_with_bytes_again_is_taken`).
+- A socket drops a segment whose ACK is older than the oldest byte that
+  it waits to have acknowledged, and drops the data and the FIN of the
+  segment with it. RFC 9293 has only such an ACK ignored, and the rest
+  of the segment processed (section 3.10.7.4). When the path reorders
+  two segments of the peer, the second can arrive first with a newer
+  ACK. The socket then drops the data of the first, and waits for the
+  peer to send it again. The deviation `old-ack` mends this: the socket
+  ignores the ACK and takes the rest. A challenge ACK still answers an
+  ACK that is older by more than the widest window that the peer told
+  of, and its segment is dropped, as RFC 5961 says in section 5
+  (`test_established_old_ack_with_data`, among the tests of the copy).
 - The `Debug` of a TCP socket writes every byte of its two buffers,
   whether or not they hold anything. For two buffers of 256 KiB that is
   1.6 MB of text, which takes 10 ms. The deviation `ring-debug` mends
