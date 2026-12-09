@@ -38,6 +38,11 @@
 #                       "large" checks it. Its lines are those of any
 #                       variant, and it too can be one that must fail.
 #
+# TLC's configuration holds a number, a string, a name or a set of them.
+# It cannot hold a value such as a record. Such a value goes into the
+# module as a definition, and the configuration replaces the constant
+# with that definition.
+#
 # A module that has no configuration is not checked alone. Another model
 # has to name it, as "INSTANCE NAME", and is checked with it.
 #
@@ -191,12 +196,30 @@ def write(dir, name, statements)
   File.write(File.join(dir, "#{name}.cfg"), text)
 end
 
+# Has each constant of a run whose value the configuration cannot hold
+# replaced by a definition, which has a name of its own. Returns the
+# definitions.
+def define(model, variant, statements)
+  run = [model.name, variant&.name].compact.join("_").tr("-", "_")
+  statements.select { |keyword, _| keyword.start_with?("CONSTANT") }.flat_map do |_, lines|
+    lines.filter_map do |line|
+      constant, value = line.match(/\A(\w+)\s*=\s*(.*)\z/)&.captures
+      next unless value&.match?(/\[|<</)
+
+      line.replace("#{constant} <- #{run}_#{constant}")
+      "#{run}_#{constant} == #{value}"
+    end
+  end
+end
+
 # Writes each model's module and its configurations into a directory.
 # Returns each run that TLC is to make: the model, the variant or nil,
 # and the statements of the configuration.
 def extract(dir)
   FileUtils.mkdir_p(dir)
   gather.flat_map do |model|
+    runs = model.cfg.empty? ? [] : [[model, nil, statements(model.cfg)]]
+    runs += model.variants.each_value.map { |v| [model, v, vary(model, v)] } unless runs.empty?
     out = ["---- MODULE #{model.name} ----",
            "\\* tools/tla made this from the TLA-#{model.name}> lines of the source. Change those."]
     last = nil
@@ -205,10 +228,13 @@ def extract(dir)
       out << text
       last = [file, at]
     end
-    File.write(File.join(dir, "#{model.name}.tla"), "#{out.join("\n")}\n====\n")
-    next [] if model.cfg.empty?
-
-    runs = [[model, nil, statements(model.cfg)]] + model.variants.each_value.map { |v| [model, v, vary(model, v)] }
+    defined = runs.flat_map { |_, variant, statements| define(model, variant, statements) }
+    unless defined.empty?
+      names = defined.map { |line| line[/\A\w+/] }
+      abort "#{model.name}: two runs give a value the name #{names.find { |n| names.count(n) > 1 }}" if names.uniq != names
+      out << "\\* The values that the configurations of the runs cannot hold." << defined
+    end
+    File.write(File.join(dir, "#{model.name}.tla"), "#{out.flatten.join("\n")}\n====\n")
     runs.each { |_, variant, statements| write(dir, [model.name, variant&.name].compact.join("."), statements) }
   end
 end
