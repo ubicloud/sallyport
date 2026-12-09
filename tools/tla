@@ -31,7 +31,8 @@
 #                       TLC's configuration is a statement. It takes the
 #                       place of the model's statement of that kind. A
 #                       variant that has many states can so leave out the
-#                       properties that TLC takes long to check.
+#                       properties that TLC takes long to check. A keyword
+#                       alone leaves out the statement of that kind.
 #   TLA-NAME.large/V> CONSTANT = VALUE
 #                       V is a large variant. TLC takes long over it on a
 #                       small computer, so "check" leaves it out, and
@@ -181,7 +182,7 @@ def vary(model, variant)
   kind = ->(keyword) { keyword.sub(/(?:IES|Y|S)\z/, "") }
   variant.statements.each do |statement|
     all.reject! { |keyword, _| kind.(keyword) == kind.(statement[0]) }
-    all << statement
+    all << statement unless statement[1].join.strip.empty?
   end
   return all unless variant.fails
 
