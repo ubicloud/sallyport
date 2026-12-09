@@ -41,11 +41,12 @@
 //!   and `lost`, the count of segments that the path has lost. `expires`
 //!   says that a timer may expire, and `loses` that the path may lose a
 //!   segment.
-//! - `dispatch`, `timer`, `tick` and `read` have `e`, `k` and `outs`. An
-//!   element of `outs` is the socket afterwards and the segments that it
-//!   sent. A tick is the end of the second in which a socket sends no
-//!   other challenge ACK. A read is the program of an end in `c.reads`,
-//!   which reads all that the socket has for it.
+//! - `dispatch`, `timer`, `tick`, `read` and `close` have `e`, `k` and
+//!   `outs`. An element of `outs` is the socket afterwards and the segments
+//!   that it sent. A tick is the end of the second in which a socket sends
+//!   no other challenge ACK. A read is the program of an end in `c.reads`,
+//!   which reads all that the socket has for it. A close is the program of
+//!   an end that closes its stream.
 //! - `deliver` has `e`, `k`, `g`, the segment that arrives, and `outs`.
 //!
 //! A step that has no `e` is of either end. The test makes the socket of
@@ -60,13 +61,15 @@
 //! The test gives a socket and a segment with the fields that those of the
 //! file have, and with no other. So it can learn to give a field before a
 //! model has it. To make a socket, it reads each field that it knows from a
-//! socket of the file.
+//! socket of the file. A socket that has no field `state` is in the state
+//! ESTABLISHED, and a segment that has no field `fin` has no FIN.
 //!
-//! A sequence number of the model counts the octets of a stream from 0.
-//! The model has no clock. A timer expires when the path says that one
-//! may, and the second after a challenge ACK ends at any time. The second
-//! part has no path: the file has a `timer` step wherever a timer runs,
-//! and the timer of a made socket expires for each.
+//! A sequence number of the model counts the octets of a stream from 0,
+//! and then the FIN. The model has no clock. A timer expires, and the
+//! second after a challenge ACK ends, when the path says that a timer may
+//! expire. The model has no end of TIME-WAIT, so the timer of that state
+//! never expires. The second part has no path: the file has a `timer` step
+//! wherever a timer runs, and the timer of a made socket expires for each.
 
 use super::*;
 use core::cell::RefCell;
@@ -434,6 +437,43 @@ fn has_socket(c: &Value, e: usize) -> bool {
     !c.names().contains("sockets") || c.set("sockets").contains(&Value::str(ENDS[e]))
 }
 
+/// The model names each state that a socket can be in, as this table does.
+const STATES: [(&str, State); 8] = [
+    ("established", State::Established),
+    ("close-wait", State::CloseWait),
+    ("fin-wait-1", State::FinWait1),
+    ("fin-wait-2", State::FinWait2),
+    ("closing", State::Closing),
+    ("last-ack", State::LastAck),
+    ("time-wait", State::TimeWait),
+    ("closed", State::Closed),
+];
+
+/// The state that the model names `name`.
+fn state_named(name: &str) -> State {
+    let found = STATES.iter().find(|(named, _)| *named == name);
+    found
+        .unwrap_or_else(|| panic!("the test knows no state {name}"))
+        .1
+}
+
+/// The name that the model has for a state.
+fn name_of(state: State) -> &'static str {
+    let found = STATES.iter().find(|(_, of)| *of == state);
+    found
+        .unwrap_or_else(|| panic!("the model has no state {state}"))
+        .0
+}
+
+/// The answer says whether a socket in the state has taken the FIN of the
+/// other end.
+fn fin_taken(state: State) -> bool {
+    matches!(
+        state,
+        State::CloseWait | State::Closing | State::LastAck | State::TimeWait | State::Closed
+    )
+}
+
 /// The function gives the value of the octet that the stream of the end
 /// `e` has at the sequence number `at`.
 fn octet(e: usize, at: i64) -> u8 {
@@ -453,8 +493,10 @@ struct Segment {
 impl Segment {
     fn of(repr: &TcpRepr) -> Segment {
         assert!(
-            matches!(repr.control, TcpControl::None | TcpControl::Psh)
-                && repr.window_scale.is_none()
+            matches!(
+                repr.control,
+                TcpControl::None | TcpControl::Psh | TcpControl::Fin
+            ) && repr.window_scale.is_none()
                 && repr.max_seg_size.is_none()
                 && !repr.sack_permitted
                 && repr.sack_ranges == [None, None, None]
@@ -485,6 +527,21 @@ enum Kind {
     Deliver,
     Tick,
     Read,
+    Close,
+}
+
+impl Kind {
+    /// The name of the step of the event.
+    fn act(self) -> &'static str {
+        match self {
+            Kind::Dispatch => "dispatch",
+            Kind::Timer => "timer",
+            Kind::Deliver => "deliver",
+            Kind::Tick => "tick",
+            Kind::Read => "read",
+            Kind::Close => "close",
+        }
+    }
 }
 
 /// An event at an end. `lose` says that the path loses the segment that
@@ -595,14 +652,22 @@ impl<'a> World<'a> {
         let mut s = Socket::new(rx_buffer, tx_buffer);
         s.set_ack_delay(None);
         s.set_nagle_enabled(false);
-        s.state = State::Established;
-        s.tuple = Some(TUPLE);
+        s.state = match k.has("state") {
+            true => state_named(k.text("state")),
+            false => State::Established,
+        };
+        // A socket that has closed has no remote.
+        s.tuple = (s.state != State::Closed).then_some(TUPLE);
+        s.rx_fin_received = fin_taken(s.state);
+        let fin = i64::from(s.rx_fin_received);
         s.local_seq_no = own + k.int("una") as usize;
         s.remote_last_seq = own + k.int("nxt") as usize;
         s.remote_max_seq = own + k.int("max") as usize;
         s.local_rx_last_ack = Some(s.local_seq_no);
         s.local_rx_dup_acks = dups;
-        s.remote_seq_no = other + k.int("read") as usize;
+        // The number that the socket has for the octets of the remote that
+        // it has not read counts the FIN, which comes after them.
+        s.remote_seq_no = other + (k.int("read") + fin) as usize;
         s.remote_last_ts = Some(now);
         s.remote_mss = size(c, "mss", e) as usize;
         s.congestion_controller.inner_mut().set_mss(s.remote_mss);
@@ -620,13 +685,13 @@ impl<'a> World<'a> {
         // The receive buffer has the octets that the program has not read,
         // and beyond them the octets that came out of order.
         let (read, rcv) = (k.int("read"), k.int("rcv"));
-        let taken: Vec<u8> = (read..rcv).map(|at| octet(1 - e, at)).collect();
+        let taken: Vec<u8> = (read..rcv - fin).map(|at| octet(1 - e, at)).collect();
         Self::fill(&mut s.rx_buffer, &taken);
         for held in k.set("held") {
             let Value::Int(held) = held else {
                 panic!("{held} is no number of an octet")
             };
-            let at = (held - rcv) as usize;
+            let at = (held - (rcv - fin)) as usize;
             assert_eq!(s.rx_buffer.write_unallocated(at, &[octet(1 - e, *held)]), 1);
             s.assembler.add(at, 1).unwrap();
         }
@@ -655,6 +720,9 @@ impl<'a> World<'a> {
             "probe" => Timer::ZeroWindowProbe {
                 expires_at: now + wait,
                 delay: wait,
+            },
+            "close" => Timer::Close {
+                expires_at: now + CLOSE_DELAY,
             },
             timer => panic!("the test knows no timer {timer}"),
         };
@@ -829,12 +897,18 @@ impl<'a> World<'a> {
         }
     }
 
+    /// The model's number of the first octet that the program of the end `e`
+    /// has not read.
+    fn unread(e: usize, s: &Socket) -> i64 {
+        Self::number(1 - e, s.remote_seq_no) - i64::from(s.rx_fin_received)
+    }
+
     /// The socket of the model that the socket of an end is.
     fn socket(&self, e: usize) -> Value {
         let End { socket: s, now } = self.at(e);
-        assert_eq!(s.state, State::Established);
-        let read = Self::number(1 - e, s.remote_seq_no);
-        let rcv = read + s.rx_buffer.len() as i64;
+        let read = Self::unread(e, s);
+        let taken = read + s.rx_buffer.len() as i64;
+        let rcv = taken + i64::from(s.rx_fin_received);
         let held = s.assembler.iter_data().flat_map(|(from, to)| from..to);
         let told = s.remote_last_ack.expect("a segment was sent")
             + ((s.remote_last_win as usize) << self.shifts[e]);
@@ -843,7 +917,7 @@ impl<'a> World<'a> {
             Timer::Retransmit { .. } => "rto",
             Timer::FastRetransmit => "fast",
             Timer::ZeroWindowProbe { .. } => "probe",
-            Timer::Close { .. } => panic!("no socket of the model closes"),
+            Timer::Close { .. } => "close",
         };
         // The model has an edge from the start, where the code has none
         // until the socket sends a segment that is no SYN.
@@ -862,13 +936,14 @@ impl<'a> World<'a> {
             ("rcv", Value::Int(rcv)),
             (
                 "held",
-                Value::Set(held.map(|at| Value::Int(rcv + at as i64)).collect()),
+                Value::Set(held.map(|at| Value::Int(taken + at as i64)).collect()),
             ),
             ("read", Value::Int(read)),
             ("owes", Value::Bool(s.ack_to_transmit())),
             ("told", Value::Int(Self::number(1 - e, told))),
             ("far", Value::Int(far)),
             ("hush", Value::Bool(*now < s.challenge_ack_timer)),
+            ("state", Value::str(name_of(s.state))),
         ])
         .only(&self.steps.socket)
     }
@@ -883,6 +958,7 @@ impl<'a> World<'a> {
                 "win",
                 Value::Int(i64::from(sent.window_len) << self.shifts[e]),
             ),
+            ("fin", Value::Bool(sent.control == TcpControl::Fin)),
         ]);
         match &self.steps.segment {
             Some(names) => all.only(names),
@@ -893,8 +969,13 @@ impl<'a> World<'a> {
     /// The segment from an end that a segment of the model is.
     fn arriving(&self, e: usize, g: &Value) -> Segment {
         let (seq, len) = (g.int("seq"), g.int("len"));
+        let fin = g.has("fin") && g.bool("fin");
         let segment = Segment {
-            control: TcpControl::None,
+            control: if fin {
+                TcpControl::Fin
+            } else {
+                TcpControl::None
+            },
             seq_number: Self::FIRST[e] + seq as usize,
             ack_number: Self::FIRST[1 - e] + g.int("ack") as usize,
             window_len: (g.int("win") >> self.shifts[e]) as u16,
@@ -997,7 +1078,7 @@ impl<'a> World<'a> {
                     });
                 }
             }
-            if *now < s.challenge_ack_timer {
+            if *now < s.challenge_ack_timer && path.bool("expires") {
                 events.push(Event {
                     kind: Kind::Tick,
                     e,
@@ -1008,6 +1089,16 @@ impl<'a> World<'a> {
             if self.c.set("reads").contains(&Value::str(ENDS[e])) && !s.rx_buffer.is_empty() {
                 events.push(Event {
                     kind: Kind::Read,
+                    e,
+                    lose: false,
+                    g: None,
+                });
+            }
+            // The test does not say when a program closes its stream: the
+            // file does.
+            if self.steps.find(self.c, "close", &self.when(e)).is_some() {
+                events.push(Event {
+                    kind: Kind::Close,
                     e,
                     lose: false,
                     g: None,
@@ -1050,7 +1141,16 @@ impl<'a> World<'a> {
             payload_len: repr.buffer_len(),
             hop_limit: 64,
         });
-        assert!(socket.accepts(cx, &ip_repr, &repr));
+        // A socket that has closed takes no segment. The interface answers
+        // with a reset, which the model does not have.
+        if !socket.accepts(cx, &ip_repr, &repr) {
+            assert_eq!(
+                socket.state,
+                State::Closed,
+                "a socket that takes no segment"
+            );
+            return None;
+        }
         socket.process(cx, &ip_repr, &repr)
     }
 
@@ -1091,7 +1191,7 @@ impl<'a> World<'a> {
     /// The program reads all that the socket has taken. The octets must be
     /// those of the stream.
     fn read(&mut self, e: usize) -> Result<(), String> {
-        let from = Self::number(1 - e, self.at(e).socket.remote_seq_no);
+        let from = Self::unread(e, &self.at(e).socket);
         let socket = &mut self.at_mut(e).socket;
         let mut data = vec![0; socket.rx_buffer.len()];
         let mut got = 0;
@@ -1115,7 +1215,7 @@ impl<'a> World<'a> {
                 Self::same(e, "sent", e, seq + at as i64, *data)?;
             }
         }
-        let read = Self::number(1 - e, self.at(e).socket.remote_seq_no);
+        let read = Self::unread(e, &self.at(e).socket);
         let socket = &mut self.at_mut(e).socket;
         let mut taken = vec![0; socket.rx_buffer.len()];
         assert_eq!(socket.rx_buffer.read_allocated(0, &mut taken), taken.len());
@@ -1217,6 +1317,10 @@ impl<'a> World<'a> {
                 self.read(e)?;
                 (None, None)
             }
+            Kind::Close => {
+                self.at_mut(e).socket.close();
+                (None, None)
+            }
         })
     }
 
@@ -1238,13 +1342,7 @@ impl<'a> World<'a> {
     fn step(&mut self, cx: &mut Context, event: Event<'a>) -> Result<bool, String> {
         let e = event.e;
         let mut when = self.when(e);
-        let act = match event.kind {
-            Kind::Dispatch => "dispatch",
-            Kind::Timer => "timer",
-            Kind::Deliver => "deliver",
-            Kind::Tick => "tick",
-            Kind::Read => "read",
-        };
+        let act = event.kind.act();
         let (sent, arrived) = self
             .happen(cx, event)
             .map_err(|why| format!("at the {}\n  {why}", Self::named(act, &when)))?;
@@ -1306,6 +1404,7 @@ fn each(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
             "tick" => Kind::Tick,
             "read" => Kind::Read,
             "deliver" => Kind::Deliver,
+            "close" => Kind::Close,
             "new" | "path" => continue,
             act => panic!("the test has no event for the step {act}"),
         };
@@ -1455,11 +1554,31 @@ fn reads_what_tlc_prints() {
         r#"[c |-> [data |-> 1], act |-> "new", e |-> "a", k |-> [una |-> 0, timer |-> "idle"]]"#,
         "\n",
         r#"[c |-> [data |-> 1], act |-> "deliver", k |-> [una |-> 0, timer |-> "idle"], "#,
-        r#"g |-> [seq |-> 0], outs |-> {}]"#,
+        r#"g |-> [seq |-> 0, fin |-> TRUE], outs |-> {}]"#,
+        "\n",
+        r#"[c |-> [data |-> 1], act |-> "close", k |-> [una |-> 1, timer |-> "idle"], "#,
+        r#"outs |-> {[k |-> [una |-> 1, timer |-> "idle"], out |-> <<>>]}]"#,
     ));
-    assert_eq!(steps.segment, Some(BTreeSet::from(["seq".into()])));
+    assert_eq!(
+        steps.segment,
+        Some(BTreeSet::from(["fin".into(), "seq".into()]))
+    );
     let cut = value.field("k").clone().only(&steps.socket);
     assert_eq!(format!("{cut}"), r#"[timer |-> "idle", una |-> 0]"#);
+    let c = Value::rec([("data", Value::Int(1))]);
+    let k = Value::rec([("una", Value::Int(1)), ("timer", Value::str("idle"))]);
+    assert_eq!(
+        steps
+            .find(&c, "close", &[("k", k)])
+            .unwrap()
+            .set("outs")
+            .len(),
+        1
+    );
+    // A state of the model is one of the code.
+    for (name, state) in STATES {
+        assert_eq!((state_named(name), name_of(state)), (state, name));
+    }
 }
 
 /// Needs the steps of the model. Run it with the variable set to the whole
