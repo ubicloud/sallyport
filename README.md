@@ -186,7 +186,7 @@ socket.
 | `sudo env "PATH=$PATH" ruby -Ilib -Itest test/test_kernel.rb` | The tests against the TCP of the Linux kernel, behind wireguard-go in a network namespace. | `rake fixtures`, root |
 | `rake vpp`, then `sudo env "PATH=$PATH" ruby -Ilib -Itest test/test_vpp.rb` | The tests against VPP, which the task fetches as packages for Ubuntu 24.04. | root, ethtool |
 | `rake tla` | TLC on the TLA+ models. The task fetches TLC. | Java |
-| `rake tla:large` | TLC on the large variants of the models, which takes about ten minutes on thirty cores. | Java |
+| `rake tla:large` | TLC on the large variants of the models, which takes about twenty minutes on thirty cores. | Java |
 | `rake conform` | The code that moves the bytes of a connection, in every state that TLC reaches of the model of it. Then the sockets of the copy of smoltcp, which may do only what TLC says that the model `ack` allows. | Java, Cargo |
 | `rake vendored` | The tests that smoltcp and boringtun have of their own, on the copies in `ext/sallyport/vendor`. First `rake deviations` checks that each change of a copy is of a deviation that has a class, and that the copies are laid out as rustfmt lays them out. | Cargo, the whole history |
 
@@ -277,27 +277,28 @@ function that decides what has become of a handshake.
 The copy of smoltcp is held to `ack` by a test of its own, which
 `rake conform` runs too. TLC writes each step that the model allows a
 socket, in each state that it reaches of the small configurations that
-have no fault. A timer has its step wherever it runs, though the model
-lets a timer expire only while few segments are on their way. The test
-has two parts. The first joins two sockets of the copy by a path. Where
-the ends have sizes that a socket of the copy can have, the sockets
-begin with a handshake on that path, and must then be the new sockets of
-the model. From each state that it brings them to, it tries each event
-that the model has there: a socket is dispatched, a timer expires, the
-second after a challenge ACK ends, a segment arrives or is lost, or a
-program reads. An end that is any TCP has no socket in the test. In each
-state it sends each segment that the model allows it. The second part
-makes a socket for each step that TLC wrote, in the state of that step,
-and has the event of the step happen to it. Where the model has a step
-for the socket afterwards, the test then dispatches it once more. That
-shows what the event left in a field that the model does not name. In
-both parts the segment that the socket sends, and the socket afterwards,
-must be an outcome that TLC wrote for the step. The test has two rules
-of its own. The model has the numbers of the octets and not the octets,
-so the octets that a socket sends, takes, holds and gives to a program
-must be those of the stream. The model has no clock, so no timer of a
-socket may be due after an event. A change that makes a socket do what
-the model does not allow in one of those states fails the test.
+have no fault. A timer has its step wherever it runs, and so has the
+second after a challenge ACK, though the model lets either end only
+while few segments are on their way. The test has two parts. The first
+joins two sockets of the copy by a path. Where the ends have sizes that
+a socket of the copy can have, the sockets begin with a handshake on
+that path, and must then be the new sockets of the model. From each
+state that it brings them to, it tries each event that the model has
+there: a socket is dispatched, a timer expires, the second after a
+challenge ACK ends, a segment arrives or is lost, or a program reads. An
+end that is any TCP has no socket in the test. In each state it sends
+each segment that the model allows it. The second part makes a socket
+for each step that TLC wrote, in the state of that step, and has the
+event of the step happen to it. Where the model has a step for the
+socket afterwards, the test then dispatches it once more. That shows
+what the event left in a field that the model does not name. In both
+parts the segment that the socket sends, and the socket afterwards, must
+be an outcome that TLC wrote for the step. The test has two rules of its
+own. The model has the numbers of the octets and not the octets, so the
+octets that a socket sends, takes, holds and gives to a program must be
+those of the stream. The model has no clock, so no timer of a socket may
+be due after an event. A change that makes a socket do what the model
+does not allow in one of those states fails the test.
 
 That test shows less than the test of `conn` does. It goes one way. The
 model allows a socket more than the code does, such as a segment that is
@@ -346,8 +347,8 @@ The configurations that `rake tla` checks are small, so that a laptop
 checks them in a few minutes. `conn` and `ack` also have large variants,
 in lines that begin `TLA-conn.large/` or `TLA-ack.large/`. Those of `ack`
 have together what its small variants have one at a time.
-`rake tla:large` checks them, which takes TLC about ten minutes on
-thirty cores, and more than half an hour on four. For a configuration of
+`rake tla:large` checks them, which takes TLC about twenty minutes on
+thirty cores, and more than an hour on four. For a configuration of
 your own, run `rake tla:extract` and give TLC one beside the modules in
 `tmp/tla`. `TLC_OPTS` and `JAVA_OPTS` pass options to TLC and to Java,
 and `TLA_JOBS` is how many runs of TLC are made at once.

@@ -72,8 +72,8 @@ jobs:
   # TLC checks the TLA+ models that are in the source. Two tests then
   # hold code to what TLC writes of a model: the code of an open
   # connection, and the sockets of the copy of smoltcp.
-  # TLC takes about ten minutes over the large variants of the models on
-  # thirty cores, so they have a runner of their own.
+  # TLC takes about twenty minutes over the large variants of the models
+  # on thirty cores, so they have a runner of their own.
   models:
     strategy:
       fail-fast: false

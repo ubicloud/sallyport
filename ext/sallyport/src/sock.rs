@@ -252,9 +252,10 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90> Fires(e, k) == Expires(e, k) \cup Probes(e, k)
 // TLA-ack@90> Timer(e) == CanExpire(s) /\ s' \in Does(s, e, Fires(e, s.sock[e]))
 // TLA-ack@90> \* The second in which a socket sends no other challenge ACK is over. The
-// TLA-ack@90> \* model has no clock, so that second can end at any time, or never.
+// TLA-ack@90> \* model has no clock, and that second ends as a timer expires: only while
+// TLA-ack@90> \* fewer segments than Haste are on their way.
 // TLA-ack@90> Ticks(k) == IF k.hush THEN {Quiet([k EXCEPT !.hush = FALSE])} ELSE {}
-// TLA-ack@90> Tick(e) == s' \in Does(s, e, Ticks(s.sock[e]))
+// TLA-ack@90> Tick(e) == CanExpire(s) /\ s' \in Does(s, e, Ticks(s.sock[e]))
 // TLA-ack@90> \* A remote that is any TCP sends any segment of the kind that the model
 // TLA-ack@90> \* has: octets of its stream, an ACK and a window. An ACK one below una
 // TLA-ack@90> \* stands for each older one that the socket ignores. An ACK that is
@@ -283,10 +284,11 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90> Next == \E e \in Sockets : Dispatch(e) \/ Timer(e) \/ Tick(e) \/ Deliver(e) \/ Read(e)
 // TLA-ack@90> \* A socket that has cause to send is dispatched, the path delivers what
 // TLA-ack@90> \* it carries, and a program that reads does read. A timer that could
-// TLA-ack@90> \* expire again and again does expire, though the path is busy in between.
+// TLA-ack@90> \* expire again and again does expire, though the path is busy in between,
+// TLA-ack@90> \* and so does the second after a challenge ACK.
 // TLA-ack@90> Spec == Init /\ [][Next]_s
 // TLA-ack@90>         /\ \A e \in Sockets : /\ WF_s(Due(e, s.sock[e]) /\ Dispatch(e)) /\ SF_s(Timer(e))
-// TLA-ack@90>                               /\ WF_s(Deliver(e)) /\ WF_s(Read(e))
+// TLA-ack@90>                               /\ WF_s(Deliver(e)) /\ WF_s(Read(e)) /\ SF_s(Tick(e))
 // TLA-ack@90>
 // TLA-ack@90> \* The numbers of a socket are in order, and it has sent no octet that it
 // TLA-ack@90> \* does not have. The window that it was told of is no wider than
@@ -354,8 +356,9 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90> \* model allows of the step, and a step has an element where the model
 // TLA-ack@90> \* allows one. So a timer has an element if it runs, a tick if the socket
 // TLA-ack@90> \* is in that second, and a read if the program reads and has an octet to
-// TLA-ack@90> \* read. A timer that runs has its element in each state. The model lets
-// TLA-ack@90> \* it expire only where CanExpire holds, which Path says.
+// TLA-ack@90> \* read. A timer that runs has its element in each state, and so has that
+// TLA-ack@90> \* second. The model lets either end only where CanExpire holds, which
+// TLA-ack@90> \* Path says.
 // TLA-ack@90> \*   new       the socket when the handshake is over
 // TLA-ack@90> \*   dispatch  the socket is dispatched
 // TLA-ack@90> \*   timer     its timer expires
