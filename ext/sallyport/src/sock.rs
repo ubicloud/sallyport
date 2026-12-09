@@ -135,8 +135,10 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@0>           Reads,   \* the ends whose program reads what its socket holds
 // TLA-ack@0>           Fault    \* the fault that a variant puts in, or "none"
 // TLA-ack@0> VARIABLE s
-// TLA-ack@0> \* RECV_BUF is a whole number of units, and so is Room.
+// TLA-ack@0> \* RECV_BUF is a whole number of units, and so is Room. The window scale
+// TLA-ack@0> \* is a count of bits, 14 at the most, so a unit is a power of two.
 // TLA-ack@0> ASSUME Room % Unit = 0
+// TLA-ack@0> ASSUME \E n \in 0..14 : Unit = 2^n
 // TLA-ack@0> \* A socket is a record with these fields. A sequence number counts the
 // TLA-ack@0> \* octets of a stream from 0. A name in brackets is that of the copy. The
 // TLA-ack@0> \* octet of a probe counts as sent only when the remote has acknowledged
@@ -272,13 +274,17 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90> Acknowledged == <>[](\A e \in Ends : s.sock[e].una >= Goal(e))
 //
 // The window scale rounds a window down to its unit. In this
-// configuration a unit is the whole buffer, so a socket that holds one
-// octet tells of no window, and the window of the SYN-ACK is one octet.
+// configuration a unit is the whole buffer, which is four octets. So a
+// socket that has taken one octet which its program has not read tells of
+// no window, and the window of the SYN-ACK is one octet. An end has three
+// octets to send, so no buffer fills. A buffer of two octets is too
+// small: TLC then finds no fault in the variants "rewound-number",
+// "shut-number" and "probes-on".
 //
 // TLA-ack.cfg> SPECIFICATION Spec
 // TLA-ack.cfg> CONSTANTS Data = 3
-// TLA-ack.cfg>   Room = 3
-// TLA-ack.cfg>   Unit = 3
+// TLA-ack.cfg>   Room = 4
+// TLA-ack.cfg>   Unit = 4
 // TLA-ack.cfg>   Mss = 1
 // TLA-ack.cfg>   Haste = 1
 // TLA-ack.cfg>   Losses = 0
@@ -297,7 +303,6 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // A buffer holds two units, so that a socket also tells of a window that
 // is less than its room, and not only of none:
 //
-// TLA-ack.cfg/two-units> Room = 4
 // TLA-ack.cfg/two-units> Unit = 2
 //
 // A window has no scale:
@@ -401,7 +406,6 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 //
 // The same, and a buffer holds two units:
 //
-// TLA-ack.large/halves> Room = 4
 // TLA-ack.large/halves> Unit = 2
 // TLA-ack.large/halves> Mss = 3
 // TLA-ack.large/halves> Haste = 2
@@ -412,8 +416,6 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // timer expires only while no segment is on its way:
 //
 // TLA-ack.large/four> Data = 4
-// TLA-ack.large/four> Room = 4
-// TLA-ack.large/four> Unit = 4
 // TLA-ack.large/four> Mss = 4
 // TLA-ack.large/four> Losses = 1
 //
