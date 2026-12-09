@@ -10,17 +10,20 @@
 //! no clock, so no timer of a socket may be due after an event.
 //!
 //! The test has two parts. The first joins two sockets by a path, as the
-//! model does. From each state that it brings them to, it tries each event
-//! that the path allows. So it is of the states that two sockets bring each
-//! other to. Those are fewer than the states of the model, which allows a
-//! socket more than the code does. The second part takes each step of the
-//! file, makes a socket that is in the state of the step, and has the event
-//! of the step happen to it. Where the model has a step for the socket
-//! afterwards, the test then dispatches it once more, which shows what the
-//! event left in it that the model does not name. So the second part is of
-//! each state that the model reaches, but the socket was made by hand: what
-//! the model does not say of a socket is as it is in a new one, but for the
-//! place where a buffer begins in its storage.
+//! model does. Where a socket of the code can have the sizes of the ends,
+//! the two sockets begin with a handshake on that path. They must then be
+//! the sockets of the model when the handshake is over. Elsewhere the test
+//! makes them in that state. From each state that it brings them to, it
+//! tries each event that the path allows. So it is of the states that two
+//! sockets bring each other to. Those are fewer than the states of the
+//! model, which allows a socket more than the code does. The second part
+//! takes each step of the file, makes a socket that is in the state of the
+//! step, and has the event of the step happen to it. Where the model has a
+//! step for the socket afterwards, the test then dispatches it once more,
+//! which shows what the event left in it that the model does not name. So
+//! the second part is of each state that the model reaches, but the socket
+//! was made by hand: what the model does not say of a socket is as it is in
+//! a new one, but for the place where a buffer begins in its storage.
 //!
 //! The test goes one way: it shows nothing of an outcome that the model
 //! allows and no socket takes.
@@ -480,7 +483,10 @@ struct World<'a> {
 }
 
 impl<'a> World<'a> {
-    /// The first sequence number of the stream of each end.
+    /// The first sequence number of the stream of each end. Under test, the
+    /// code gives the same number to each socket that it makes. So the test
+    /// gives each end of a handshake a number of its own, and a socket that
+    /// mixes up the two streams then fails.
     const FIRST: [TcpSeqNumber; 2] = [
         TcpSeqNumber(LOCAL_SEQ.0 + 1),
         TcpSeqNumber(REMOTE_SEQ.0 + 1),
@@ -490,6 +496,14 @@ impl<'a> World<'a> {
     /// the end `e` into the model's number for that octet.
     fn number(e: usize, at: TcpSeqNumber) -> i64 {
         i64::from(at.0.wrapping_sub(Self::FIRST[e].0))
+    }
+
+    /// A socket that has sent no segment begins its stream after `seq`, in
+    /// place of the number that the code chose.
+    fn begin(socket: &mut Socket<'static>, seq: TcpSeqNumber) {
+        socket.local_seq_no = seq;
+        socket.remote_last_seq = seq;
+        socket.remote_max_seq = seq;
     }
 
     /// The function gives the count of bits by which the unit of an end
@@ -518,9 +532,9 @@ impl<'a> World<'a> {
     /// A socket of an end that is in the state `k` of the model. `edge` says
     /// that the socket remembers an edge of its window, and `dups` is the count
     /// of duplicate ACKs that it has had. The model says only whether they are
-    /// three. A handshake cannot give the sizes of the model: the scale of a
-    /// window comes from the size of the buffer, and the least MSS is more than
-    /// the model has. So the fields are set here. What the model does not say
+    /// three. Most configurations have sizes that no handshake gives: the scale
+    /// of a window comes from the size of the buffer, and the least MSS is more
+    /// than they have. So the fields are set here. What the model does not say
     /// of a socket is as it is in a new one: the congestion window and the
     /// estimate of the round-trip time. Only the buffers differ, as `fill`
     /// says.
@@ -611,12 +625,93 @@ impl<'a> World<'a> {
         }
     }
 
-    /// The sockets as a handshake leaves them, by what the model says of
-    /// them. The end that took the connection has sent its SYN-ACK alone,
-    /// and a socket remembers no edge of a window for a SYN.
-    fn new(steps: &'a Steps, c: &'a Value, new: [&'a Value; 2]) -> World<'a> {
-        let ends = [0, 1].map(|e| Self::end(c, e, new[e], e == 0, 0));
-        Self::of(steps, c, new, ends)
+    /// The sockets when the handshake is over. A handshake makes them where
+    /// it can, and the test makes them elsewhere, by what the model says of
+    /// them. The end that took the connection has then sent its SYN-ACK
+    /// alone, and a socket remembers no edge of a window for a SYN.
+    fn new(steps: &'a Steps, c: &'a Value, new: [&'a Value; 2], cx: &mut Context) -> World<'a> {
+        Self::shaken(steps, c, new, cx).unwrap_or_else(|| {
+            let ends = [0, 1].map(|e| Self::end(c, e, new[e], e == 0, 0));
+            Self::of(steps, c, new, ends)
+        })
+    }
+
+    /// Two sockets that a handshake on the path joins, each with the octets
+    /// of its end. A socket of the code takes the unit of its window from the
+    /// size of its buffer, and takes no MSS below `MIN_REMOTE_MSS`. So the
+    /// answer is none where the sizes of the configuration differ from what
+    /// a handshake can give. The path sets the MSS of a SYN to that of the
+    /// configuration, as a router that clamps the MSS does, and takes out the
+    /// offer of selective ACKs, as the library does.
+    fn shaken(
+        steps: &'a Steps,
+        c: &'a Value,
+        new: [&'a Value; 2],
+        cx: &mut Context,
+    ) -> Option<World<'a>> {
+        let mut sockets = [0, 1].map(|e| {
+            let rx_buffer = SocketBuffer::new(vec![0; size(c, "room", e) as usize]);
+            let tx_buffer = SocketBuffer::new(vec![0; size(c, "data", e) as usize]);
+            let mut s = Socket::new(rx_buffer, tx_buffer);
+            s.set_ack_delay(None);
+            s.set_nagle_enabled(false);
+            s
+        });
+        let can = |e: usize| {
+            sockets[e].remote_win_shift == Self::shift(c, e)
+                && size(c, "mss", e) as usize >= MIN_REMOTE_MSS
+        };
+        if !(can(0) && can(1)) {
+            return None;
+        }
+        cx.set_now(Instant::ZERO);
+        sockets[0].connect(cx, REMOTE_END, LOCAL_END).unwrap();
+        Self::begin(&mut sockets[0], LOCAL_SEQ);
+        sockets[1].listen(LISTEN_END).unwrap();
+        // The SYN, the SYN-ACK, and the ACK of the SYN-ACK.
+        let mut answer = None;
+        for e in [0, 1, 0] {
+            let sent = answer.take().unwrap_or_else(|| {
+                let mut sent = None;
+                let result: Result<(), ()> = sockets[e].dispatch(cx, |_, _, (_, repr)| {
+                    assert!(repr.payload.is_empty());
+                    sent = Some(TcpRepr {
+                        payload: &[],
+                        ..repr
+                    });
+                    Ok(())
+                });
+                result.unwrap();
+                sent.expect("a segment of the handshake")
+            });
+            let sent = match sent.control {
+                TcpControl::Syn => TcpRepr {
+                    max_seg_size: Some(size(c, "mss", 1 - e) as u16),
+                    sack_permitted: false,
+                    ..sent
+                },
+                _ => sent,
+            };
+            answer = Self::arrive(cx, &mut sockets[1 - e], &sent).map(|(_, repr)| repr);
+            // The SYN has come to "b", which has chosen the number of its
+            // SYN-ACK and has not sent it yet.
+            if e == 0 && sent.control == TcpControl::Syn {
+                Self::begin(&mut sockets[1], REMOTE_SEQ);
+            }
+        }
+        assert!(answer.is_none(), "an answer to the ACK of the SYN-ACK");
+        for e in 0..2 {
+            assert_eq!(sockets[e].state, State::Established);
+            let data: Vec<u8> = (0..size(c, "data", e)).map(|at| octet(e, at)).collect();
+            assert_eq!(sockets[e].send_slice(&data), Ok(data.len()));
+        }
+        let first = sockets.each_ref().map(|s| s.local_seq_no);
+        assert_eq!(first, Self::FIRST, "the first numbers of the handshake");
+        let ends = sockets.map(|socket| End {
+            socket,
+            now: Instant::ZERO,
+        });
+        Some(Self::of(steps, c, new, ends))
     }
 
     /// The end `e` has a socket that is in the state `k`, and the other end
@@ -823,6 +918,30 @@ impl<'a> World<'a> {
         sent
     }
 
+    /// A segment arrives at a socket, from the address and the port that the
+    /// socket has for the remote. Returns the answer, if the socket sends one
+    /// at once.
+    fn arrive(
+        cx: &mut Context,
+        socket: &mut Socket,
+        repr: &TcpRepr,
+    ) -> Option<(IpRepr, TcpRepr<'static>)> {
+        let repr = TcpRepr {
+            src_port: REMOTE_PORT,
+            dst_port: LOCAL_PORT,
+            ..*repr
+        };
+        let ip_repr = IpReprIpvX(IpvXRepr {
+            src_addr: REMOTE_ADDR,
+            dst_addr: LOCAL_ADDR,
+            next_header: IpProtocol::Tcp,
+            payload_len: repr.buffer_len(),
+            hop_limit: 64,
+        });
+        assert!(socket.accepts(cx, &ip_repr, &repr));
+        socket.process(cx, &ip_repr, &repr)
+    }
+
     /// A segment from the other end arrives.
     fn deliver(&mut self, cx: &mut Context, e: usize, segment: &Segment) -> Option<Segment> {
         let End { socket, now } = &mut self.ends[e];
@@ -841,16 +960,7 @@ impl<'a> World<'a> {
             timestamp: None,
             payload: &segment.payload,
         };
-        let ip_repr = IpReprIpvX(IpvXRepr {
-            src_addr: REMOTE_ADDR,
-            dst_addr: LOCAL_ADDR,
-            next_header: IpProtocol::Tcp,
-            payload_len: repr.buffer_len(),
-            hop_limit: 64,
-        });
-        assert!(socket.accepts(cx, &ip_repr, &repr));
-        let reply = socket.process(cx, &ip_repr, &repr);
-        reply.map(|(_, reply)| Segment::of(&reply))
+        Self::arrive(cx, socket, &repr).map(|(_, reply)| Segment::of(&reply))
     }
 
     /// An octet that the end `e` sent, read, has taken or holds must be the
@@ -869,8 +979,8 @@ impl<'a> World<'a> {
     /// The program reads all that the socket has taken. The octets must be
     /// those of the stream.
     fn read(&mut self, e: usize) -> Result<(), String> {
+        let from = Self::number(1 - e, self.ends[e].socket.remote_seq_no);
         let socket = &mut self.ends[e].socket;
-        let from = Self::number(1 - e, socket.remote_seq_no);
         let mut data = vec![0; socket.rx_buffer.len()];
         let mut got = 0;
         while got < data.len() {
@@ -893,8 +1003,8 @@ impl<'a> World<'a> {
                 Self::same(e, "sent", e, seq + at as i64, *data)?;
             }
         }
+        let read = Self::number(1 - e, self.ends[e].socket.remote_seq_no);
         let socket = &mut self.ends[e].socket;
-        let read = Self::number(1 - e, socket.remote_seq_no);
         let mut taken = vec![0; socket.rx_buffer.len()];
         assert_eq!(socket.rx_buffer.read_allocated(0, &mut taken), taken.len());
         for (at, data) in taken.iter().enumerate() {
@@ -1152,7 +1262,7 @@ fn each(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
 /// that is tried from it.
 fn explore(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
     let new = new(steps, c);
-    let first = World::new(steps, c, new);
+    let first = World::new(steps, c, new, cx);
     for e in 0..2 {
         assert_eq!(first.socket(e), *new[e], "the new socket of {}", ENDS[e]);
     }
@@ -1170,7 +1280,7 @@ fn explore(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
         }
         events.reverse();
         let again = |cx: &mut Context| {
-            let mut world = World::new(steps, c, new);
+            let mut world = World::new(steps, c, new, cx);
             for event in &events {
                 let (sent, _) = world.happen(cx, *event).expect("an event that passed");
                 world.carry(*event, sent);
@@ -1256,6 +1366,9 @@ fn does_only_what_the_model_allows() {
             "{c}\n  the search with two sockets came to {states} states, and to these of the steps: {}",
             steps.met(c)
         );
+        if World::shaken(&steps, c, new(&steps, c), &mut cx).is_some() {
+            println!("  the two sockets began with a handshake");
+        }
         let made = each(&steps, c, &mut cx);
         println!("  a socket was made for each of {made} steps");
     }
