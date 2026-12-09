@@ -161,7 +161,37 @@ client =
     end.new(host, port, "#{dir}/id", tunnel)
   when "native"
     require "sallyport/ssh"
-    Sallyport::SSH::Bench.new(host, port, "#{dir}/id", tunnel)
+    Class.new do
+      def initialize(host, port, key, tunnel)
+        @host, @port, @key, @tunnel = host, port, File.read(key), tunnel
+      end
+
+      def start
+        socket = @tunnel ? @tunnel.connect(@host, @port, timeout: 10) : TCPSocket.new(@host, @port)
+        Sallyport::SSH.new(socket, "root", keys: [@key], verify: :never).tap { socket.close }.open(now + 10)
+      end
+
+      def close(session) = session.close
+      def exec(session, command) = session.cmd(command)
+      def describe(_session) = "russh's first choices"
+
+      # Counts what a command writes, and keeps none of it: the messages
+      # are read here, and not by Command#output, which keeps them.
+      def download(session, command)
+        io = session.exec(command).io
+        got = 0
+        while (message = io.recv(1 << 17)) && !message.empty?
+          got += message.bytesize - 1 if message.start_with?("1")
+        end
+        io.close
+        got
+      end
+
+      def upload(session, command, size)
+        session.cmd(command, stdin: "x" * size)
+        size
+      end
+    end.new(host, port, "#{dir}/id", tunnel)
   else
     abort "CLIENT is netssh or native"
   end

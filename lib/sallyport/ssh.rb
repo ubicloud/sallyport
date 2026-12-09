@@ -33,8 +33,11 @@ module Sallyport
         Fiddle::Function.new(LIB[name], args, ret)
       end
 
-      OPEN = bind("sps_open", [I, P, P, P, I, I, I, I, P, P, Z], I)
+      OPEN = bind("sps_open", [I, P, P, P, I, I, I, I, P, P, P, Z], I)
+      CLOSE = bind("sps_close", [P], Fiddle::TYPE_VOID)
       RELEASE = bind("sps_release", [P], Fiddle::TYPE_VOID)
+      HUB = bind("sps_hub", [P, P, Z], I)
+      HUB_RELEASE = bind("sps_hub_release", [P], Fiddle::TYPE_VOID)
       EXEC = bind("sps_exec", [P, P, P, Z], I)
       FORWARD = bind("sps_forward", [P, P, I, P, P, Z], I)
       FORWARD_LISTEN = bind("sps_forward_listen", [P, P, P, I, P, P, Z], I)
@@ -103,16 +106,26 @@ module Sallyport
     # +timeout+ seconds. A keepalive goes every +keepalive_interval+
     # seconds that the server is quiet, and the session ends when
     # +keepalive_maxcount+ have no answer. These are Sshable's settings.
+    #
+    # With a +hub+, the session tells the hub what happens to it, and has
+    # no descriptor of its own: +io+ is then the hub's. That halves the
+    # descriptors of many sessions.
     def initialize(socket, user, keys:, known_hosts: [], verify: :accept_new, timeout: 10,
-      keepalive_interval: 3, keepalive_maxcount: 5)
+      keepalive_interval: 3, keepalive_maxcount: 5, hub: nil)
       out = Fiddle::Pointer.malloc(Fiddle::SIZEOF_VOIDP, Fiddle::RUBY_FREE)
       fd = Native.call(Native::OPEN, socket.fileno, user, keys.join("\n"), known_hosts.join("\n"),
                        VERIFY.fetch(verify), (timeout * 1000).to_i, keepalive_interval.to_i, keepalive_maxcount.to_i,
-                       out)
+                       hub&.ptr, out)
       @ptr = Fiddle::Pointer.new(out[0, Fiddle::SIZEOF_VOIDP].unpack1("J"))
-      @io = ::Socket.for_fd(fd)
-      @io.autoclose = true
       @state = :opening
+      if (@hub = hub)
+        @id = fd
+        @io = hub.io
+        hub.add(@id, self)
+      else
+        @io = ::Socket.for_fd(fd)
+        @io.autoclose = true
+      end
     end
 
     # Waits for the session to open, until the monotonic time +deadline+.
@@ -122,7 +135,9 @@ module Sallyport
         left = deadline && deadline - SSH.now
         raise ConnectionTimeout, "no session by the deadline" if left && left <= 0
 
-        @io.wait_readable(left)
+        # Another thread may take a hub's messages for this session, so
+        # a wait on a hub is short.
+        @io.wait_readable(@hub ? [left || 0.05, 0.05].min : left)
         events
       end
       raise @failure if @failure
@@ -136,6 +151,10 @@ module Sallyport
     # false once the session has ended. A loop calls this when the
     # descriptor is readable.
     def events
+      if @hub
+        @hub.events
+        return @state == :opening || @state == :open
+      end
       until @state == :closed || @ended
         message = @io.recv_nonblock(65_536, exception: false)
         break if message == :wait_readable
@@ -200,15 +219,15 @@ module Sallyport
       return if @state == :closed
 
       @state = :closed
-      @io.close
+      Native::CLOSE.call(@ptr)
+      @hub ? @hub.delete(@id) : @io.close
       Native::RELEASE.call(@ptr)
     end
 
     # Runtime tasks alive in the library, for a benchmark.
     def self.tasks = Native::TASKS.call
 
-    private
-
+    # Takes one message of the session's. A hub calls this.
     def handle(message)
       kind, rest = message[0], message.byteslice(1..)
       case kind
@@ -225,6 +244,41 @@ module Sallyport
       when "D", nil
         @failure ||= Disconnect.new(rest || "the session has ended")
         @state = :dead if @state != :closed
+      end
+    end
+
+    # One descriptor that many sessions tell what happens to them.
+    # Reading it hands each message to its session.
+    class Hub
+      attr_reader :io, :ptr
+
+      def initialize
+        out = Fiddle::Pointer.malloc(Fiddle::SIZEOF_VOIDP, Fiddle::RUBY_FREE)
+        @io = ::Socket.for_fd(Native.call(Native::HUB, out))
+        @io.autoclose = true
+        @ptr = Fiddle::Pointer.new(out[0, Fiddle::SIZEOF_VOIDP].unpack1("J"))
+        @sessions = {}
+      end
+
+      def add(id, session) = @sessions[id] = session
+      def delete(id) = @sessions.delete(id)
+      def size = @sessions.size
+
+      # Takes in what has arrived, without waiting, and hands each
+      # message to its session.
+      def events
+        loop do
+          message = @io.recv_nonblock(65_540, exception: false)
+          break if message == :wait_readable || message.nil? || message.empty?
+
+          @sessions[message.unpack1("N")]&.handle(message.byteslice(4..))
+        end
+      end
+
+      # Closes the hub. Close its sessions first.
+      def close
+        @io.close
+        Native::HUB_RELEASE.call(@ptr)
       end
     end
 

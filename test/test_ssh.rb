@@ -230,6 +230,29 @@ class TestSSH < Minitest::Test
     assert(ok.all? { |c| c.result == "#{c.command.split.last}\n" })
   end
 
+  # Many sessions on one hub have one descriptor each, not two, and each
+  # hears only what is its own.
+  def test_sessions_tell_one_hub
+    key, public_key = ssh_keypair
+    port, _, pid = lightsshd(public_key, spawn: lambda { |*command|
+      Process.spawn(*command, err: File::NULL).tap { |p| @closers << -> { Process.wait(p) } }
+    })
+    hub = SSH::Hub.new
+    @closers << -> { hub.close }
+    fds = Dir.children("/proc/self/fd").size
+    sessions = Array.new(8) { session(port, key, hub:) }
+    sessions.each { it.open(now + 10) }
+    assert_equal 8, hub.size
+    # The library keeps the TCP socket and its end of the pair.
+    assert_operator Dir.children("/proc/self/fd").size - fds, :<=, 2 * 8
+    sessions.each_with_index { |s, i| assert_equal "#{i}\n", s.cmd("echo #{i}", timeout: 5) }
+    sessions.pop(2).each(&:close)
+    assert_equal 6, hub.size
+    Process.kill(:KILL, pid)
+    eventually { sessions.none?(&:live?) }
+    assert_raises(SSH::Disconnect) { sessions.first.open }
+  end
+
   # PostgresServer, MinioServer and VictoriaMetricsServer forward a local
   # socket over the session with Net::SSH's forward.local, and run its
   # event loop in a thread while the pulse uses it. Here the library

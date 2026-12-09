@@ -53,12 +53,13 @@ use std::ffi::{c_char, c_int, CStr};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::UnixStream as StdUnixStream;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::unix::AsyncFd;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::runtime::Runtime;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 
 fn runtime() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
@@ -248,7 +249,43 @@ enum State {
 /// What Ruby holds of a session, besides its descriptor.
 pub struct Session {
     state: watch::Receiver<State>,
+    /// sps_close ends the session through this, for a session that
+    /// tells a hub and so has no descriptor of its own to close.
+    close: Arc<Notify>,
 }
+
+/// Where a session tells Ruby what happens to it: a descriptor of its
+/// own, or a hub that many sessions share, where each message starts
+/// with the session's number, four bytes big-endian.
+enum Ctl {
+    Own(Seq),
+    Hub(Arc<Seq>, [u8; 4]),
+}
+
+impl Ctl {
+    async fn send(&self, parts: &[&[u8]]) -> io::Result<()> {
+        match self {
+            Ctl::Own(seq) => seq.send(parts).await,
+            Ctl::Hub(hub, id) => {
+                let mut all = vec![&id[..]];
+                all.extend_from_slice(parts);
+                hub.send(&all).await
+            }
+        }
+    }
+
+    /// Waits until Ruby closes the session's own descriptor. A session
+    /// on a hub waits for sps_close alone.
+    async fn ended(&self) {
+        match self {
+            Ctl::Own(seq) => seq.ended().await,
+            Ctl::Hub(..) => std::future::pending().await,
+        }
+    }
+}
+
+/// What Ruby holds of a hub.
+pub struct Hub(Arc<Seq>);
 
 impl Session {
     /// Waits until the session has opened or failed.
@@ -338,12 +375,13 @@ async fn open(
 
 /// The task of a session: it opens the session, and then tells Ruby
 /// what happens to it, until it ends or Ruby closes its descriptor.
-async fn run_session(stream: UnixStream, o: Options, ctl: Seq, state: watch::Sender<State>) {
+async fn run_session(stream: UnixStream, o: Options, ctl: Ctl, state: watch::Sender<State>, close: Arc<Notify>) {
     let seen = Arc::new(Mutex::new(None));
     let (events, mut happened) = mpsc::unbounded_channel();
     let opened = tokio::select! {
         opened = open(stream, &o, seen, events.clone()) => opened,
-        _ = ctl.ended() => Err(failure(b'C', "Ruby closed the session")),
+        () = ctl.ended() => Err(failure(b'C', "Ruby closed the session")),
+        () = close.notified() => Err(failure(b'C', "Ruby closed the session")),
     };
     let handle = match opened {
         Ok((handle, msg)) => {
@@ -361,7 +399,7 @@ async fn run_session(stream: UnixStream, o: Options, ctl: Seq, state: watch::Sen
         tokio::select! {
             // Ruby sends nothing on this descriptor, so it reads as
             // ready only at its end.
-            _ = ctl.ended() => {
+            () = async { tokio::select! { () = ctl.ended() => (), () = close.notified() => () } } => {
                 let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
                 break "Ruby closed the session".to_string();
             }
@@ -443,7 +481,8 @@ fn private_keys(text: &str) -> Result<Vec<PrivateKey>, String> {
 /// `keepalive_max` of them have no answer.
 ///
 /// Returns the session's descriptor, and puts the session in `*out`,
-/// which sps_release frees. Returns -1, with the reason in `err`, if
+/// which sps_release frees. With a `hub`, the session tells the hub
+/// instead, and the number returned is the session's number there. Returns -1, with the reason in `err`, if
 /// it cannot start. It does not wait for the server.
 #[no_mangle]
 pub unsafe extern "C" fn sps_open(
@@ -455,6 +494,7 @@ pub unsafe extern "C" fn sps_open(
     handshake_ms: c_int,
     keepalive_s: c_int,
     keepalive_max: c_int,
+    hub: *const Hub,
     out: *mut *const Session,
     err: *mut c_char,
     errlen: usize,
@@ -494,17 +534,51 @@ pub unsafe extern "C" fn sps_open(
     }
     let copy = OwnedFd::from_raw_fd(copy);
     let _guard = runtime().enter();
+    static NEXT: AtomicU32 = AtomicU32::new(0);
     let started = (|| {
         let std = StdUnixStream::from(copy);
         std.set_nonblocking(true)?;
-        let (ours, theirs) = seqpacket_pair()?;
-        Ok::<_, io::Error>((UnixStream::from_std(std)?, Seq::new(ours)?, theirs))
+        let stream = UnixStream::from_std(std)?;
+        if hub.is_null() {
+            let (ours, theirs) = seqpacket_pair()?;
+            Ok::<_, io::Error>((stream, Ctl::Own(Seq::new(ours)?), theirs.into_raw_fd()))
+        } else {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff;
+            Ok((stream, Ctl::Hub((*hub).0.clone(), id.to_be_bytes()), id as c_int))
+        }
     })();
     match started {
-        Ok((stream, ctl, theirs)) => {
+        Ok((stream, ctl, returned)) => {
             let (state, watching) = watch::channel(State::Opening);
-            runtime().spawn(run_session(stream, options, ctl, state));
-            *out = Arc::into_raw(Arc::new(Session { state: watching }));
+            let close = Arc::new(Notify::new());
+            runtime().spawn(run_session(stream, options, ctl, state, close.clone()));
+            *out = Arc::into_raw(Arc::new(Session { state: watching, close }));
+            returned
+        }
+        Err(e) => {
+            put(err, errlen, &e.to_string());
+            -1
+        }
+    }
+}
+
+/// Ends a session, as closing its descriptor does. It is how a session
+/// on a hub is ended.
+#[no_mangle]
+pub unsafe extern "C" fn sps_close(session: *const Session) {
+    (*session).close.notify_one();
+}
+
+/// Makes a hub, which many sessions can tell what happens to them, so
+/// that each session has no descriptor of its own. Returns the hub's
+/// descriptor, and puts the hub in `*out`, which sps_hub_release frees.
+/// Returns -1, with the reason in `err`, if it cannot.
+#[no_mangle]
+pub unsafe extern "C" fn sps_hub(out: *mut *const Hub, err: *mut c_char, errlen: usize) -> c_int {
+    let _guard = runtime().enter();
+    match seqpacket_pair().and_then(|(ours, theirs)| Ok((Seq::new(ours)?, theirs))) {
+        Ok((seq, theirs)) => {
+            *out = Arc::into_raw(Arc::new(Hub(Arc::new(seq))));
             theirs.into_raw_fd()
         }
         Err(e) => {
@@ -512,6 +586,11 @@ pub unsafe extern "C" fn sps_open(
             -1
         }
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sps_hub_release(hub: *const Hub) {
+    drop(Arc::from_raw(hub));
 }
 
 /// Frees what Ruby holds of a session. The session goes on until its
