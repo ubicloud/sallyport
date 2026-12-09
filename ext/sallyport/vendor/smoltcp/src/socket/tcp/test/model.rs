@@ -27,7 +27,8 @@
 //!
 //! A line of the file is a record, as TLC prints one. Its field `c` is the
 //! constants of a configuration of the model, and its field `act` names
-//! the step. The other fields are these, where `k` is a socket, `g` a
+//! the step. A size of `c` is one number, or a record that has a number for
+//! each end. The other fields are these, where `k` is a socket, `g` a
 //! segment and `e` an end, "a" or "b":
 //!
 //! - `new` has `e`, and `k`, the socket of that end when the handshake is
@@ -36,12 +37,15 @@
 //!   and `lost`, the count of segments that the path has lost. `expires`
 //!   says that a timer may expire, and `loses` that the path may lose a
 //!   segment.
-//! - `dispatch`, `timer`, `tick` and `read` have `k` and `outs`. An
+//! - `dispatch`, `timer`, `tick` and `read` have `e`, `k` and `outs`. An
 //!   element of `outs` is the socket afterwards and the segments that it
 //!   sent. A tick is the end of the second in which a socket sends no
 //!   other challenge ACK. A read is the program of an end in `c.reads`,
 //!   which reads all that the socket has for it.
-//! - `deliver` has `k`, `g`, the segment that arrives, and `outs`.
+//! - `deliver` has `e`, `k`, `g`, the segment that arrives, and `outs`.
+//!
+//! A step that has no `e` is of either end. The test makes the socket of
+//! such a step at end "a".
 //!
 //! The test gives a socket and a segment with the fields that those of the
 //! file have, and with no other. So it can learn to give a field before a
@@ -284,6 +288,8 @@ struct Steps {
     /// alone.
     socket: BTreeSet<String>,
     segment: Option<BTreeSet<String>>,
+    /// Whether the steps of a socket name its end.
+    ends: bool,
 }
 
 impl Steps {
@@ -294,6 +300,7 @@ impl Steps {
             met: RefCell::new(HashSet::new()),
             socket: BTreeSet::new(),
             segment: None,
+            ends: false,
         };
         for (at, line) in file.lines().enumerate() {
             let mut text = Text { rest: line };
@@ -314,10 +321,14 @@ impl Steps {
                 }
                 "deliver" => {
                     steps.segment = Some(step.field("g").names());
+                    steps.ends |= step.names().contains("e");
                     step.part(&["outs"])
                 }
                 "path" => step.part(&["expires", "loses"]),
-                _ => step.part(&["outs"]),
+                _ => {
+                    steps.ends |= step.names().contains("e");
+                    step.part(&["outs"])
+                }
             };
             let twice = steps.found.insert(when, (at, allows));
             assert!(
@@ -371,6 +382,14 @@ impl Steps {
 
 /// The names of the ends in the model. End "a" made the connection.
 const ENDS: [&str; 2] = ["a", "b"];
+
+/// The size `name` of the configuration `c` at the end `e`.
+fn size(c: &Value, name: &str, e: usize) -> i64 {
+    match c.field(name) {
+        Value::Int(n) => *n,
+        sizes => sizes.int(ENDS[e]),
+    }
+}
 
 /// The function gives the value of the octet that the stream of the end
 /// `e` has at the sequence number `at`.
@@ -449,8 +468,9 @@ impl fmt::Display for Event {
 struct World<'a> {
     steps: &'a Steps,
     c: &'a Value,
-    /// The count of bits that a window is scaled by.
-    shift: u8,
+    /// The count of bits by which each end scales the window that it tells
+    /// of.
+    shifts: [u8; 2],
     /// The socket of each end in the model when the handshake is over.
     new: [&'a Value; 2],
     ends: [End; 2],
@@ -472,10 +492,10 @@ impl<'a> World<'a> {
         i64::from(at.0.wrapping_sub(Self::FIRST[e].0))
     }
 
-    /// The function gives the count of bits by which the unit of the
-    /// configuration scales a TCP window.
-    fn shift(c: &Value) -> u8 {
-        let unit = c.int("unit");
+    /// The function gives the count of bits by which the unit of an end
+    /// scales the window that the end tells of.
+    fn shift(c: &Value, e: usize) -> u8 {
+        let unit = size(c, "unit", e);
         assert!(
             unit.count_ones() == 1,
             "a unit of {unit} octets is no scale of a window"
@@ -505,11 +525,11 @@ impl<'a> World<'a> {
     /// estimate of the round-trip time. Only the buffers differ, as `fill`
     /// says.
     fn end(c: &Value, e: usize, k: &Value, edge: bool, dups: u8) -> End {
-        let shift = Self::shift(c);
+        let shift = Self::shift(c, e);
         let (own, other) = (Self::FIRST[e], Self::FIRST[1 - e]);
         let now = Instant::ZERO;
-        let rx_buffer = SocketBuffer::new(vec![0; c.int("room") as usize]);
-        let tx_buffer = SocketBuffer::new(vec![0; c.int("data") as usize]);
+        let rx_buffer = SocketBuffer::new(vec![0; size(c, "room", e) as usize]);
+        let tx_buffer = SocketBuffer::new(vec![0; size(c, "data", e) as usize]);
         let mut s = Socket::new(rx_buffer, tx_buffer);
         s.set_ack_delay(None);
         s.set_nagle_enabled(false);
@@ -522,13 +542,13 @@ impl<'a> World<'a> {
         s.local_rx_dup_acks = dups;
         s.remote_seq_no = other + k.int("read") as usize;
         s.remote_last_ts = Some(now);
-        s.remote_mss = c.int("mss") as usize;
+        s.remote_mss = size(c, "mss", e) as usize;
         s.congestion_controller.inner_mut().set_mss(s.remote_mss);
-        s.remote_win_scale = Some(shift);
+        s.remote_win_scale = Some(Self::shift(c, 1 - e));
         s.remote_win_len = k.int("win") as usize;
         s.remote_win_shift = shift;
         // The transmit buffer has the octets that are not acknowledged.
-        let data: Vec<u8> = (k.int("una")..c.int("data"))
+        let data: Vec<u8> = (k.int("una")..size(c, "data", e))
             .map(|at| octet(e, at))
             .collect();
         Self::fill(&mut s.tx_buffer, &data);
@@ -550,7 +570,7 @@ impl<'a> World<'a> {
         // an ACK has taken octets since. The model does not say how many, and
         // the code asks only whether it has.
         let told = k.int("told");
-        let unit = c.int("unit");
+        let unit = size(c, "unit", e);
         let ack = if k.bool("owes") {
             let ack = (0..rcv).rev().find(|ack| (told - ack) % unit == 0);
             ack.unwrap_or_else(|| panic!("no socket owes an ACK and has told of {told}: {k}"))
@@ -583,7 +603,7 @@ impl<'a> World<'a> {
         World {
             steps,
             c,
-            shift: Self::shift(c),
+            shifts: [0, 1].map(|e| Self::shift(c, e)),
             new,
             ends,
             way: [VecDeque::new(), VecDeque::new()],
@@ -599,13 +619,20 @@ impl<'a> World<'a> {
         Self::of(steps, c, new, ends)
     }
 
-    /// End "a" has a socket that is in the state `k`, and the other end has
-    /// a new one.
-    fn made(steps: &'a Steps, c: &'a Value, new: [&'a Value; 2], k: &Value, dups: u8) -> World<'a> {
-        let ends = [
-            Self::end(c, 0, k, true, dups),
-            Self::end(c, 1, new[1], false, 0),
-        ];
+    /// The end `e` has a socket that is in the state `k`, and the other end
+    /// has a new one.
+    fn made(
+        steps: &'a Steps,
+        c: &'a Value,
+        new: [&'a Value; 2],
+        e: usize,
+        k: &Value,
+        dups: u8,
+    ) -> World<'a> {
+        let ends = [0, 1].map(|end| match end == e {
+            true => Self::end(c, end, k, true, dups),
+            false => Self::end(c, end, new[end], end == 0, 0),
+        });
         Self::of(steps, c, new, ends)
     }
 
@@ -627,7 +654,7 @@ impl<'a> World<'a> {
         let rcv = read + s.rx_buffer.len() as i64;
         let held = s.assembler.iter_data().flat_map(|(from, to)| from..to);
         let told = s.remote_last_ack.expect("a segment was sent")
-            + ((s.remote_last_win as usize) << self.shift);
+            + ((s.remote_last_win as usize) << self.shifts[e]);
         let timer = match s.timer {
             Timer::Idle { .. } => "idle",
             Timer::Retransmit { .. } => "rto",
@@ -668,7 +695,10 @@ impl<'a> World<'a> {
             ("seq", Value::Int(Self::number(e, sent.seq_number))),
             ("len", Value::Int(sent.payload.len() as i64)),
             ("ack", Value::Int(Self::number(1 - e, sent.ack_number))),
-            ("win", Value::Int(i64::from(sent.window_len) << self.shift)),
+            (
+                "win",
+                Value::Int(i64::from(sent.window_len) << self.shifts[e]),
+            ),
         ]);
         match &self.steps.segment {
             Some(names) => all.only(names),
@@ -683,7 +713,7 @@ impl<'a> World<'a> {
             control: TcpControl::None,
             seq_number: Self::FIRST[e] + seq as usize,
             ack_number: Self::FIRST[1 - e] + g.int("ack") as usize,
-            window_len: (g.int("win") >> self.shift) as u16,
+            window_len: (g.int("win") >> self.shifts[e]) as u16,
             payload: (seq..seq + len).map(|at| octet(e, at)).collect(),
         };
         assert_eq!(self.segment(e, &segment), *g, "the segment that was made");
@@ -701,9 +731,9 @@ impl<'a> World<'a> {
     /// change the time of a timer and how the congestion window grows, so
     /// the search can miss a state that they alone lead to.
     fn state(&self) -> String {
-        let data = self.c.int("data") as usize;
         let ends = [0, 1].map(|e| {
             let s = &self.ends[e].socket;
+            let data = size(self.c, "data", e) as usize;
             let rest = (
                 s.local_rx_dup_acks.min(4),
                 s.pending_fast_retransmit,
@@ -980,6 +1010,9 @@ impl<'a> World<'a> {
     fn step(&mut self, cx: &mut Context, event: Event) -> Result<bool, String> {
         let e = event.e;
         let mut when = vec![("k", self.socket(e))];
+        if self.steps.ends {
+            when.insert(0, ("e", Value::str(ENDS[e])));
+        }
         let act = match event.kind {
             Kind::Dispatch => "dispatch",
             Kind::Timer => "timer",
@@ -1049,7 +1082,14 @@ fn each(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
             act => panic!("the test has no event for the step {act}"),
         };
         let k = when.field("k");
+        let e = match when.names().contains("e") {
+            true => ENDS.iter().position(|end| *end == when.text("e")).unwrap(),
+            false => 0,
+        };
         let mut fields = vec![("k", k.clone())];
+        if steps.ends {
+            fields.insert(0, ("e", Value::str(ENDS[e])));
+        }
         if kind == Kind::Deliver {
             fields.push(("g", when.field("g").clone()));
         }
@@ -1062,11 +1102,11 @@ fn each(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
             (false, _) => &[0],
         };
         for &dups in counts {
-            let mut world = World::made(steps, c, new, k, dups);
-            assert_eq!(world.socket(0), *k, "the socket that was made");
+            let mut world = World::made(steps, c, new, e, k, dups);
+            assert_eq!(world.socket(e), *k, "the socket that was made");
             if kind == Kind::Deliver {
-                let segment = world.arriving(1, when.field("g"));
-                world.way[1].push_back(segment);
+                let segment = world.arriving(1 - e, when.field("g"));
+                world.way[1 - e].push_back(segment);
             }
             let differs = |then: &str, why: String| -> ! {
                 panic!(
@@ -1076,7 +1116,7 @@ fn each(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
             };
             let mut event = Event {
                 kind,
-                e: 0,
+                e,
                 lose: false,
             };
             if let Err(why) = world.step(cx, event) {
@@ -1087,10 +1127,11 @@ fn each(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
             // The file has a timer step also where the path lets no timer
             // expire, and the model can then have no step for the socket
             // afterwards.
-            if steps
-                .find(c, "dispatch", &[("k", world.socket(0))])
-                .is_some()
-            {
+            let mut after = vec![("k", world.socket(e))];
+            if steps.ends {
+                after.insert(0, ("e", Value::str(ENDS[e])));
+            }
+            if steps.find(c, "dispatch", &after).is_some() {
                 event.kind = Kind::Dispatch;
                 if let Err(why) = world.step(cx, event) {
                     let made = World::named(when.text("act"), &fields);
