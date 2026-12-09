@@ -71,9 +71,86 @@ on to SSH.
 | `monitor_runner.rb:44-58` | Spreads the first pulses over a third of the scan, against a thundering herd | `bench/flows.rb` spreads them over the first period. Opening needs no spreading for the client's sake: one thread opens 256 at a time without waiting | — |
 | `monitor_runner.rb:199` | Sleeps with a timed pop, so that a shutdown wakes it at once | `SSH::Loop#run_once(wait)` returns at the nearest deadline or event | — |
 
+## How many quiet sessions one process keeps
+
+`bench/flows.rb` opens N sessions through sallyport tunnels to
+`bench/support/lightsshd` (one Go process, a goroutine a session, behind
+wireguard-go and the kernel's TCP in a network namespace), and runs
+`echo up` on each every 5 s, as the monitor sends a pulse. The numbers
+are of the 20 s after the first period, on 4 CPUs, Ruby 4.0 with YJIT.
+"Late" is how long after it was due a command started; "took" is from
+the start to the outcome. The CPU is of the client process; the peer
+and server take about half as much again.
+
+| Client, model | Sessions | Commands/s (wanted) | Late p99 | Took p50 / p99 | Client CPU | Engine thread | RSS | Descriptors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Net::SSH, 32 threads | 1000 | 200 (200) | 1.0 ms | 1.7 / 3.6 ms | 45% | 18% | 99 MiB | 2010 |
+| Rust, 32 threads | 1000 | 200 (200) | 0.6 ms | 1.2 / 3.0 ms | 36% | 16% | 169 MiB | 4013 |
+| Rust, one loop | 1000 | 200 (200) | 0.2 ms | 1.1 / 2.4 ms | 28% | 16% | 173 MiB | 4013 |
+| Net::SSH, 32 threads | 4000 | 798 (800) | 28.6 ms | 6.7 / 31.2 ms | 167% | 81% | 343 MiB | 8010 |
+| Rust, 32 threads | 4000 | 799 (800) | 5.2 ms | 4.1 / 13.2 ms | 171% | 85% | 420 MiB | 16013 |
+| Rust, one loop | 4000 | 798 (800) | 2.1 ms | 1.9 / 9.5 ms | 90% | 62% | 487 MiB | 16013 |
+| Net::SSH, 32 threads | 4800 | 956 (960) | 91.7 ms | 13.3 / 48.2 ms | 180% | 87% | 412 MiB | 9610 |
+| Rust, one loop | 4800 | 960 (960) | 0.7 ms | 1.0 / 4.6 ms | 127% | 91% | 548 MiB | 19213 |
+| Rust, one loop, hub | 4800 | 958 (960) | 0.6 ms | 1.1 / 4.4 ms | 127% | 92% | 517 MiB | 9615 |
+| Net::SSH, 32 threads | 6000 | 1178 (1200) | 414 ms | 22.3 / 57.8 ms | 187% | 91% | 549 MiB | 12010 |
+| Net::SSH, 32 threads | 9000 | 966 (1800) | 8613 ms | 26.9 / 93.6 ms | 186% | 97% | 1684 MiB | 18010 |
+| Rust, one loop, hub | 9000 | 1722 (1800) | 1803 ms | 0.9 / 76.5 ms | 132% | 96% | 852 MiB | 18015 |
+| Rust, one loop, hub, 2 tunnels | 9000 | 1797 (1800) | 1.3 ms | 1.0 / 5.1 ms | 199% | 145% (2 threads) | 900 MiB | 18019 |
+| Rust, one loop, hub, 3 tunnels | 9000 | 1799 (1800) | 1.3 ms | 0.8 / 4.1 ms | 199% | 142% (3 threads) | 975 MiB | 18023 |
+
+What the numbers say:
+
+- **The limit is the tunnel's engine thread, for both clients.** Its
+  work grows with the number of connections, not only with the
+  traffic. At the same 960 commands/s, the engine takes 39% of a CPU
+  with 1000 sessions (a command each every 1.04 s) and 91% with 4800
+  (each every 5 s). 40 stack samples of the engine at 4800 sessions
+  (gdb, no perf in the container) found 19 busy, and of those about 15
+  in passes over every connection: smoltcp's egress pass over every
+  socket (6), sallyport's linear search for the connection of each
+  packet (`tcp.rs` `ingress`, 4 to 6), smoltcp's own linear search for
+  the socket of a packet (2), and smoltcp's minimum over every socket's
+  timer (`poll_delay`, 2). More tunnels, each with an engine of its own,
+  take 9000 sessions at the full rate. A map from a packet's ends to its
+  connection would remove sallyport's search; the passes of smoltcp
+  need a change to smoltcp, or fewer sockets an interface.
+- **Net::SSH falls behind first.** With 32 threads it is late by 92 ms
+  at the 99th percentile at 4800 sessions, 414 ms at 6000, and at 9000
+  it does about half the commands wanted, while the GVL and the engine
+  share the CPU. The Rust client, from one Ruby thread, is late by under
+  1 ms at 4800, and with more tunnels at 9000.
+- **One loop beats a pool of threads** for the Rust client: half the
+  CPU at 4000 sessions (90% against 171%), as no thread wakes to wait.
+  Ubicloud's monitor could keep its 32 threads and still gain, as a
+  thread that waits on a descriptor holds no GVL.
+- **Opening** costs the Rust client 1.0 to 1.7 ms of CPU a session in
+  Ruby's process, against 3.7 to 5.9 ms for Net::SSH, and 4800 open in
+  6 s from one thread, against 16 s from 64 threads.
+- **Descriptors.** The container's hard limit is 20000 (root cannot
+  raise it). A tunnel connection is 2 descriptors (Ruby's end and the
+  engine's end of the pair). Net::SSH adds none. The Rust client added
+  2 for the session's own descriptor; with a hub it adds none, so it
+  matches Net::SSH. Each command in flight takes 2 more: a loop that
+  starts every command that is due while the engine is behind ran out
+  of descriptors at 9000 sessions, so `SSH::Loop` callers must bound
+  what is in flight (`bench/flows.rb` takes `INFLIGHT`, 256), as the
+  monitor's thread count bounds it.
+- **Keepalives** every 3 s on 4800 idle sessions cost the engine almost
+  nothing more (92% against 91%). The Rust client sends them whether
+  Ruby runs a loop or not; Net::SSH sends them only from its loop, so a
+  monitor's idle Net::SSH session sends none, and a dead host is found
+  only at its next pulse.
+- **Memory**, as RSS over sessions at 4800, is about 110 KiB a session
+  with the Rust client and 85 KiB with Net::SSH; both include the
+  tunnel's engine. Net::SSH grows to 190 KiB a session at 9000, where
+  its work piles up.
+
 ## What has no answer yet
 
-- Ractors. Fiddle refuses to run outside the main Ractor (its
+- Ractors. Nothing above needs one: the Ruby thread was at most 26% of
+  a CPU, with the GVL free while it waits, and the library's work is on
+  threads with no GVL. Fiddle refuses to run outside the main Ractor (its
   `Fiddle::Handle` is marked unsafe), so a Ractor cannot call the
   library. A Ractor could take the descriptors that the main Ractor
   makes, and do the waiting and reading, but that is not built. Net::SSH

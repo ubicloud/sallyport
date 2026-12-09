@@ -87,23 +87,30 @@ at_exit { FileUtils.rm_rf(dir) }
 system(keygen, "-q", "-t", "ed25519", "-N", "", "-f", "#{dir}/id", exception: true)
 key = File.read("#{dir}/id")
 
-tunnel_key, their_key = Sallyport.private_key, Sallyport.private_key
-tunnel = Sallyport::Tunnel.new(
-  private_key: tunnel_key, addresses: ["10.7.0.1", "fd07::1"],
-  peers: [{public_key: Sallyport.public_key(their_key), allowed_ips: ["10.7.0.2/32", "fd07::2/128"]}]
-)
-said, says = IO.pipe
-peer_pid = spawn(peer, their_key, Sallyport.public_key(tunnel_key), "127.0.0.1:#{tunnel.listen_port}",
-                 server, "[::]:22", "#{dir}/id.pub", "#{dir}/hostkey.pub", out: says, err: "#{dir}/log")
-says.close
-ready = said.gets if said.wait_readable(10)
-abort "the sshpeer did not come up:\n#{File.read("#{dir}/log")}" unless ready&.start_with?("ready")
-host = ready.end_with?("6\n") ? "fd07::2" : "10.7.0.2"
-at_exit do
-  Process.kill(:TERM, peer_pid)
-  Process.wait(peer_pid)
+# TUNNELS (1) tunnels, each with an engine thread of its own and a peer
+# and server of its own. The sessions take them in turn.
+links = Array.new(Integer(ENV.fetch("TUNNELS", "1"))) do |i|
+  tunnel_key, their_key = Sallyport.private_key, Sallyport.private_key
+  tunnel = Sallyport::Tunnel.new(
+    private_key: tunnel_key, addresses: ["10.7.0.1", "fd07::1"],
+    peers: [{public_key: Sallyport.public_key(their_key), allowed_ips: ["10.7.0.2/32", "fd07::2/128"]}]
+  )
+  said, says = IO.pipe
+  pid = spawn(peer, their_key, Sallyport.public_key(tunnel_key), "127.0.0.1:#{tunnel.listen_port}",
+              server, "[::]:22", "#{dir}/id.pub", "#{dir}/hostkey#{i}.pub", out: says, err: "#{dir}/log#{i}")
+  says.close
+  ready = said.gets if said.wait_readable(10)
+  abort "the sshpeer did not come up:\n#{File.read("#{dir}/log#{i}")}" unless ready&.start_with?("ready")
+  at_exit do
+    Process.kill(:TERM, pid)
+    Process.wait(pid)
+  end
+  sleep 0.01 until tunnel.peers.first.alive?
+  [tunnel, ready.end_with?("6\n") ? "fd07::2" : "10.7.0.2", pid]
 end
-sleep 0.01 until tunnel.peers.first.alive?
+peer_pids = links.map(&:last)
+turn = 0
+next_link = -> { links[(turn += 1) % links.size] }
 sleep 0.3
 
 # Each client is three calls: open a session, start a command, and say
@@ -116,9 +123,11 @@ when "netssh"
   # Sshable's COMMON_SSH_ARGS, with the tunnel for the proxy.
   netssh_args = {non_interactive: true, timeout: 10, user_known_hosts_file: [], global_known_hosts_file: [],
                  verify_host_key: :never, keys: [], key_data: [key], use_agent: false,
-                 keepalive: true, keepalive_interval: 3, keepalive_maxcount: 5, proxy: tunnel,
-                 logger: Logger.new(File::NULL)}
-  open_session = -> { Net::SSH.start(host, "rhizome", **netssh_args) }
+                 keepalive: true, keepalive_interval: 3, keepalive_maxcount: 5, logger: Logger.new(File::NULL)}
+  open_session = lambda do
+    tunnel, host, = next_link.call
+    Net::SSH.start(host, "rhizome", **netssh_args, proxy: tunnel)
+  end
   # Sshable#cmd: a channel, exec, stdin and its end, and a loop on the
   # session until the channel ends or the deadline passes.
   run_command = lambda do |session, command|
@@ -144,6 +153,7 @@ when "native"
   # which takes 2 descriptors a session in place of 4.
   hub = Sallyport::SSH::Hub.new if ENV["HUB"] == "1"
   open_session = lambda do
+    tunnel, host, = next_link.call
     socket = tunnel.connect(host, 22, timeout: 10)
     # KEEPALIVE is the seconds of quiet before a keepalive (3, as in
     # Sshable), or 0 for none. Net::SSH sends them only while its loop
@@ -156,7 +166,7 @@ else
   abort "CLIENT is netssh or native"
 end
 
-puts "#{client_kind}#{" hub" if ENV["HUB"] == "1"} #{model}, #{sessions_wanted} sessions, a command each every #{period} s, #{RUBY_DESCRIPTION}"
+puts "#{client_kind}#{" hub" if ENV["HUB"] == "1"} #{model}#{", #{links.size} tunnels" if links.size > 1}, #{sessions_wanted} sessions, a command each every #{period} s, #{RUBY_DESCRIPTION}"
 
 # Opening. Net::SSH's start waits, so threads open in parallel. The
 # native client opens without waiting, and as many handshakes as
@@ -182,8 +192,8 @@ else
   pending = []
   until sessions.size == sessions_wanted
     pending << open_session.call while pending.size < opening && sessions.size + pending.size < sessions_wanted
-    ready, = IO.select(pending.map(&:io), nil, nil, 10)
-    abort "no session opened in 10 s" unless ready
+    ready, = IO.select(pending.map(&:io), nil, nil, 15)
+    abort "no session opened or failed in 15 s" unless ready
     pending.delete_if do |s|
       next false unless ready.include?(s.io)
       next false unless s.events && s.open? || !s.live?
@@ -219,7 +229,7 @@ cpu = threads_cpu = peer_cpu = nil
 mark = lambda do
   cpu = cpu_seconds
   threads_cpu = thread_cpu
-  peer_cpu = tree(peer_pid).sum { process_cpu(it) }
+  peer_cpu = peer_pids.sum { tree(it).sum { process_cpu(it) } }
   stats_lock.synchronize { late.clear; took_each.clear; failed = 0; done = 0 }
 end
 
@@ -266,6 +276,7 @@ when "pool"
 when "loop"
   abort "the loop is for the native client" unless client_kind == "native"
   loop = Sallyport::SSH::Loop.new
+  inflight = Integer(ENV.fetch("INFLIGHT", "256"))
   queue = due.sort_by(&:first)
   marked = false
   while (t = now) < stop_at || loop.size.positive?
@@ -273,7 +284,10 @@ when "loop"
       mark.call
       marked = true
     end
-    while t < stop_at && queue.first && queue.first[0] <= t
+    # No more than INFLIGHT commands (256) at once: each holds 2
+    # descriptors, and a loop that starts all that are due while the
+    # tunnel is behind would run out of them.
+    while t < stop_at && queue.first && queue.first[0] <= t && loop.size < inflight
       at, session = queue.shift
       started = now
       loop.add(session.exec("echo up"), started + timeout) do |c|
@@ -285,7 +299,8 @@ when "loop"
         queue.insert(i, [next_at, session])
       end
     end
-    wait = queue.first ? [queue.first[0] - now, 0].max : 0.05
+    # A full loop waits for a command to end, which wakes it.
+    wait = queue.first && loop.size < inflight ? [queue.first[0] - now, 0].max : 0.05
     loop.run_once([wait, 0.05].min)
   end
 else
@@ -301,7 +316,7 @@ puts format("late        %.1f ms at the median, %.1f ms at the 99th percentile, 
 puts format("took        %.1f ms at the median, %.1f ms at the 99th percentile, %.1f ms at the most",
             pct.(took_each, 50), pct.(took_each, 99), pct.(took_each, 100))
 puts format("cpu         %.0f%% of a CPU in this process, %.0f%% in the peer and server; %.0f MiB of RSS, %d descriptors",
-            (cpu_seconds - cpu) / span * 100, (tree(peer_pid).sum { process_cpu(it) } - peer_cpu) / span * 100,
+            (cpu_seconds - cpu) / span * 100, (peer_pids.sum { tree(it).sum { process_cpu(it) } } - peer_cpu) / span * 100,
             rss_mib, fds)
 puts "threads     " + spent.sort_by { -it[1] }.first(4).map { |n, s| format("%s %.0f%%", n, s / span * 100) }.join(", ")
-tunnel.close(linger: 0)
+links.each { it[0].close(linger: 0) }
