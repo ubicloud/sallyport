@@ -247,11 +247,12 @@ each. The deviations are those two, `ack-below-window` and
 The lines of `ack` that say what a socket does are in the copy, beside
 the functions of smoltcp that they describe. A test of two stacks shows
 each fault that TLC found. The model begins when the handshake is over,
-with one end that made the connection and one that took it. Each end
-has all its octets from the start. The model has no FIN, no reset, no
-keep-alive and no timeout. Its path keeps the order of the segments. Its
-numbers are small: at the most four octets each way, a buffer of four
-octets, and two lost segments.
+with one end that made the connection and one that took it. Each end has
+all its octets from the start, and the ends can differ in the size of
+their buffers and of the unit of their windows. The model has no FIN, no
+reset, no keep-alive and no timeout. Its path keeps the order of the
+segments. Its numbers are small: at the most four octets each way, a
+buffer of four octets, and two lost segments.
 
 The code is held to `conn` as the kernel is held to `pair`. `carry` is
 the function that moves the bytes of an open connection and decides how
@@ -306,14 +307,11 @@ Only the buffers of a socket begin one octet into their storage, so that
 what they hold can go around the end of it. The test sets the fields of
 its sockets to the sizes of the model, which no handshake gives: the MSS
 of a remote is 48 octets at the least, and a small buffer gets no window
-scale. Both ends have the same unit. So the test does not tell the scale
-of the window that a socket advertises from the scale of the window that
-the remote advertises. A segment goes from one socket to the other as
-the record that smoltcp has of it, and not in the form that it has on
-the wire. TLC takes for granted that a socket which has cause to send is
-dispatched, and that a timer which runs expires. That is the work of
-`Stack::poll` and of the thread that calls it, which the test does not
-reach.
+scale. A segment goes from one socket to the other as the record that
+smoltcp has of it, and not in the form that it has on the wire. TLC
+takes for granted that a socket which has cause to send is dispatched,
+and that a timer which runs expires. That is the work of `Stack::poll`
+and of the thread that calls it, which the test does not reach.
 
 A model is written in the source, as comments beside the code that each
 line describes:

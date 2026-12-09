@@ -818,8 +818,8 @@ impl<'a> Socket<'a> {
     // TLA-ack> \* of as many of them as its units count. The code counts an octet when
     // TLA-ack> \* the socket takes it. An octet that the socket holds is in that room, and
     // TLA-ack> \* the window stays as wide.
-    // TLA-ack> Free(k) == Room - (k.rcv - k.read)
-    // TLA-ack> Tells(k) == (Free(k) \div Unit) * Unit
+    // TLA-ack> Free(e, k) == Room[e] - (k.rcv - k.read)
+    // TLA-ack> Tells(e, k) == (Free(e, k) \div Unit[e]) * Unit[e]
     /// Return the current window field value, including scaling according to RFC 1323.
     ///
     /// Used in internal calculations as well as packet generation.
@@ -1505,14 +1505,15 @@ impl<'a> Socket<'a> {
     }
 
     // TLA-ack> \* empty_segment_seq. The number is max. A socket that probes numbers from
-    // TLA-ack> \* nxt if max is a unit or more beyond it: the remote has then taken its
-    // TLA-ack> \* window back. Timed and Near say that no socket of the model is in that
-    // TLA-ack> \* state, so only a fault has one number from nxt. The fault "rewound
-    // TLA-ack> \* number" is smoltcp as its project has it, which numbers from nxt at all
-    // TLA-ack> \* times. The fault "shut number" is the deviation "ack-number" as it
-    // TLA-ack> \* first was, which numbered from nxt for every socket that probes.
-    // TLA-ack> Number(k) ==
-    // TLA-ack>   LET shrunk == k.max - k.nxt >= Unit \/ Fault = "shut number"
+    // TLA-ack> \* nxt if max is a unit of the remote's window or more beyond it: the
+    // TLA-ack> \* remote has then taken its window back. Timed and Near say that no
+    // TLA-ack> \* socket of the model is in that state, so only a fault has one number
+    // TLA-ack> \* from nxt. The fault "rewound number" is smoltcp as its project has it,
+    // TLA-ack> \* which numbers from nxt at all times. The fault "shut number" is the
+    // TLA-ack> \* deviation "ack-number" as it first was, which numbered from nxt for
+    // TLA-ack> \* every socket that probes.
+    // TLA-ack> Number(e, k) ==
+    // TLA-ack>   LET shrunk == k.max - k.nxt >= Unit[Other(e)] \/ Fault = "shut number"
     // TLA-ack>       back == k.timer = "probe" /\ shrunk
     // TLA-ack>   IN IF back \/ Fault = "rewound number" THEN k.nxt ELSE k.max
     /// Return the sequence number of a segment that occupies no sequence space,
@@ -1620,15 +1621,15 @@ impl<'a> Socket<'a> {
 
     // TLA-ack> \* A segment that has no data is numbered as empty_segment_seq says. Every
     // TLA-ack> \* segment acknowledges what the socket has taken, and tells of its window.
-    // TLA-ack> Segment(k, seq, len) ==
-    // TLA-ack>   [seq |-> IF len = 0 THEN Number(k) ELSE seq, len |-> len,
-    // TLA-ack>    ack |-> k.rcv, win |-> Tells(k)]
+    // TLA-ack> Segment(e, k, seq, len) ==
+    // TLA-ack>   [seq |-> IF len = 0 THEN Number(e, k) ELSE seq, len |-> len,
+    // TLA-ack>    ack |-> k.rcv, win |-> Tells(e, k)]
     // TLA-ack> \* ack_reply. The socket answers a segment with an ACK, and remembers the
     // TLA-ack> \* edge of the window that the ACK tells of.
-    // TLA-ack> Replies(k) ==
-    // TLA-ack>   LET edge == k.rcv + Tells(k)
+    // TLA-ack> Replies(e, k) ==
+    // TLA-ack>   LET edge == k.rcv + Tells(e, k)
     // TLA-ack>       after == [k EXCEPT !.told = edge, !.far = Max(@, edge), !.owes = FALSE]
-    // TLA-ack>   IN Says(after, Segment(k, k.nxt, 0))
+    // TLA-ack>   IN Says(after, Segment(e, k, k.nxt, 0))
     fn ack_reply(&mut self, ip_repr: &IpRepr, repr: &TcpRepr) -> (IpRepr, TcpRepr<'static>) {
         let (mut ip_reply_repr, mut reply_repr) = Self::reply(ip_repr, repr);
         reply_repr.timestamp = repr
@@ -1708,8 +1709,8 @@ impl<'a> Socket<'a> {
 
     // TLA-ack> \* challenge_ack_reply. The socket sends one such ACK in a second: it sends
     // TLA-ack> \* no other until Tick says that the second is over.
-    // TLA-ack> Challenges(k) ==
-    // TLA-ack>   IF k.hush THEN {Quiet(k)} ELSE {Replies([k EXCEPT !.hush = TRUE])}
+    // TLA-ack> Challenges(e, k) ==
+    // TLA-ack>   IF k.hush THEN {Quiet(k)} ELSE {Replies(e, [k EXCEPT !.hush = TRUE])}
     fn challenge_ack_reply(
         &mut self,
         cx: &mut Context,
@@ -1766,12 +1767,12 @@ impl<'a> Socket<'a> {
     // TLA-ack> \* The window ends at the edge that told gives, or at far if that is
     // TLA-ack> \* further, and no further than the buffer does. That is the deviation
     // TLA-ack> \* "receive-window".
-    // TLA-ack> Edge(k) == Min(Max(k.told, k.far), k.rcv + Free(k))
+    // TLA-ack> Edge(e, k) == Min(Max(k.told, k.far), k.rcv + Free(e, k))
     // TLA-ack> \* The test of RFC 9293 for a segment in the window. A segment that has no
     // TLA-ack> \* data is also in the window at its right edge, which "ack-number" adds.
     // TLA-ack> \* The fault is the test without that.
-    // TLA-ack> Inside(k, g) ==
-    // TLA-ack>   LET end == Edge(k)
+    // TLA-ack> Inside(e, k, g) ==
+    // TLA-ack>   LET end == Edge(e, k)
     // TLA-ack>       edge == g.seq = end /\ Fault # "strict edge"
     // TLA-ack>   IN IF g.len > 0
     // TLA-ack>      THEN end > k.rcv /\ (\/ g.seq >= k.rcv /\ g.seq < end
@@ -1792,36 +1793,36 @@ impl<'a> Socket<'a> {
     // TLA-ack> \* when the window is shut, octets are left and none is in flight. It stops
     // TLA-ack> \* when the window opens. It stops too when no octet is left, which is the
     // TLA-ack> \* deviation "probe-timer", and the fault is a socket without it.
-    // TLA-ack> After(k, g, timer) ==
+    // TLA-ack> After(e, k, g, timer) ==
     // TLA-ack>   LET news == g.ack > k.una
     // TLA-ack>       one == IF timer \notin {"rto", "fast"} THEN timer
     // TLA-ack>              ELSE IF k.nxt <= g.ack THEN "idle" ELSE IF news THEN "rto" ELSE timer
-    // TLA-ack>       shut == g.win = 0 /\ g.ack < Data /\ k.nxt <= g.ack
+    // TLA-ack>       shut == g.win = 0 /\ g.ack < Data[e] /\ k.nxt <= g.ack
     // TLA-ack>       two == IF shut /\ (one = "idle" \/ news) THEN "probe" ELSE one
-    // TLA-ack>       done == g.win # 0 \/ (g.ack = Data /\ Fault # "probes on")
+    // TLA-ack>       done == g.win # 0 \/ (g.ack = Data[e] /\ Fault # "probes on")
     // TLA-ack>   IN IF two = "probe" /\ done THEN "idle" ELSE two
     // TLA-ack> \* The code trims a segment to the window. Part is the octets of a segment
     // TLA-ack> \* that are in the window. Only the fault "sends anew" has a segment go
     // TLA-ack> \* further than the window.
-    // TLA-ack> Part(k, g) == {n \in k.rcv..Edge(k) : n >= g.seq /\ n < g.seq + g.len /\ n < Edge(k)}
-    // TLA-ack> \* The first octet from n that the socket does not hold. The buffer has
-    // TLA-ack> \* room for Room octets, so that octet is no further than Room from n.
-    // TLA-ack> Past(k, n) == CHOOSE m \in n..(n + Room) : m \notin k.held /\ \A i \in n..m : i = m \/ i \in k.held
+    // TLA-ack> Part(e, k, g) == {n \in g.seq..(g.seq + g.len - 1) : n >= k.rcv /\ n < Edge(e, k)}
+    // TLA-ack> \* The first octet from n that the socket does not hold. The socket holds
+    // TLA-ack> \* as many octets as k.held has, so that octet is no further than that.
+    // TLA-ack> Past(k, n) == CHOOSE m \in n..(n + Cardinality(k.held)) : m \notin k.held /\ \A i \in n..m : i = m \/ i \in k.held
     // TLA-ack> \* The socket takes octets in order. Of a segment it takes the octets from
     // TLA-ack> \* rcv on, as far as the window goes. It then takes the octets that it
     // TLA-ack> \* holds from there on. Top is the octet that it expects after the segment.
-    // TLA-ack> Top(k, g) ==
-    // TLA-ack>   IF g.len > 0 /\ g.seq <= k.rcv THEN Past(k, Min(g.seq + g.len, Edge(k))) ELSE k.rcv
+    // TLA-ack> Top(e, k, g) ==
+    // TLA-ack>   IF g.len > 0 /\ g.seq <= k.rcv THEN Past(k, Min(g.seq + g.len, Edge(e, k))) ELSE k.rcv
     // TLA-ack> \* The socket after a segment that it processes. fast says that the segment
     // TLA-ack> \* is the third duplicate ACK. The assembler adds the octets of the segment
     // TLA-ack> \* to the octets that the socket holds. The socket takes the octets before
     // TLA-ack> \* Top, and holds the rest.
-    // TLA-ack> Heard(k, g, fast) ==
+    // TLA-ack> Heard(e, k, g, fast) ==
     // TLA-ack>   [k EXCEPT !.una = g.ack, !.nxt = Max(@, g.ack), !.max = Max(@, g.ack),
     // TLA-ack>             !.win = g.win, !.dup = IF Again(k, g) THEN @ \/ fast ELSE FALSE,
-    // TLA-ack>             !.timer = After(k, g, IF fast THEN "fast" ELSE @),
-    // TLA-ack>             !.rcv = Top(k, g), !.held = (@ \cup Part(k, g)) \ (k.rcv..Top(k, g)),
-    // TLA-ack>             !.owes = @ \/ Top(k, g) > k.rcv]
+    // TLA-ack>             !.timer = After(e, k, g, IF fast THEN "fast" ELSE @),
+    // TLA-ack>             !.rcv = Top(e, k, g), !.held = (@ \cup Part(e, k, g)) \ (k.rcv..Top(e, k, g)),
+    // TLA-ack>             !.owes = @ \/ Top(e, k, g) > k.rcv]
     // TLA-ack> \* A segment that is not in the window is answered and not processed: at
     // TLA-ack> \* once if it has data, and else with a challenge ACK. The data of a
     // TLA-ack> \* segment that is processed is answered at once if the socket held octets
@@ -1832,13 +1833,13 @@ impl<'a> Socket<'a> {
     // TLA-ack> \* gets no answer, but one that is numbered below the window gets a
     // TLA-ack> \* challenge ACK. A set binds h, the socket after the segment. TLC then
     // TLA-ack> \* computes h once for each value of fast.
-    // TLA-ack> Takes(k, g) ==
-    // TLA-ack>   IF ~Inside(k, g) /\ ~Below(k, g)
-    // TLA-ack>   THEN IF g.len > 0 THEN {Replies(k)} ELSE Challenges(k)
-    // TLA-ack>   ELSE UNION {IF g.len > 0 /\ (k.held # {} \/ h.held # {}) THEN {Replies(h)}
-    // TLA-ack>               ELSE IF ~Inside(k, g) THEN Challenges(h)
+    // TLA-ack> Takes(e, k, g) ==
+    // TLA-ack>   IF ~Inside(e, k, g) /\ ~Below(k, g)
+    // TLA-ack>   THEN IF g.len > 0 THEN {Replies(e, k)} ELSE Challenges(e, k)
+    // TLA-ack>   ELSE UNION {IF g.len > 0 /\ (k.held # {} \/ h.held # {}) THEN {Replies(e, h)}
+    // TLA-ack>               ELSE IF ~Inside(e, k, g) THEN Challenges(e, h)
     // TLA-ack>               ELSE {Quiet(h)}
-    // TLA-ack>               : h \in {Heard(k, g, fast) :
+    // TLA-ack>               : h \in {Heard(e, k, g, fast) :
     // TLA-ack>                        fast \in IF Again(k, g) /\ ~k.dup THEN {FALSE, TRUE} ELSE {FALSE}}}
     pub(crate) fn process(
         &mut self,
@@ -2665,8 +2666,8 @@ impl<'a> Socket<'a> {
     // TLA-ack> \* sends one at the least. It may send fewer than Most there too: its
     // TLA-ack> \* program may have yet to write the rest, and a segment ends where the
     // TLA-ack> \* ring of the transmit buffer does.
-    // TLA-ack> Most(k) == Min(Mss, Less(Min(Data, k.una + k.win), k.nxt))
-    // TLA-ack> Lens(k) == IF k.nxt = k.una THEN Min(1, Most(k))..Most(k) ELSE 0..Most(k)
+    // TLA-ack> Most(e, k) == Min(Mss, Less(Min(Data[e], k.una + k.win), k.nxt))
+    // TLA-ack> Lens(e, k) == IF k.nxt = k.una THEN Min(1, Most(e, k))..Most(e, k) ELSE 0..Most(e, k)
     fn seq_to_transmit(&self, cx: &mut Context) -> bool {
         // Fast retransmits should always send, even if later congestion checks would disallow
         if self.pending_fast_retransmit && !self.tx_buffer.is_empty() {
@@ -2779,9 +2780,9 @@ impl<'a> Socket<'a> {
 
     // TLA-ack> \* window_to_update. The socket has a window to tell of that is twice the
     // TLA-ack> \* window that the remote still knows of, or more.
-    // TLA-ack> Update(k) == LET new == Free(k) \div Unit
-    // TLA-ack>                  last == Less(k.told, k.rcv) \div Unit
-    // TLA-ack>              IN new > 0 /\ new \div 2 >= last
+    // TLA-ack> Update(e, k) == LET new == Free(e, k) \div Unit[e]
+    // TLA-ack>                     last == Less(k.told, k.rcv) \div Unit[e]
+    // TLA-ack>                 IN new > 0 /\ new \div 2 >= last
     /// Return whether we should send ACK immediately due to significant window updates.
     ///
     /// ACKs with significant window updates should be sent immediately to let the sender know that
@@ -2811,46 +2812,46 @@ impl<'a> Socket<'a> {
     // TLA-ack> \* When the retransmission timer has expired, or a fast retransmission is
     // TLA-ack> \* due, the socket sets the timer of the probe if the window is shut and
     // TLA-ack> \* octets are left. It sets no timer otherwise, until it sends data.
-    // TLA-ack> Rest(k) == IF k.win = 0 /\ k.una < Data THEN "probe" ELSE "idle"
+    // TLA-ack> Rest(e, k) == IF k.win = 0 /\ k.una < Data[e] THEN "probe" ELSE "idle"
     // TLA-ack> \* The socket has cause to send now: a fast retransmission, an ACK that it
     // TLA-ack> \* owes, a window to tell of, or data while none is in flight.
-    // TLA-ack> Due(k) == k.timer = "fast" \/ k.owes \/ Update(k) \/ (k.nxt = k.una /\ Most(k) > 0)
+    // TLA-ack> Due(e, k) == k.timer = "fast" \/ k.owes \/ Update(e, k) \/ (k.nxt = k.una /\ Most(e, k) > 0)
     // TLA-ack> \* The socket sends a segment that is no probe. Data starts the
     // TLA-ack> \* retransmission timer unless that runs.
-    // TLA-ack> Sent(k, seq, len) ==
-    // TLA-ack>   LET edge == k.rcv + Tells(k)
+    // TLA-ack> Sent(e, k, seq, len) ==
+    // TLA-ack>   LET edge == k.rcv + Tells(e, k)
     // TLA-ack>       end == seq + len
     // TLA-ack>       keeps == len = 0 \/ k.timer \in {"rto", "fast"}
     // TLA-ack>       after == [k EXCEPT !.nxt = Max(@, end), !.max = Max(@, end), !.told = edge,
     // TLA-ack>                          !.far = Max(@, edge), !.owes = FALSE,
     // TLA-ack>                          !.timer = IF keeps THEN @ ELSE "rto"]
-    // TLA-ack>   IN Says(after, Segment(k, seq, len))
+    // TLA-ack>   IN Says(after, Segment(e, k, seq, len))
     // TLA-ack> \* A fast retransmission starts at the first octet that is not
     // TLA-ack> \* acknowledged. It has no octet that was not sent before, which is the
     // TLA-ack> \* deviation "fast-retransmit", and the fault is a socket without it. It
     // TLA-ack> \* can end sooner, where the ring of the transmit buffer does. Any other
     // TLA-ack> \* dispatch sends from nxt, or sends an ACK alone.
-    // TLA-ack> Dispatches(k) ==
+    // TLA-ack> Dispatches(e, k) ==
     // TLA-ack>   IF k.timer = "fast"
-    // TLA-ack>   THEN LET top == IF Fault = "sends anew" THEN Data ELSE k.max
-    // TLA-ack>            t == [k EXCEPT !.timer = Rest(k)]
-    // TLA-ack>        IN {Sent(t, k.una, n) : n \in 1..Min(Mss, top - k.una)}
-    // TLA-ack>   ELSE {Sent(k, k.nxt, len) : len \in {n \in Lens(k) : Due(k) \/ n > 0}}
+    // TLA-ack>   THEN LET top == IF Fault = "sends anew" THEN Data[e] ELSE k.max
+    // TLA-ack>            t == [k EXCEPT !.timer = Rest(e, k)]
+    // TLA-ack>        IN {Sent(e, t, k.una, n) : n \in 1..Min(Mss, top - k.una)}
+    // TLA-ack>   ELSE {Sent(e, k, k.nxt, len) : len \in {n \in Lens(e, k) : Due(e, k) \/ n > 0}}
     // TLA-ack> \* The retransmission timer expires. The socket sends again from the first
     // TLA-ack> \* octet that is not acknowledged, as a socket does that has no octet in
     // TLA-ack> \* flight.
-    // TLA-ack> Expires(k) ==
+    // TLA-ack> Expires(e, k) ==
     // TLA-ack>   IF k.timer # "rto" THEN {}
-    // TLA-ack>   ELSE LET t == [k EXCEPT !.nxt = k.una, !.timer = Rest(k)]
-    // TLA-ack>        IN IF Due(t) THEN {Sent(t, t.nxt, n) : n \in Lens(t)} ELSE {Quiet(t)}
+    // TLA-ack>   ELSE LET t == [k EXCEPT !.nxt = k.una, !.timer = Rest(e, k)]
+    // TLA-ack>        IN IF Due(e, t) THEN {Sent(e, t, t.nxt, n) : n \in Lens(e, t)} ELSE {Quiet(t)}
     // TLA-ack> \* The timer of the probe expires. The probe has one octet, which the
     // TLA-ack> \* socket does not count as sent. It tells of a window as every segment
     // TLA-ack> \* does, and the socket remembers that edge too. A probe has no octet
     // TLA-ack> \* when none is left, which only the fault "probes on" brings about.
-    // TLA-ack> Probes(k) ==
+    // TLA-ack> Probes(e, k) ==
     // TLA-ack>   IF k.timer # "probe" THEN {}
-    // TLA-ack>   ELSE LET after == [k EXCEPT !.far = Max(@, k.rcv + Tells(k))]
-    // TLA-ack>        IN {Says(after, Segment(k, k.nxt, Min(1, Data - k.nxt)))}
+    // TLA-ack>   ELSE LET after == [k EXCEPT !.far = Max(@, k.rcv + Tells(e, k))]
+    // TLA-ack>        IN {Says(after, Segment(e, k, k.nxt, Min(1, Data[e] - k.nxt)))}
     pub(crate) fn dispatch<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<(), E>
     where
         F: FnOnce(&mut Context, PacketMeta, (IpRepr, TcpRepr)) -> Result<(), E>,
