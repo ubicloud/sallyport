@@ -300,11 +300,13 @@ def values(dir, name, set)
   abort "there is no model #{name}" if runs.empty?
   abort "the model #{name} defines no #{set}" unless runs[0][0].lines.any? { |line| line.last.match?(/\A#{set} ==/) }
   # TLC prints each element as it meets the state, and ToString puts an
-  # element on one line.
+  # element on one line. TLC puts the fields of a record in order only
+  # when it compares the record. Until then ToString can give one record
+  # in two forms, so each element is first compared with itself.
   File.write(File.join(dir, "#{name}_values.tla"), <<~TLA)
     ---- MODULE #{name}_values ----
     EXTENDS #{name}, TLC
-    Printed == \\A value \\in #{set} : PrintT(ToString(value))
+    Printed == \\A value \\in #{set} : value = value /\\ PrintT(ToString(value))
     ====
   TLA
   found = Set.new
