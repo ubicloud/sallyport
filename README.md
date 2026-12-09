@@ -317,12 +317,16 @@ congestion window. Only the buffers of a socket begin one octet into
 their storage, so that what they hold can go around the end of it. Where
 no handshake can give the sizes of the model, the test sets the fields
 of its sockets to them: the MSS of a remote is 48 octets at the least,
-and a small buffer gets no window scale. A segment goes from one socket
-to the other as the record that smoltcp has of it, and not in the form
-that it has on the wire. TLC takes for granted that a socket which has
-cause to send is dispatched, and that a timer which runs expires. That
-is the work of `Stack::poll` and of the thread that calls it, which the
-test does not reach.
+and a small buffer gets no window scale. The model has no clock, so the
+test shows nothing of how long a timer runs. So it does not show that
+the timer of a probe doubles its wait, or that a socket sends one
+challenge ACK in a second. The library sets no delay for an ACK, and the
+model has none. A segment goes from one socket to the other as the
+record that smoltcp has of it, and not in the form that it has on the
+wire. TLC takes for granted that a socket which has cause to send is
+dispatched, and that a timer which runs expires. That is the work of
+`Stack::poll` and of the thread that calls it, which the test does not
+reach.
 
 A model is written in the source, as comments beside the code that each
 line describes:
