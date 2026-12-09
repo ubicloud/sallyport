@@ -1134,5 +1134,8 @@ mod tests {
             let after = (pair, sock, named(left, TCP_TIMEOUT).into(), named(wait, FIN_WAIT).into(), phase.into());
             assert_eq!(after, sight(&f, "to"), "the code goes otherwise from {line}");
         }
+        // `rake conform` stops unless a test prints that it held the code
+        // to the file.
+        println!("{} lines, held to {}", passes.lines().count(), std::path::Path::new(&path).display());
     }
 }

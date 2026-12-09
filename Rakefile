@@ -126,8 +126,30 @@ task conform: "tla:tools" do
   # TLC writes what the model makes of each state that it reaches, and a
   # unit test gives the code each of those states.
   sh "tools/tla", "values", "conn", "Passes"
-  sh({"SALLYPORT_PASSES" => File.expand_path("tmp/tla/conn.Passes", __dir__)},
-     "cargo", "test", "--release", "--locked", "--manifest-path", "ext/sallyport/Cargo.toml", "conn::tests")
+  conform("SALLYPORT_PASSES", "tmp/tla/conn.Passes",
+          "cargo", "test", "--release", "--locked", "--manifest-path", "ext/sallyport/Cargo.toml", "conn::tests",
+          "--", "--show-output")
+end
+
+# Runs tests of cargo with a file that TLC wrote, which a variable
+# names. Stops unless a test printed that it held the code to that file,
+# which cargo is told to show. cargo ends well when its filter finds no
+# test, and a test can pass that read no file. Nothing has then held the
+# code to the model.
+def conform(variable, file, *cargo)
+  file = File.expand_path(file, __dir__)
+  # Each line is printed when it comes, also to a pipe.
+  $stdout.sync = true
+  puts "#{variable}=#{file} #{cargo.join(" ")}"
+  held = false
+  IO.popen({variable => file}, cargo, err: [:child, :out]) do |out|
+    out.each_line do |line|
+      print line
+      held ||= line.chomp.end_with?("held to #{file}")
+    end
+  end
+  abort "#{cargo.first(2).join(" ")} failed" unless $?.success?
+  abort "no test printed that it held the code to #{file}" unless held
 end
 
 namespace :tla do
