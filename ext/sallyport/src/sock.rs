@@ -335,6 +335,16 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack.cfg/reading> Unit = 1
 // TLA-ack.cfg/reading> Reads = {"a", "b"}
 //
+// Each program reads, from a buffer that holds two octets. A read then
+// makes room while an octet is in flight, so that a socket sends an
+// update of its window with the number of an ACK that it sent before.
+// That is no duplicate ACK:
+//
+// TLA-ack.cfg/updates> Data = 2
+// TLA-ack.cfg/updates> Room = 2
+// TLA-ack.cfg/updates> Unit = 1
+// TLA-ack.cfg/updates> Reads = {"a", "b"}
+//
 // A segment can hold all that the window has room for, so one that is
 // sent again can have octets that the remote has and octets that it
 // lacks. The path may lose a segment:
