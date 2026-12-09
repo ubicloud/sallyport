@@ -3204,9 +3204,14 @@ impl<'a> Socket<'a> {
 
                 // If we've sent everything we had in the buffer, follow it with the PSH or FIN
                 // flags, depending on whether the transmit half of the connection is open.
+                // A zero-window probe has no FIN. The socket does not count a
+                // probe as sent, so after a probe with a FIN, its ACKs would be
+                // numbered two below the window of a remote that took both.
                 if offset + repr.payload.len() == self.tx_buffer.len() {
                     match self.state {
-                        State::FinWait1 | State::LastAck | State::Closing => {
+                        State::FinWait1 | State::LastAck | State::Closing
+                            if !is_zero_window_probe =>
+                        {
                             repr.control = TcpControl::Fin
                         }
                         State::Established | State::CloseWait if !repr.payload.is_empty() => {
@@ -10720,12 +10725,11 @@ mod test {
         assert!(s.timer.is_zero_window_probe());
         s.close();
 
-        // The probe has the last octet, and the FIN follows it.
+        // The probe has the last octet, and no FIN.
         recv!(
             s,
             time 1000,
             [TcpRepr {
-                control: TcpControl::Fin,
                 seq_number: LOCAL_SEQ + 1,
                 ack_number: Some(REMOTE_SEQ + 1),
                 payload: &b"a"[..],
@@ -10733,10 +10737,31 @@ mod test {
             }]
         );
 
-        // The remote takes both, and its window stays shut.
+        // The remote takes the octet, and its window stays shut. The FIN
+        // follows at once, since a FIN may go into a window of zero.
         send!(
             s,
             time 1010,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 1),
+                window_len: 0,
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            time 1010,
+            [TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: LOCAL_SEQ + 1 + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                ..RECV_TEMPL
+            }]
+        );
+        send!(
+            s,
+            time 1020,
             TcpRepr {
                 seq_number: REMOTE_SEQ + 1,
                 ack_number: Some(LOCAL_SEQ + 1 + 1 + 1),
@@ -10751,6 +10776,87 @@ mod test {
         // again, and the socket would send an ACK at every dispatch.
         recv_nothing!(s, time 3000);
         recv_nothing!(s, time 3001);
+    }
+
+    /// A segment that one of two test sockets sent, as the other one gets it.
+    /// Each test socket is the local end of its own test, so the ends of the
+    /// segment are turned around. A path that is `shut` says that the window
+    /// of each socket is zero.
+    struct Crossed {
+        repr: TcpRepr<'static>,
+        payload: Vec<u8>,
+    }
+
+    impl Crossed {
+        fn of(seg: &TcpRepr, shut: bool) -> Crossed {
+            Crossed {
+                repr: TcpRepr {
+                    control: seg.control,
+                    seq_number: REMOTE_SEQ + (seg.seq_number - LOCAL_SEQ) as usize,
+                    ack_number: seg
+                        .ack_number
+                        .map(|ack| LOCAL_SEQ + (ack - REMOTE_SEQ) as usize),
+                    window_len: if shut { 0 } else { seg.window_len },
+                    ..SEND_TEMPL
+                },
+                payload: seg.payload.to_vec(),
+            }
+        }
+
+        fn sent(s: &mut TestSocket, at: Instant, shut: bool) -> Option<Crossed> {
+            s.cx.set_now(at);
+            let mut out = None;
+            let _: Result<(), ()> = s.socket.dispatch(&mut s.cx, |_, _, (_, repr)| {
+                out = Some(Crossed::of(&repr, shut));
+                Ok(())
+            });
+            out
+        }
+
+        fn to(&self, s: &mut TestSocket, at: Instant, shut: bool) -> Option<Crossed> {
+            let repr = TcpRepr {
+                payload: &self.payload,
+                ..self.repr
+            };
+            send(s, at, &repr).map(|reply| Crossed::of(&reply, shut))
+        }
+    }
+
+    /// Two test sockets talk until `until`, on a path that carries each
+    /// segment in 10 ms.
+    fn talk(a: &mut TestSocket, b: &mut TestSocket, until: Instant, shut: bool) {
+        let (mut to_a, mut to_b): (Vec<Crossed>, Vec<Crossed>) = (Vec::new(), Vec::new());
+        let mut at = Instant::from_millis(0);
+        while at < until {
+            let (for_a, for_b) = (core::mem::take(&mut to_a), core::mem::take(&mut to_b));
+            for c in for_b {
+                to_a.extend(c.to(b, at, shut));
+            }
+            for c in for_a {
+                to_b.extend(c.to(a, at, shut));
+            }
+            to_b.extend(Crossed::sent(a, at, shut));
+            to_a.extend(Crossed::sent(b, at, shut));
+            at += Duration::from_millis(10);
+        }
+    }
+
+    #[test]
+    fn test_zero_window_probes_of_the_last_octet_cross() {
+        // Each of two sockets sends "x" and "y", and then closes. Each has
+        // room, but the path says that each window is shut, so "y" goes in a
+        // probe after a second. The two probes cross, and each socket takes
+        // the octet of the other. Then the FINs cross.
+        let mut a = socket_established();
+        let mut b = socket_established();
+        for s in [&mut a, &mut b] {
+            s.send_slice(b"xy").unwrap();
+            s.remote_win_len = 1;
+            s.close();
+        }
+        talk(&mut a, &mut b, Instant::from_secs(5), true);
+        assert_eq!(a.state, State::TimeWait);
+        assert_eq!(b.state, State::TimeWait);
     }
 
     #[test]
