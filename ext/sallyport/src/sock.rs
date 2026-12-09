@@ -178,6 +178,8 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@0> \*          (remote_max_seq)
 // TLA-ack@0> \*   win    the remote told of this window in the last segment that the
 // TLA-ack@0> \*          socket processed (remote_win_len)
+// TLA-ack@0> \*   widest the remote has told of no window that is wider than this one,
+// TLA-ack@0> \*          in a segment that the socket processed (remote_win_max)
 // TLA-ack@0> \*   timer  this is "idle", "rto" (the retransmission timer runs), "fast"
 // TLA-ack@0> \*          (a fast retransmission is due) or "probe" (the timer of the
 // TLA-ack@0> \*          window probe runs)
@@ -206,7 +208,8 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@0> Syn == Min(Room["b"] - Unit["b"] + 1, 65535)
 // TLA-ack@0> \* New is a socket when the handshake is over. End "a" knows of the
 // TLA-ack@0> \* window of the SYN-ACK, and its ACK of that segment told of all its
-// TLA-ack@0> \* buffer. End "b" knows of all the buffer of "a". The last segment of
+// TLA-ack@0> \* buffer. End "b" knows of all the buffer of "a". Neither knows of a
+// TLA-ack@0> \* wider window than the one it knows of now. The last segment of
 // TLA-ack@0> \* "b" is its SYN-ACK. The code scales the window of that segment as it
 // TLA-ack@0> \* does every other, so told of "b" is no less than the end of its
 // TLA-ack@0> \* buffer. The code remembers no edge for "b" until "b" sends a segment,
@@ -214,7 +217,8 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@0> \* way: it ends where the buffer does.
 // TLA-ack@0> New(e) ==
 // TLA-ack@0>   LET made == e = "a"
-// TLA-ack@0>   IN [una |-> 0, nxt |-> 0, max |-> 0, win |-> IF made THEN Syn ELSE Room["a"], timer |-> "idle",
+// TLA-ack@0>       win == IF made THEN Syn ELSE Room["a"]
+// TLA-ack@0>   IN [una |-> 0, nxt |-> 0, max |-> 0, win |-> win, widest |-> win, timer |-> "idle",
 // TLA-ack@0>       dup |-> FALSE, rcv |-> 0, held |-> {}, read |-> 0, owes |-> FALSE, hush |-> FALSE,
 // TLA-ack@0>       told |-> IF made THEN Room["a"] ELSE Syn * Unit["b"], far |-> IF made THEN Room["a"] ELSE Syn]
 // TLA-ack@0> \* The state is the two sockets, the segments that are on their way from
@@ -283,7 +287,8 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90>                               /\ WF_s(Deliver(e)) /\ WF_s(Read(e))
 // TLA-ack@90>
 // TLA-ack@90> \* The numbers of a socket are in order, and it has sent no octet that it
-// TLA-ack@90> \* does not have. A socket has taken no octet beyond its buffer, and none
+// TLA-ack@90> \* does not have. The window that it was told of is no wider than
+// TLA-ack@90> \* widest. A socket has taken no octet beyond its buffer, and none
 // TLA-ack@90> \* beyond the edge of the window that it remembers. Each window that it
 // TLA-ack@90> \* told of fits in its buffer. A socket holds only octets that are beyond
 // TLA-ack@90> \* the one that it expects, that its buffer has room for, and that the
@@ -294,7 +299,7 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90> \* arrived, and none is of an octet that the remote does not have.
 // TLA-ack@90> Sound == \A e \in Sockets :
 // TLA-ack@90>   LET k == s.sock[e]
-// TLA-ack@90>   IN /\ k.una <= k.nxt /\ k.nxt <= k.max /\ k.max <= Data[e]
+// TLA-ack@90>   IN /\ k.una <= k.nxt /\ k.nxt <= k.max /\ k.max <= Data[e] /\ k.win <= k.widest
 // TLA-ack@90>      /\ k.read <= k.rcv /\ k.rcv <= k.read + Room[e] /\ k.rcv <= Max(k.told, k.far)
 // TLA-ack@90>      /\ k.far <= k.read + Room[e]
 // TLA-ack@90>      /\ \A n \in k.held : n > k.rcv /\ n < k.read + Room[e] /\ n < Data[Other(e)]

@@ -1827,7 +1827,7 @@ impl<'a> Socket<'a> {
     // TLA-ack> \* Top, and holds the rest.
     // TLA-ack> Heard(e, k, g, fast) ==
     // TLA-ack>   [k EXCEPT !.una = g.ack, !.nxt = Max(@, g.ack), !.max = Max(@, g.ack),
-    // TLA-ack>             !.win = g.win, !.dup = IF Again(k, g) THEN @ \/ fast ELSE FALSE,
+    // TLA-ack>             !.win = g.win, !.widest = Max(@, g.win), !.dup = IF Again(k, g) THEN @ \/ fast ELSE FALSE,
     // TLA-ack>             !.timer = After(e, k, g, IF fast THEN "fast" ELSE @),
     // TLA-ack>             !.rcv = Top(e, k, g), !.held = (@ \cup Part(e, k, g)) \ (k.rcv..Top(e, k, g)),
     // TLA-ack>             !.owes = @ \/ Top(e, k, g) > k.rcv]
