@@ -547,6 +547,10 @@ pub struct Socket<'a> {
     /// The remote window size, relative to local_seq_no
     /// I.e. we're allowed to send octets until local_seq_no+remote_win_len
     remote_win_len: usize,
+    /// The widest window that the remote has told of, scaled. It is MAX.SND.WND
+    /// of RFC 9293 (section 3.10.7.4), which bounds how old an ACK may be in a
+    /// segment that is processed (RFC 5961, section 5).
+    remote_win_max: usize,
     /// The receive window scaling factor for remotes which support RFC 1323, None if unsupported.
     remote_win_scale: Option<u8>,
     /// Whether or not the remote supports selective ACK as described in RFC 2018.
@@ -648,6 +652,7 @@ impl<'a> Socket<'a> {
             remote_last_win: 0,
             remote_adv_edge: None,
             remote_win_len: 0,
+            remote_win_max: 0,
             remote_win_shift: rx_cap_log2.saturating_sub(16) as u8,
             remote_win_scale: None,
             remote_has_sack: false,
@@ -1025,6 +1030,7 @@ impl<'a> Socket<'a> {
         self.remote_last_win = 0;
         self.remote_adv_edge = None;
         self.remote_win_len = 0;
+        self.remote_win_max = 0;
         self.remote_win_scale = None;
         self.remote_win_shift = rx_cap_log2.saturating_sub(16) as u8;
         self.remote_mss = DEFAULT_MSS;
@@ -2270,6 +2276,8 @@ impl<'a> Socket<'a> {
                 self.remote_last_seq = self.local_seq_no;
                 self.remote_max_seq = self.local_seq_no;
                 self.remote_has_sack = repr.sack_permitted;
+                // The SYN tells of the first window of this remote.
+                self.remote_win_max = 0;
                 self.remote_win_scale = repr.window_scale;
                 // Remote doesn't support window scaling, don't do it.
                 if self.remote_win_scale.is_none() {
@@ -2420,6 +2428,7 @@ impl<'a> Socket<'a> {
         let new_remote_win_len = (repr.window_len as usize) << (scale as usize);
         let is_window_update = new_remote_win_len != self.remote_win_len;
         self.remote_win_len = new_remote_win_len;
+        self.remote_win_max = self.remote_win_max.max(new_remote_win_len);
 
         self.congestion_controller
             .inner_mut()
@@ -3685,6 +3694,7 @@ mod test {
         s.remote_last_seq = LOCAL_SEQ;
         s.remote_max_seq = LOCAL_SEQ;
         s.remote_win_len = 256;
+        s.remote_win_max = 256;
         s
     }
 
@@ -4009,6 +4019,64 @@ mod test {
             }
         );
         sanity!(s, socket_syn_received());
+    }
+
+    #[test]
+    fn test_remote_win_max() {
+        let mut s = socket_listen();
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_len: 128,
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.remote_win_max, 128);
+        let mut s = socket_established();
+        for (window_len, max) in [(512, 512), (128, 512), (0, 512), (1024, 1024)] {
+            send!(
+                s,
+                TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    window_len,
+                    ..SEND_TEMPL
+                }
+            );
+            assert_eq!(s.remote_win_len, window_len as usize);
+            assert_eq!(s.remote_win_max, max);
+        }
+        s.reset();
+        assert_eq!(s.remote_win_max, 0);
+        // A socket that goes back to LISTEN after an RST is not reset, and a
+        // SYN begins the window anew.
+        let mut s = socket_syn_received();
+        s.listen_endpoint = LISTEN_END;
+        assert_eq!(s.remote_win_max, 256);
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Rst,
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::Listen);
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_len: 128,
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.remote_win_max, 128);
     }
 
     #[test]
