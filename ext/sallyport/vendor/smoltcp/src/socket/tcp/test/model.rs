@@ -1,4 +1,4 @@
-//! Holds two sockets to the steps of a model.
+//! Holds the sockets of the code to the steps of a model.
 //!
 //! A model in TLA+ says what a socket may do when it is dispatched, when a
 //! timer of it expires, and when a segment arrives. TLC writes the steps of
@@ -9,21 +9,22 @@
 //! holds and gives to a program must be those of the stream. The model has
 //! no clock, so no timer of a socket may be due after an event.
 //!
-//! The test has two parts. The first joins two sockets by a path, as the
-//! model does. Where a socket of the code can have the sizes of the ends,
-//! the two sockets begin with a handshake on that path. They must then be
-//! the sockets of the model when the handshake is over. Elsewhere the test
-//! makes them in that state. From each state that it brings them to, it
-//! tries each event that the path allows. So it is of the states that two
-//! sockets bring each other to. Those are fewer than the states of the
-//! model, which allows a socket more than the code does. The second part
-//! takes each step of the file, makes a socket that is in the state of the
-//! step, and has the event of the step happen to it. Where the model has a
-//! step for the socket afterwards, the test then dispatches it once more,
-//! which shows what the event left in it that the model does not name. So
-//! the second part is of each state that the model reaches, but the socket
-//! was made by hand: what the model does not say of a socket is as it is in
-//! a new one, but for the place where a buffer begins in its storage.
+//! The test has two parts. The first joins the two ends by a path, as the
+//! model does: two sockets, or a socket and an end that is any TCP. Where a
+//! socket of the code can have the sizes of the ends, the sockets begin
+//! with a handshake on that path. They must then be the sockets of the
+//! model when the handshake is over. Elsewhere the test makes them in that
+//! state. From each state that it brings them to, it tries each event that
+//! the path allows. So it is of the states that the ends bring each other
+//! to. Those are fewer than the states of the model, which allows a socket
+//! more than the code does. The second part takes each step of the file,
+//! makes a socket that is in the state of the step, and has the event of
+//! the step happen to it. Where the model has a step for the socket
+//! afterwards, the test then dispatches it once more, which shows what the
+//! event left in it that the model does not name. So the second part is of
+//! each state that the model reaches, but the socket was made by hand: what
+//! the model does not say of a socket is as it is in a new one, but for the
+//! place where a buffer begins in its storage.
 //!
 //! The test goes one way: it shows nothing of an outcome that the model
 //! allows and no socket takes.
@@ -49,6 +50,12 @@
 //!
 //! A step that has no `e` is of either end. The test makes the socket of
 //! such a step at end "a".
+//!
+//! An end that `c.sockets` does not name is any TCP, and has no socket. It
+//! sends any segment at any time, so the file has a `deliver` step for each
+//! segment that it may send to the socket in a state. The first part has
+//! it send each of them, and it takes each segment of the socket at once.
+//! Where `c` has no `sockets`, each end has a socket.
 //!
 //! The test gives a socket and a segment with the fields that those of the
 //! file have, and with no other. So it can learn to give a field before a
@@ -293,6 +300,9 @@ struct Steps {
     segment: Option<BTreeSet<String>>,
     /// Whether the steps of a socket name its end.
     ends: bool,
+    /// The segments of each `deliver` step, by the fields that find the
+    /// step but `g`.
+    arriving: HashMap<Value, Vec<Value>>,
 }
 
 impl Steps {
@@ -304,6 +314,7 @@ impl Steps {
             socket: BTreeSet::new(),
             segment: None,
             ends: false,
+            arriving: HashMap::new(),
         };
         for (at, line) in file.lines().enumerate() {
             let mut text = Text { rest: line };
@@ -325,7 +336,11 @@ impl Steps {
                 "deliver" => {
                     steps.segment = Some(step.field("g").names());
                     steps.ends |= step.names().contains("e");
-                    step.part(&["outs"])
+                    let (when, allows) = step.part(&["outs"]);
+                    let (key, g) = when.clone().part(&["g"]);
+                    let g = g.field("g").clone();
+                    steps.arriving.entry(key).or_default().push(g);
+                    (when, allows)
                 }
                 "path" => step.part(&["expires", "loses"]),
                 _ => {
@@ -354,15 +369,26 @@ impl Steps {
         all
     }
 
-    fn find(&self, c: &Value, act: &str, when: &[(&str, Value)]) -> Option<&Value> {
+    fn key(c: &Value, act: &str, when: &[(&str, Value)]) -> Value {
         let mut key = BTreeMap::from([("c".into(), c.clone()), ("act".into(), Value::str(act))]);
         key.extend(
             when.iter()
                 .map(|(name, value)| ((*name).into(), value.clone())),
         );
-        let (line, allows) = self.found.get(&Value::Rec(key))?;
+        Value::Rec(key)
+    }
+
+    fn find(&self, c: &Value, act: &str, when: &[(&str, Value)]) -> Option<&Value> {
+        let (line, allows) = self.found.get(&Self::key(c, act, when))?;
         self.met.borrow_mut().insert(*line);
         Some(allows)
+    }
+
+    /// The segments that may arrive at a socket, where `when` finds the
+    /// socket.
+    fn arriving(&self, c: &Value, when: &[(&str, Value)]) -> &[Value] {
+        let all = self.arriving.get(&Self::key(c, "deliver", when));
+        all.map_or(&[], |all| all)
     }
 
     /// Of the steps of a configuration, how many the test asked for, by
@@ -392,6 +418,12 @@ fn size(c: &Value, name: &str, e: usize) -> i64 {
         Value::Int(n) => *n,
         sizes => sizes.int(ENDS[e]),
     }
+}
+
+/// Whether the end `e` of the configuration `c` has a socket. An end that
+/// has none is any TCP.
+fn has_socket(c: &Value, e: usize) -> bool {
+    !c.names().contains("sockets") || c.set("sockets").contains(&Value::str(ENDS[e]))
 }
 
 /// The function gives the value of the octet that the stream of the end
@@ -448,35 +480,43 @@ enum Kind {
 }
 
 /// An event at an end. `lose` says that the path loses the segment that
-/// the socket then sends.
+/// the socket then sends. `g` is the segment that arrives, where the event
+/// gives it. Otherwise the segment that arrives is the oldest on the path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Event {
+struct Event<'a> {
     kind: Kind,
     e: usize,
     lose: bool,
+    g: Option<&'a Value>,
 }
 
-impl fmt::Display for Event {
+impl fmt::Display for Event<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let g = match self.g {
+            Some(g) => format!(" of {g}"),
+            None => String::new(),
+        };
         let lost = if self.lose {
             ", and the path loses the segment"
         } else {
             ""
         };
-        write!(f, "{:?} at {}{lost}", self.kind, ENDS[self.e])
+        write!(f, "{:?} at {}{g}{lost}", self.kind, ENDS[self.e])
     }
 }
 
-/// Two sockets, and the path between them.
+/// The two ends, and the path between them.
 struct World<'a> {
     steps: &'a Steps,
     c: &'a Value,
     /// The count of bits by which each end scales the window that it tells
     /// of.
     shifts: [u8; 2],
-    /// The socket of each end in the model when the handshake is over.
-    new: [&'a Value; 2],
-    ends: [End; 2],
+    /// The socket of each end in the model when the handshake is over, and
+    /// the socket of the code at each end. An end that is any TCP has
+    /// neither.
+    new: [Option<&'a Value>; 2],
+    ends: [Option<End>; 2],
     /// The segments on their way from each end, the oldest first.
     way: [VecDeque<Segment>; 2],
     lost: i64,
@@ -613,7 +653,12 @@ impl<'a> World<'a> {
         End { socket: s, now }
     }
 
-    fn of(steps: &'a Steps, c: &'a Value, new: [&'a Value; 2], ends: [End; 2]) -> World<'a> {
+    fn of(
+        steps: &'a Steps,
+        c: &'a Value,
+        new: [Option<&'a Value>; 2],
+        ends: [Option<End>; 2],
+    ) -> World<'a> {
         World {
             steps,
             c,
@@ -629,9 +674,14 @@ impl<'a> World<'a> {
     /// it can, and the test makes them elsewhere, by what the model says of
     /// them. The end that took the connection has then sent its SYN-ACK
     /// alone, and a socket remembers no edge of a window for a SYN.
-    fn new(steps: &'a Steps, c: &'a Value, new: [&'a Value; 2], cx: &mut Context) -> World<'a> {
+    fn new(
+        steps: &'a Steps,
+        c: &'a Value,
+        new: [Option<&'a Value>; 2],
+        cx: &mut Context,
+    ) -> World<'a> {
         Self::shaken(steps, c, new, cx).unwrap_or_else(|| {
-            let ends = [0, 1].map(|e| Self::end(c, e, new[e], e == 0, 0));
+            let ends = [0, 1].map(|e| new[e].map(|k| Self::end(c, e, k, e == 0, 0)));
             Self::of(steps, c, new, ends)
         })
     }
@@ -642,11 +692,12 @@ impl<'a> World<'a> {
     /// answer is none where the sizes of the configuration differ from what
     /// a handshake can give. The path sets the MSS of a SYN to that of the
     /// configuration, as a router that clamps the MSS does, and takes out the
-    /// offer of selective ACKs, as the library does.
+    /// offer of selective ACKs, as the library does. An end that is any TCP
+    /// has a socket for the handshake alone.
     fn shaken(
         steps: &'a Steps,
         c: &'a Value,
-        new: [&'a Value; 2],
+        new: [Option<&'a Value>; 2],
         cx: &mut Context,
     ) -> Option<World<'a>> {
         let mut sockets = [0, 1].map(|e| {
@@ -707,33 +758,59 @@ impl<'a> World<'a> {
         }
         let first = sockets.each_ref().map(|s| s.local_seq_no);
         assert_eq!(first, Self::FIRST, "the first numbers of the handshake");
-        let ends = sockets.map(|socket| End {
-            socket,
-            now: Instant::ZERO,
+        let mut ends = sockets.map(|socket| {
+            Some(End {
+                socket,
+                now: Instant::ZERO,
+            })
         });
+        for (e, end) in ends.iter_mut().enumerate() {
+            if !has_socket(c, e) {
+                *end = None;
+            }
+        }
         Some(Self::of(steps, c, new, ends))
     }
 
     /// The end `e` has a socket that is in the state `k`, and the other end
-    /// has a new one.
+    /// has a new one if it has a socket.
     fn made(
         steps: &'a Steps,
         c: &'a Value,
-        new: [&'a Value; 2],
+        new: [Option<&'a Value>; 2],
         e: usize,
         k: &Value,
         dups: u8,
     ) -> World<'a> {
         let ends = [0, 1].map(|end| match end == e {
-            true => Self::end(c, end, k, true, dups),
-            false => Self::end(c, end, new[end], end == 0, 0),
+            true => Some(Self::end(c, end, k, true, dups)),
+            false => new[end].map(|new| Self::end(c, end, new, end == 0, 0)),
         });
         Self::of(steps, c, new, ends)
     }
 
+    /// The end `e`, which has a socket.
+    fn at(&self, e: usize) -> &End {
+        self.ends[e].as_ref().expect("a socket at the end")
+    }
+
+    fn at_mut(&mut self, e: usize) -> &mut End {
+        self.ends[e].as_mut().expect("a socket at the end")
+    }
+
+    /// This returns the fields that find a step of the socket of the end `e`
+    /// now.
+    fn when(&self, e: usize) -> Vec<(&'static str, Value)> {
+        let mut when = vec![("k", self.socket(e))];
+        if self.steps.ends {
+            when.insert(0, ("e", Value::str(ENDS[e])));
+        }
+        when
+    }
+
     /// When the timer of a socket expires, if one runs.
     fn expiry(&self, e: usize) -> Option<Instant> {
-        match self.ends[e].socket.timer {
+        match self.at(e).socket.timer {
             Timer::Retransmit { expires_at } | Timer::ZeroWindowProbe { expires_at, .. } => {
                 Some(expires_at)
             }
@@ -743,7 +820,7 @@ impl<'a> World<'a> {
 
     /// The socket of the model that the socket of an end is.
     fn socket(&self, e: usize) -> Value {
-        let End { socket: s, now } = &self.ends[e];
+        let End { socket: s, now } = self.at(e);
         assert_eq!(s.state, State::Established);
         let read = Self::number(1 - e, s.remote_seq_no);
         let rcv = read + s.rx_buffer.len() as i64;
@@ -761,7 +838,7 @@ impl<'a> World<'a> {
         // until the socket sends a segment that is no SYN.
         let far = match s.remote_adv_edge {
             Some(edge) => Self::number(1 - e, edge),
-            None => self.new[e].int("far"),
+            None => self.new[e].expect("a new socket").int("far"),
         };
         Value::rec([
             ("una", Value::Int(Self::number(e, s.local_seq_no))),
@@ -827,7 +904,9 @@ impl<'a> World<'a> {
     /// the search can miss a state that they alone lead to.
     fn state(&self) -> String {
         let ends = [0, 1].map(|e| {
-            let s = &self.ends[e].socket;
+            let Some(End { socket: s, .. }) = &self.ends[e] else {
+                return String::from("any TCP");
+            };
             let data = size(self.c, "data", e) as usize;
             let rest = (
                 s.local_rx_dup_acks.min(4),
@@ -843,8 +922,10 @@ impl<'a> World<'a> {
         format!("{ends:?} {}", self.lost)
     }
 
-    /// The events that can come next.
-    fn events(&self) -> Result<Vec<Event>, String> {
+    /// The events that can come next. An end that is any TCP sends each
+    /// segment that the file has for the socket, and has no event of its
+    /// own.
+    fn events(&self) -> Result<Vec<Event<'a>>, String> {
         let way = Value::rec([0, 1].map(|e| (ENDS[e], Value::Int(self.way[e].len() as i64))));
         let path = self
             .steps
@@ -861,8 +942,22 @@ impl<'a> World<'a> {
             })?;
         let mut events = Vec::new();
         for e in 0..2 {
-            let End { socket: s, now } = &self.ends[e];
+            let Some(End { socket: s, now }) = &self.ends[e] else {
+                continue;
+            };
             let expiry = self.expiry(e);
+            let arriving: Vec<Option<&'a Value>> = match &self.ends[1 - e] {
+                Some(_) if self.way[1 - e].is_empty() => Vec::new(),
+                Some(_) => vec![None],
+                // The model lets any TCP send a segment in each state.
+                None => match self.steps.arriving(self.c, &self.when(e)) {
+                    [] => Err(format!(
+                        "the model has no segment that any TCP sends to {}",
+                        self.socket(e)
+                    ))?,
+                    all => all.iter().map(Some).collect(),
+                },
+            };
             for lose in [false, true] {
                 if lose && !path.bool("loses") {
                     break;
@@ -871,19 +966,22 @@ impl<'a> World<'a> {
                     kind: Kind::Dispatch,
                     e,
                     lose,
+                    g: None,
                 });
                 if expiry.is_some() && path.bool("expires") {
                     events.push(Event {
                         kind: Kind::Timer,
                         e,
                         lose,
+                        g: None,
                     });
                 }
-                if !self.way[1 - e].is_empty() {
+                for &g in &arriving {
                     events.push(Event {
                         kind: Kind::Deliver,
                         e,
                         lose,
+                        g,
                     });
                 }
             }
@@ -892,6 +990,7 @@ impl<'a> World<'a> {
                     kind: Kind::Tick,
                     e,
                     lose: false,
+                    g: None,
                 });
             }
             if self.c.set("reads").contains(&Value::str(ENDS[e])) && !s.rx_buffer.is_empty() {
@@ -899,6 +998,7 @@ impl<'a> World<'a> {
                     kind: Kind::Read,
                     e,
                     lose: false,
+                    g: None,
                 });
             }
         }
@@ -907,7 +1007,7 @@ impl<'a> World<'a> {
 
     /// The socket is dispatched, and sends one segment at the most.
     fn dispatch(&mut self, cx: &mut Context, e: usize) -> Option<Segment> {
-        let End { socket, now } = &mut self.ends[e];
+        let End { socket, now } = self.at_mut(e);
         cx.set_now(*now);
         let mut sent = None;
         let result: Result<(), ()> = socket.dispatch(cx, |_, _, (_, repr)| {
@@ -944,7 +1044,7 @@ impl<'a> World<'a> {
 
     /// A segment from the other end arrives.
     fn deliver(&mut self, cx: &mut Context, e: usize, segment: &Segment) -> Option<Segment> {
-        let End { socket, now } = &mut self.ends[e];
+        let End { socket, now } = self.at_mut(e);
         cx.set_now(*now);
         let repr = TcpRepr {
             src_port: REMOTE_PORT,
@@ -979,8 +1079,8 @@ impl<'a> World<'a> {
     /// The program reads all that the socket has taken. The octets must be
     /// those of the stream.
     fn read(&mut self, e: usize) -> Result<(), String> {
-        let from = Self::number(1 - e, self.ends[e].socket.remote_seq_no);
-        let socket = &mut self.ends[e].socket;
+        let from = Self::number(1 - e, self.at(e).socket.remote_seq_no);
+        let socket = &mut self.at_mut(e).socket;
         let mut data = vec![0; socket.rx_buffer.len()];
         let mut got = 0;
         while got < data.len() {
@@ -1003,8 +1103,8 @@ impl<'a> World<'a> {
                 Self::same(e, "sent", e, seq + at as i64, *data)?;
             }
         }
-        let read = Self::number(1 - e, self.ends[e].socket.remote_seq_no);
-        let socket = &mut self.ends[e].socket;
+        let read = Self::number(1 - e, self.at(e).socket.remote_seq_no);
+        let socket = &mut self.at_mut(e).socket;
         let mut taken = vec![0; socket.rx_buffer.len()];
         assert_eq!(socket.rx_buffer.read_allocated(0, &mut taken), taken.len());
         for (at, data) in taken.iter().enumerate() {
@@ -1074,7 +1174,7 @@ impl<'a> World<'a> {
     fn happen(
         &mut self,
         cx: &mut Context,
-        event: Event,
+        event: Event<'a>,
     ) -> Result<(Option<Segment>, Option<Segment>), String> {
         let e = event.e;
         Ok(match event.kind {
@@ -1084,17 +1184,21 @@ impl<'a> World<'a> {
                 // a challenge ACK ends at a time of its own in the model, so
                 // its end goes on with the clock.
                 let expiry = self.expiry(e).expect("a timer");
-                let End { socket, now } = &mut self.ends[e];
+                let End { socket, now } = self.at_mut(e);
                 socket.challenge_ack_timer += expiry - *now;
                 *now = expiry;
                 (self.dispatch(cx, e), None)
             }
             Kind::Deliver => {
-                let segment = self.way[1 - e].pop_front().expect("a segment");
+                let segment = match event.g {
+                    Some(g) => self.arriving(1 - e, g),
+                    None => self.way[1 - e].pop_front().expect("a segment"),
+                };
                 (self.deliver(cx, e, &segment), Some(segment))
             }
             Kind::Tick => {
-                self.ends[e].socket.challenge_ack_timer = self.ends[e].now;
+                let end = self.at_mut(e);
+                end.socket.challenge_ack_timer = end.now;
                 (None, None)
             }
             Kind::Read => {
@@ -1104,10 +1208,12 @@ impl<'a> World<'a> {
         })
     }
 
-    /// The path carries what a socket sent, or loses it.
+    /// The path carries what a socket sent, or loses it. An end that is
+    /// any TCP takes it at once.
     fn carry(&mut self, event: Event, sent: Option<Segment>) {
         match sent {
             None => (),
+            Some(_) if self.ends[1 - event.e].is_none() => (),
             Some(_) if event.lose => self.lost += 1,
             Some(sent) => self.way[event.e].push_back(sent),
         }
@@ -1117,12 +1223,9 @@ impl<'a> World<'a> {
     /// answer is false when the event says that the path loses a segment and
     /// the socket sends none, for the path then has nothing to lose.
     /// Otherwise the answer is true.
-    fn step(&mut self, cx: &mut Context, event: Event) -> Result<bool, String> {
+    fn step(&mut self, cx: &mut Context, event: Event<'a>) -> Result<bool, String> {
         let e = event.e;
-        let mut when = vec![("k", self.socket(e))];
-        if self.steps.ends {
-            when.insert(0, ("e", Value::str(ENDS[e])));
-        }
+        let mut when = self.when(e);
         let act = match event.kind {
             Kind::Dispatch => "dispatch",
             Kind::Timer => "timer",
@@ -1142,7 +1245,7 @@ impl<'a> World<'a> {
         // The clock of an end goes on only when the test has a timer expire.
         // So a timer that is due now was left as it was, or was set to no
         // later time.
-        if self.expiry(e).is_some_and(|at| at <= self.ends[e].now) {
+        if self.expiry(e).is_some_and(|at| at <= self.at(e).now) {
             return Err(format!(
                 "at the {}\n  the timer of {} is due afterwards",
                 Self::named(act, &when),
@@ -1155,12 +1258,15 @@ impl<'a> World<'a> {
     }
 }
 
-/// The socket of each end in the model when the handshake is over.
-fn new<'a>(steps: &'a Steps, c: &Value) -> [&'a Value; 2] {
+/// The socket of each end in the model when the handshake is over, and
+/// none for an end that is any TCP.
+fn new<'a>(steps: &'a Steps, c: &Value) -> [Option<&'a Value>; 2] {
     [0, 1].map(|e| {
-        let new = steps.find(c, "new", &[("e", Value::str(ENDS[e]))]);
-        new.unwrap_or_else(|| panic!("no new socket of {} in {c}", ENDS[e]))
-            .field("k")
+        has_socket(c, e).then(|| {
+            let new = steps.find(c, "new", &[("e", Value::str(ENDS[e]))]);
+            new.unwrap_or_else(|| panic!("no new socket of {} in {c}", ENDS[e]))
+                .field("k")
+        })
     })
 }
 
@@ -1214,20 +1320,17 @@ fn each(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
         for &dups in counts {
             let mut world = World::made(steps, c, new, e, k, dups);
             assert_eq!(world.socket(e), *k, "the socket that was made");
-            if kind == Kind::Deliver {
-                let segment = world.arriving(1 - e, when.field("g"));
-                world.way[1 - e].push_back(segment);
-            }
             let differs = |then: &str, why: String| -> ! {
                 panic!(
                     "the code and the model differ in the configuration\n    {c}\n  \
                      at a socket that was made for a step, with {dups} duplicate ACKs counted{then}\n  {why}"
                 )
             };
-            let mut event = Event {
+            let event = Event {
                 kind,
                 e,
                 lose: false,
+                g: (kind == Kind::Deliver).then(|| when.field("g")),
             };
             if let Err(why) = world.step(cx, event) {
                 differs("", why);
@@ -1237,12 +1340,12 @@ fn each(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
             // The file has a timer step also where the path lets no timer
             // expire, and the model can then have no step for the socket
             // afterwards.
-            let mut after = vec![("k", world.socket(e))];
-            if steps.ends {
-                after.insert(0, ("e", Value::str(ENDS[e])));
-            }
-            if steps.find(c, "dispatch", &after).is_some() {
-                event.kind = Kind::Dispatch;
+            if steps.find(c, "dispatch", &world.when(e)).is_some() {
+                let event = Event {
+                    kind: Kind::Dispatch,
+                    g: None,
+                    ..event
+                };
                 if let Err(why) = world.step(cx, event) {
                     let made = World::named(when.text("act"), &fields);
                     differs(&format!(", when it is dispatched after the {made}"), why);
@@ -1263,8 +1366,10 @@ fn each(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
 fn explore(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
     let new = new(steps, c);
     let first = World::new(steps, c, new, cx);
-    for e in 0..2 {
-        assert_eq!(first.socket(e), *new[e], "the new socket of {}", ENDS[e]);
+    for (e, new) in new.iter().enumerate() {
+        if let Some(new) = new {
+            assert_eq!(first.socket(e), **new, "the new socket of {}", ENDS[e]);
+        }
     }
     // Each state has the state before it and the event that led from
     // there. The first state has none.
@@ -1363,11 +1468,11 @@ fn does_only_what_the_model_allows() {
     for c in &configurations {
         let states = explore(&steps, c, &mut cx);
         println!(
-            "{c}\n  the search with two sockets came to {states} states, and to these of the steps: {}",
+            "{c}\n  the search came to {states} states, and to these of the steps: {}",
             steps.met(c)
         );
         if World::shaken(&steps, c, new(&steps, c), &mut cx).is_some() {
-            println!("  the two sockets began with a handshake");
+            println!("  the sockets began with a handshake");
         }
         let made = each(&steps, c, &mut cx);
         println!("  a socket was made for each of {made} steps");
