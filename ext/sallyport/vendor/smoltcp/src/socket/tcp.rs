@@ -1765,11 +1765,13 @@ impl<'a> Socket<'a> {
 
     // TLA-ack> \* process: what a socket does with a segment g of the remote.
     // TLA-ack> \*
-    // TLA-ack> \* The code first tests the ACK number of the segment. It drops a segment
-    // TLA-ack> \* whose ACK is older than una, data and all. It sends a challenge ACK for
-    // TLA-ack> \* one that acknowledges an octet which the socket does not have, and
-    // TLA-ack> \* that octet is beyond Data[e]. A remote that is a socket sends neither,
-    // TLA-ack> \* as Sound says.
+    // TLA-ack> \* The code first tests the ACK number of the segment. It sends a
+    // TLA-ack> \* challenge ACK for one that is older than una by more than widest, and
+    // TLA-ack> \* for one that acknowledges an octet which the socket does not have,
+    // TLA-ack> \* and that octet is beyond Data[e]. It ignores any other ACK that is
+    // TLA-ack> \* older than una, and processes the rest of the segment, which is the
+    // TLA-ack> \* deviation "old-ack". A remote that is a socket sends no ACK older
+    // TLA-ack> \* than una, as Sound says.
     // TLA-ack> \*
     // TLA-ack> \* The window ends at the edge that told gives, or at far if that is
     // TLA-ack> \* further, and no further than the buffer does. That is the deviation
@@ -1821,16 +1823,21 @@ impl<'a> Socket<'a> {
     // TLA-ack> \* holds from there on. Top is the octet that it expects after the segment.
     // TLA-ack> Top(e, k, g) ==
     // TLA-ack>   IF g.len > 0 /\ g.seq <= k.rcv THEN Past(k, Min(g.seq + g.len, Edge(e, k))) ELSE k.rcv
-    // TLA-ack> \* The socket after a segment that it processes. fast says that the segment
-    // TLA-ack> \* is the third duplicate ACK. The assembler adds the octets of the segment
-    // TLA-ack> \* to the octets that the socket holds. The socket takes the octets before
-    // TLA-ack> \* Top, and holds the rest.
+    // TLA-ack> \* The socket after the ACK field of a segment that it processes. fast
+    // TLA-ack> \* says that the segment is the third duplicate ACK. An ACK older than
+    // TLA-ack> \* una changes nothing, nor does the window of its segment: RFC 9293
+    // TLA-ack> \* updates the window only with an ACK that is not older than una.
+    // TLA-ack> Acked(e, k, g, fast) ==
+    // TLA-ack>   IF g.ack < k.una THEN k
+    // TLA-ack>   ELSE [k EXCEPT !.una = g.ack, !.nxt = Max(@, g.ack), !.max = Max(@, g.ack),
+    // TLA-ack>                  !.win = g.win, !.widest = Max(@, g.win), !.dup = IF Again(k, g) THEN @ \/ fast ELSE FALSE,
+    // TLA-ack>                  !.timer = After(e, k, g, IF fast THEN "fast" ELSE @)]
+    // TLA-ack> \* The socket after a segment that it processes. The assembler adds the
+    // TLA-ack> \* octets of the segment to the octets that the socket holds. The socket
+    // TLA-ack> \* takes the octets before Top, and holds the rest.
     // TLA-ack> Heard(e, k, g, fast) ==
-    // TLA-ack>   [k EXCEPT !.una = g.ack, !.nxt = Max(@, g.ack), !.max = Max(@, g.ack),
-    // TLA-ack>             !.win = g.win, !.widest = Max(@, g.win), !.dup = IF Again(k, g) THEN @ \/ fast ELSE FALSE,
-    // TLA-ack>             !.timer = After(e, k, g, IF fast THEN "fast" ELSE @),
-    // TLA-ack>             !.rcv = Top(e, k, g), !.held = (@ \cup Part(e, k, g)) \ (k.rcv..Top(e, k, g)),
-    // TLA-ack>             !.owes = @ \/ Top(e, k, g) > k.rcv]
+    // TLA-ack>   [Acked(e, k, g, fast) EXCEPT !.rcv = Top(e, k, g), !.held = (@ \cup Part(e, k, g)) \ (k.rcv..Top(e, k, g)),
+    // TLA-ack>                                !.owes = @ \/ Top(e, k, g) > k.rcv]
     // TLA-ack> \* If the ACK of a segment passes the test and the segment is not in the
     // TLA-ack> \* window, the socket answers the segment and does not process it: at once
     // TLA-ack> \* if it has data, and else with a challenge ACK. The data of a segment
@@ -1843,8 +1850,7 @@ impl<'a> Socket<'a> {
     // TLA-ack> \* h, the socket after the segment. TLC then computes h once for each value
     // TLA-ack> \* of fast.
     // TLA-ack> Takes(e, k, g) ==
-    // TLA-ack>   IF g.ack < k.una THEN {Quiet(k)}
-    // TLA-ack>   ELSE IF g.ack > Data[e] THEN Challenges(e, k)
+    // TLA-ack>   IF g.ack + k.widest < k.una \/ g.ack > Data[e] THEN Challenges(e, k)
     // TLA-ack>   ELSE IF ~Inside(e, k, g) /\ ~Below(k, g)
     // TLA-ack>   THEN IF g.len > 0 THEN {Replies(e, k)} ELSE Challenges(e, k)
     // TLA-ack>   ELSE UNION {IF g.len > 0 /\ (k.held # {} \/ h.held # {}) THEN {Replies(e, h)}
@@ -1871,6 +1877,11 @@ impl<'a> Socket<'a> {
             _ => (false, false),
         };
         let control_len = (sent_syn as usize) + (sent_fin as usize);
+
+        // This is true if the ACK of the segment is older than any that was
+        // processed. Such an ACK is ignored, and the rest of the segment is
+        // processed.
+        let mut ack_is_old = false;
 
         // Reject unacceptable acknowledgements.
         match (self.state, repr.control, repr.ack_number) {
@@ -1951,14 +1962,29 @@ impl<'a> Socket<'a> {
                     ack_min += 1;
                 }
 
+                // From RFC 9293 (3.10.7.4): if the ACK is a duplicate
+                // (SEG.ACK =< SND.UNA), it can be ignored. The segment may have
+                // been delayed on the path, and its data and FIN are processed.
+                // RFC 5961 (5.2) makes an ACK acceptable only if
+                // (SND.UNA - MAX.SND.WND) =< SEG.ACK. A segment with any other
+                // ACK is discarded, and an ACK is sent back.
                 if ack_number < ack_min {
+                    if ack_number < ack_min - self.remote_win_max {
+                        net_debug!(
+                            "unacceptable old ACK ({} not in {}...{})",
+                            ack_number,
+                            ack_min - self.remote_win_max,
+                            ack_max
+                        );
+                        return self.challenge_ack_reply(cx, ip_repr, repr);
+                    }
                     net_debug!(
-                        "duplicate ACK ({} not in {}...{})",
+                        "old ACK ({} not in {}...{}), ignoring it",
                         ack_number,
                         ack_min,
                         ack_max
                     );
-                    return None;
+                    ack_is_old = true;
                 }
 
                 if ack_number > ack_max {
@@ -2425,7 +2451,13 @@ impl<'a> Socket<'a> {
             TcpControl::Syn => 0,
             _ => self.remote_win_scale.unwrap_or(0),
         };
-        let new_remote_win_len = (repr.window_len as usize) << (scale as usize);
+        // From RFC 9293 (3.10.7.4), the send window is updated only if
+        // SND.UNA =< SEG.ACK =< SND.NXT, so not by a segment whose ACK is old.
+        let new_remote_win_len = if ack_is_old {
+            self.remote_win_len
+        } else {
+            (repr.window_len as usize) << (scale as usize)
+        };
         let is_window_update = new_remote_win_len != self.remote_win_len;
         self.remote_win_len = new_remote_win_len;
         self.remote_win_max = self.remote_win_max.max(new_remote_win_len);
@@ -2449,7 +2481,9 @@ impl<'a> Socket<'a> {
             self.tx_waker.wake();
         }
 
-        if let Some(ack_number) = repr.ack_number {
+        // An old ACK is not processed: it is no duplicate ACK, it gives no
+        // sample of the round trip, and it does not move local_seq_no back.
+        if !ack_is_old && let Some(ack_number) = repr.ack_number {
             // TODO: When flow control is implemented,
             // refractor the following block within that implementation
 
@@ -5601,6 +5635,285 @@ mod test {
     }
 
     #[test]
+    fn test_established_old_ack_with_data() {
+        let mut s = socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            }]
+        );
+        // The remote acknowledges three octets.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 3),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.local_seq_no, LOCAL_SEQ + 1 + 3);
+        // The remote sent this data before that, with an older ACK and another
+        // window. The ACK and the window are ignored, and the data is taken.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                window_len: 128,
+                payload: &b"xyz"[..],
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.local_seq_no, LOCAL_SEQ + 1 + 3);
+        assert_eq!(s.remote_last_seq, LOCAL_SEQ + 1 + 6);
+        assert_eq!(s.remote_win_len, 256);
+        assert_eq!(s.local_rx_dup_acks, 0);
+        assert_eq!(s.local_rx_last_ack, Some(LOCAL_SEQ + 1 + 3));
+        assert_eq!(s.tx_buffer.len(), 3);
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 6,
+                ack_number: Some(REMOTE_SEQ + 1 + 3),
+                window_len: 61,
+                ..RECV_TEMPL
+            }]
+        );
+        let mut buf = [0; 3];
+        assert_eq!(s.recv_slice(&mut buf), Ok(3));
+        assert_eq!(&buf, b"xyz");
+        // The remote sends the same segment again with no data, and no
+        // duplicate ACK is counted.
+        for _ in 0..3 {
+            send!(
+                s,
+                TcpRepr {
+                    seq_number: REMOTE_SEQ + 1 + 3,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    ..SEND_TEMPL
+                }
+            );
+        }
+        assert_eq!(s.local_rx_dup_acks, 0);
+        assert!(!matches!(s.timer, Timer::FastRetransmit));
+        recv_nothing!(s);
+    }
+
+    #[test]
+    fn test_established_old_ack_below_window() {
+        let mut s = socket_established();
+        // The remote never told of a window wider than three octets.
+        s.remote_win_len = 3;
+        s.remote_win_max = 3;
+        s.send_slice(b"abcdef").unwrap();
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abc"[..],
+                ..RECV_TEMPL
+            }]
+        );
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 3),
+                window_len: 3,
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 3,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"def"[..],
+                ..RECV_TEMPL
+            }]
+        );
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                window_len: 3,
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.local_seq_no, LOCAL_SEQ + 1 + 6);
+        assert_eq!(s.remote_win_max, 3);
+        // This ACK is older than una by more than that window. The segment is
+        // dropped, and a challenge ACK is sent.
+        let old = TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 2),
+            window_len: 3,
+            payload: &b"xyz"[..],
+            ..SEND_TEMPL
+        };
+        let challenge = Some(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 6,
+            ack_number: Some(REMOTE_SEQ + 1),
+            ..RECV_TEMPL
+        });
+        send!(s, time 0, old, challenge);
+        // At most one challenge ACK a second.
+        send!(s, time 500, old, None);
+        send!(s, time 1000, old, challenge);
+        assert_eq!(s.local_seq_no, LOCAL_SEQ + 1 + 6);
+        assert_eq!(s.rx_buffer.len(), 0);
+        // An ACK that is older by that window, and no more, is ignored.
+        send!(
+            s,
+            time 1000,
+            TcpRepr {
+                ack_number: Some(LOCAL_SEQ + 1 + 3),
+                ..old
+            }
+        );
+        assert_eq!(s.local_seq_no, LOCAL_SEQ + 1 + 6);
+        let mut buf = [0; 3];
+        assert_eq!(s.recv_slice(&mut buf), Ok(3));
+        assert_eq!(&buf, b"xyz");
+        // The remote tells of a wider window, and the older ACK is then ignored.
+        send!(
+            s,
+            time 1000,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 3,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                window_len: 5,
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.remote_win_max, 5);
+        send!(
+            s,
+            time 1000,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 3,
+                payload: &b"uvw"[..],
+                ..old
+            }
+        );
+        assert_eq!(s.local_seq_no, LOCAL_SEQ + 1 + 6);
+        assert_eq!(s.recv_slice(&mut buf), Ok(3));
+        assert_eq!(&buf, b"uvw");
+    }
+
+    #[test]
+    fn test_established_old_ack_with_fin() {
+        let mut s = socket_established();
+        s.send_slice(b"abc").unwrap();
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abc"[..],
+                ..RECV_TEMPL
+            }]
+        );
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 3),
+                ..SEND_TEMPL
+            }
+        );
+        // The remote sends its FIN with an ACK older than una.
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::CloseWait);
+        assert_eq!(s.local_seq_no, LOCAL_SEQ + 1 + 3);
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 3,
+                ack_number: Some(REMOTE_SEQ + 1 + 1),
+                ..RECV_TEMPL
+            }]
+        );
+    }
+
+    #[test]
+    fn test_fin_wait_1_old_ack_with_fin() {
+        let mut s = socket_established();
+        s.send_slice(b"abc").unwrap();
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abc"[..],
+                ..RECV_TEMPL
+            }]
+        );
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 3),
+                ..SEND_TEMPL
+            }
+        );
+        s.close();
+        recv!(
+            s,
+            [TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: LOCAL_SEQ + 1 + 3,
+                ack_number: Some(REMOTE_SEQ + 1),
+                ..RECV_TEMPL
+            }]
+        );
+        // The remote sends its FIN with an ACK older than una. The FIN is
+        // taken, and ours is not acknowledged.
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::Closing);
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 3 + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 1),
+                ..RECV_TEMPL
+            }]
+        );
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 3 + 1),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::TimeWait);
+    }
+
+    #[test]
     fn test_established_bad_seq() {
         let mut s = socket_established();
         // Data outside of receive window.
@@ -6755,6 +7068,37 @@ mod test {
             }
         );
         assert_eq!(s.state, State::Closed);
+    }
+
+    // An ACK older than SND.UNA in LAST-ACK is ignored, and the segment then
+    // meets the duplicate-ACK case above: it gets a challenge ACK.
+    #[test]
+    fn test_last_ack_old_ack_challenge_ack() {
+        let mut s = socket_last_ack();
+        recv!(
+            s,
+            [TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 1),
+                ..RECV_TEMPL
+            }]
+        );
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 1,
+                ack_number: Some(LOCAL_SEQ),
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 1),
+                ..RECV_TEMPL
+            })
+        );
+        assert_eq!(s.state, State::LastAck);
+        assert_eq!(s.local_seq_no, LOCAL_SEQ + 1);
     }
 
     // A partial ACK in LAST-ACK (ack_len > 0 but not FIN ACK) advances SND.UNA
