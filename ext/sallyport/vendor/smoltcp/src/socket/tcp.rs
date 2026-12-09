@@ -2718,7 +2718,10 @@ impl<'a> Socket<'a> {
     // TLA-ack> Lens(e, k) == IF k.nxt = k.una THEN Min(1, Most(e, k))..Most(e, k) ELSE 0..Most(e, k)
     fn seq_to_transmit(&self, cx: &mut Context) -> bool {
         // Fast retransmits should always send, even if later congestion checks would disallow
-        if self.pending_fast_retransmit && !self.tx_buffer.is_empty() {
+        // them. A FIN can be alone in flight, and a fast retransmission then sends it again.
+        if self.pending_fast_retransmit
+            && (!self.tx_buffer.is_empty() || self.remote_last_seq != self.local_seq_no)
+        {
             return true;
         }
 
@@ -8933,6 +8936,58 @@ mod test {
                 ..RECV_TEMPL
             }]
         );
+    }
+
+    #[test]
+    fn test_fast_retransmit_fin_alone() {
+        let mut s = socket_established();
+        // An ACK that the duplicate ACKs below repeat.
+        send!(
+            s,
+            time 5,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            }
+        );
+        s.close();
+        recv!(
+            s,
+            time 10,
+            [TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                ..RECV_TEMPL
+            }]
+        );
+        // Three duplicate ACKs of the octet before the FIN.
+        for t in [20, 30, 40] {
+            send!(
+                s,
+                time t,
+                TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    ..SEND_TEMPL
+                }
+            );
+        }
+        assert_eq!(s.timer, Timer::FastRetransmit);
+        // The FIN is sent again at once, and the retransmission timer runs.
+        recv!(
+            s,
+            time 50,
+            [TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                ..RECV_TEMPL
+            }]
+        );
+        assert!(s.timer.is_retransmit());
+        assert!(!s.pending_fast_retransmit);
     }
 
     #[test]
