@@ -57,7 +57,7 @@ table of classes follows it.
 | `backport` | A commit that the project has, later than the commit of the copy. It goes when the copy moves to a commit that has it. |
 | `fix` | It mends a fault of the project, and the project can be offered it. |
 | `addition` | It adds what the project does not have, and the project can be offered it. |
-| `local` | It makes the copy fit this library in a way that the project would not want. |
+| `local` | It serves this library alone, and the project would not want it. It makes the copy fit the library, or it is a test that holds the copy to a model of the library. |
 | `build` | It changes what the copy is built with or tested with, and not the source. |
 | `model` | The lines of the TLA+ models. A line has this class by its form, which is `// TLA-NAME>` and what follows. The table above does not list them. |
 
