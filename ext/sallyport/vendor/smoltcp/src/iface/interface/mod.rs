@@ -600,21 +600,25 @@ impl Interface {
         }
 
         #[allow(unused_mut)]
-        let mut res = sockets
-            .items()
-            .filter_map(|item| {
-                let socket_poll_at = item.socket.poll_at(&mut self.inner);
-                match item.meta.poll_at(
-                    socket_poll_at,
-                    |ip_addr| self.inner.has_neighbor(&ip_addr),
-                    timestamp,
-                ) {
-                    PollAt::Ingress => None,
-                    PollAt::Time(instant) => Some(instant),
-                    PollAt::Now => Some(Instant::from_millis(0)),
-                }
-            })
-            .min();
+        let mut res = if let Some(first) = sockets.first_time() {
+            first
+        } else {
+            sockets
+                .items()
+                .filter_map(|item| {
+                    let socket_poll_at = item.socket.poll_at(&mut self.inner);
+                    match item.meta.poll_at(
+                        socket_poll_at,
+                        |ip_addr| self.inner.has_neighbor(&ip_addr),
+                        timestamp,
+                    ) {
+                        PollAt::Ingress => None,
+                        PollAt::Time(instant) => Some(instant),
+                        PollAt::Now => Some(Instant::from_millis(0)),
+                    }
+                })
+                .min()
+        };
 
         #[cfg(feature = "proto-ipv6-slaac")]
         if self.inner.slaac_enabled {
@@ -722,7 +726,18 @@ impl Interface {
         }
 
         let mut result = PollResult::None;
-        for item in sockets.items_mut() {
+        // With an index, only the sockets that can have something to send
+        // are visited, and each has its time kept after.
+        let slots = sockets.egress_slots(self.inner.now);
+        let order: alloc::vec::Vec<usize> = match &slots {
+            Some(slots) => slots.clone(),
+            None => (0..sockets.slots()).collect(),
+        };
+        let mut broke = None;
+        for (n, &slot) in order.iter().enumerate() {
+            let Some(item) = sockets.slot_mut(slot) else {
+                continue;
+            };
             if !item
                 .meta
                 .egress_permitted(self.inner.now, |ip_addr| self.inner.has_neighbor(&ip_addr))
@@ -808,7 +823,11 @@ impl Interface {
             };
 
             match result {
-                Err(EgressError::Exhausted) => break, // Device buffer full.
+                Err(EgressError::Exhausted) => {
+                    // Device buffer full.
+                    broke = Some(n);
+                    break;
+                }
                 Err(EgressError::Dispatch) => {
                     // `NeighborCache` already takes care of rate limiting the neighbor discovery
                     // requests from the socket. However, without an additional rate limiting
@@ -820,6 +839,26 @@ impl Interface {
                     );
                 }
                 Ok(()) => {}
+            }
+            if slots.is_some() {
+                let now = self.inner.now;
+                let socket_poll_at = item.socket.poll_at(&mut self.inner);
+                let at = match item.meta.poll_at(
+                    socket_poll_at,
+                    |ip_addr| self.inner.has_neighbor(&ip_addr),
+                    now,
+                ) {
+                    PollAt::Ingress => None,
+                    PollAt::Time(instant) => Some(instant),
+                    PollAt::Now => Some(now),
+                };
+                sockets.retime(slot, at);
+            }
+        }
+        // A full device leaves the rest for the next egress.
+        if let (Some(_), Some(n)) = (&slots, broke) {
+            for &slot in &order[n..] {
+                sockets.touch_slot(slot);
             }
         }
         result

@@ -29,15 +29,34 @@ impl InterfaceInner {
             &self.caps.checksum
         ));
 
-        for tcp_socket in sockets
-            .items_mut()
-            .filter_map(|i| Socket::downcast_mut(&mut i.socket))
-        {
-            if tcp_socket.accepts(self, &ip_repr, &tcp_repr) {
-                return tcp_socket
+        // The socket that the caller named is tried first. Its 4-tuple
+        // is its own, so no other socket would take the segment first,
+        // unless one listens and the segment is a SYN, which the caller
+        // names no socket for.
+        if let Some(handle) = sockets.take_hint::<Socket>() {
+            if sockets
+                .get::<Socket>(handle)
+                .accepts(self, &ip_repr, &tcp_repr)
+            {
+                return sockets
+                    .get_mut::<Socket>(handle)
                     .process(self, &ip_repr, &tcp_repr)
                     .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
             }
+        }
+
+        let found = sockets.items_mut().find_map(|i| {
+            let handle = i.meta.handle;
+            Socket::downcast_mut(&mut i.socket)
+                .filter(|s| s.accepts(self, &ip_repr, &tcp_repr))
+                .map(|_| handle)
+        });
+        if let Some(handle) = found {
+            // get_mut touches the socket, which an index then visits.
+            return sockets
+                .get_mut::<Socket>(handle)
+                .process(self, &ip_repr, &tcp_repr)
+                .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
         }
 
         if tcp_repr.control == TcpControl::Rst
