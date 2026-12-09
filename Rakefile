@@ -121,7 +121,7 @@ task tla: "tla:tools" do
   sh "tools/tla", "check", "wake", "conn", "listen", "ack"
 end
 
-desc "Hold the code of an open connection to the model of it (needs Java)"
+desc "Hold the code to the models `conn` and `ack` (needs Java)"
 task conform: "tla:tools" do
   # TLC writes what the model makes of each state that it reaches, and a
   # unit test gives the code each of those states.
@@ -129,6 +129,32 @@ task conform: "tla:tools" do
   conform("SALLYPORT_PASSES", "tmp/tla/conn.Passes",
           "cargo", "test", "--release", "--locked", "--manifest-path", "ext/sallyport/Cargo.toml", "conn::tests",
           "--", "--show-output")
+  # TLC writes each step that the model `ack` allows a socket, in each
+  # state that it reaches. A test in the copy of smoltcp holds sockets
+  # to those steps: two that a path joins, and one that it makes for
+  # each step. The test is built with the features that the library
+  # asks of smoltcp, so that it is of the code of smoltcp that the
+  # library runs. It is built without --release, as the other tests of
+  # the copy are.
+  sh "tools/tla", "values", "ack", "Steps"
+  conform("TCP_MODEL_STEPS", "tmp/tla/ack.Steps",
+          "cargo", "test", "--lib", *smoltcp_features, "--manifest-path", "ext/sallyport/vendor/smoltcp/Cargo.toml",
+          "--locked", "--target-dir", "ext/sallyport/target/vendored", "socket::tcp::test::model",
+          "--", "--ignored", "--show-output")
+end
+
+# The features that the library asks of smoltcp, as options of cargo.
+# ext/sallyport/Cargo.toml states them, and cargo reads them from there.
+def smoltcp_features
+  require "json"
+  manifest = IO.popen(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1", "--manifest-path",
+                       "ext/sallyport/Cargo.toml"], &:read)
+  abort "cargo metadata failed" unless $?.success?
+  found = JSON.parse(manifest).fetch("packages").flat_map { |package| package.fetch("dependencies") }
+              .select { |dependency| dependency.fetch("name") == "smoltcp" && dependency.fetch("kind").nil? }
+  abort "ext/sallyport/Cargo.toml asks for smoltcp #{found.size} times" unless found.size == 1
+  default = found[0].fetch("uses_default_features") ? [] : ["--no-default-features"]
+  default + ["--features", found[0].fetch("features").join(",")]
 end
 
 # Runs tests of cargo with a file that TLC wrote, which a variable

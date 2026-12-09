@@ -115,7 +115,9 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // Sock::make made, at the two ends of one connection, and of the path
 // between them. What a socket does is in the copy of smoltcp, beside the
 // functions that the lines describe, in vendor/smoltcp/src/socket/tcp.rs.
-// The rest of the model is here.
+// The rest of the model is here. A test beside that file,
+// tcp/test/model.rs, holds the sockets of the copy to the model, and
+// "rake conform" runs it.
 //
 // TLA-ack@0> \* Each end has Data octets for the other, and has them from the start.
 // TLA-ack@0> \* The model says which segments a socket sends and which it takes, how

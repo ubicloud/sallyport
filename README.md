@@ -187,7 +187,7 @@ socket.
 | `rake vpp`, then `sudo env "PATH=$PATH" ruby -Ilib -Itest test/test_vpp.rb` | The tests against VPP, which the task fetches as packages for Ubuntu 24.04. | root, ethtool |
 | `rake tla` | TLC on the TLA+ models. The task fetches TLC. | Java |
 | `rake tla:large` | TLC on the large variants of the models, which takes about ten minutes on thirty cores. | Java |
-| `rake conform` | The code that moves the bytes of a connection, in every state that TLC reaches of the model of it. | Java, Cargo |
+| `rake conform` | The code that moves the bytes of a connection, in every state that TLC reaches of the model of it. Then the sockets of the copy of smoltcp, which may do only what TLC says that the model `ack` allows. | Java, Cargo |
 | `rake vendored` | The tests that smoltcp and boringtun have of their own, on the copies in `ext/sallyport/vendor`. First `rake deviations` checks that each change of a copy is of a deviation that has a class, and that the copies are laid out as rustfmt lays them out. | Cargo, the whole history |
 
 The tests against another implementation put it in a ring. A test writes
@@ -245,14 +245,13 @@ each. The deviations are those two, `ack-below-window` and
 `fast-retransmit`.
 
 The lines of `ack` that say what a socket does are in the copy, beside
-the functions of smoltcp that they describe. They were written from that
-code, and no test holds the code to them as `rake conform` holds `carry`
-to `conn`. A test of two stacks shows each fault that TLC found. The
-model begins when the handshake is over, with one end that made the
-connection and one that took it. It has no FIN, no reset, no keep-alive
-and no timeout. Its path keeps the order of the segments. Its numbers
-are small: at the most four octets each way, a buffer of four octets,
-and two lost segments.
+the functions of smoltcp that they describe. A test of two stacks shows
+each fault that TLC found. The model begins when the handshake is over,
+with one end that made the connection and one that took it. Each end
+has all its octets from the start. The model has no FIN, no reset, no
+keep-alive and no timeout. Its path keeps the order of the segments. Its
+numbers are small: at the most four octets each way, a buffer of four
+octets, and two lost segments.
 
 The code is held to `conn` as the kernel is held to `pair`. `carry` is
 the function that moves the bytes of an open connection and decides how
@@ -267,6 +266,54 @@ each step is run in the states that Ruby can bring about before it. A
 change that makes `carry` do otherwise than the model says fails that
 test. The test holds `shake` to the model in the same way, which is the
 function that decides what has become of a handshake.
+
+The copy of smoltcp is held to `ack` by a test of its own, which
+`rake conform` runs too. TLC writes each step that the model allows a
+socket, in each state that it reaches of the small configurations that
+have no fault. A timer has its step wherever it runs, though the model
+lets a timer expire only while few segments are on their way. The test
+has two parts. The first joins two sockets of the copy by a path. From
+each state that it brings them to, it tries each event that the model
+has there: a socket is dispatched, a timer expires, the second after a
+challenge ACK ends, a segment arrives or is lost, or a program reads.
+The second part makes a socket for each step that TLC wrote, in the
+state of that step, and has the event of the step happen to it. Where
+the model has a step for the socket afterwards, the test then dispatches
+it once more. That shows what the event left in a field that the model
+does not name. In both parts the segment that the socket sends, and the
+socket afterwards, must be an outcome that TLC wrote for the step. The
+test has two rules of its own. The model has the numbers of the octets
+and not the octets, so the octets that a socket sends, takes, holds and
+gives to a program must be those of the stream. The model has no clock,
+so no timer of a socket may be due after an event. A change that makes a
+socket do what the model does not allow in one of those states fails the
+test.
+
+That test shows less than the test of `conn` does. It goes one way. The
+model allows a socket more than the code does, such as a segment that is
+shorter than the window has room for, and a fast retransmission at any
+duplicate ACK. The test shows nothing of an outcome that the model
+allows and no socket takes. For the same cause two sockets come to a
+little more than half of the steps that TLC wrote, and to no fast
+retransmission: the code waits for the third duplicate ACK, and a small
+configuration has too few octets for three. The first part goes on from
+a state once. It tells states apart without the clock, the estimate of
+the round-trip time and most of the congestion controller, so it can
+miss a state that those alone lead to. The second part comes to every
+step, but in a socket that the test made. What the model does not say of
+a socket is there as in a new socket, such as the congestion window.
+Only the buffers of a socket begin one octet into their storage, so that
+what they hold can go around the end of it. The test sets the fields of
+its sockets to the sizes of the model, which no handshake gives: the MSS
+of a remote is 48 octets at the least, and a small buffer gets no window
+scale. Both ends have the same unit. So the test does not tell the scale
+of the window that a socket advertises from the scale of the window that
+the remote advertises. A segment goes from one socket to the other as
+the record that smoltcp has of it, and not in the form that it has on
+the wire. TLC takes for granted that a socket which has cause to send is
+dispatched, and that a timer which runs expires. That is the work of
+`Stack::poll` and of the thread that calls it, which the test does not
+reach.
 
 A model is written in the source, as comments beside the code that each
 line describes:

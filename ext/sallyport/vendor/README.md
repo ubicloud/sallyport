@@ -142,6 +142,29 @@ and the checks for overflow are on. CI runs them on each push. A
 deviation brings its tests in the manner of the project, and they run
 there.
 
+`rake conform` runs one more test of the copy of smoltcp, which the
+deviation `model-steps` adds. It holds sockets to the model `ack`, whose
+lines for a socket are in the copy. The test reads a file that TLC
+writes from the model, and the task stops unless the test prints that it
+held the sockets to that file. It is ignored unless it is asked for,
+with the variable `TCP_MODEL_STEPS` set to that file. It is built with
+the features that this library asks of smoltcp and with no other, so
+that it is of the code of smoltcp that the library runs. The task reads
+those features from `ext/sallyport/Cargo.toml`. With the default feature
+`log`, a socket would also print what it does at each event of the test.
+
+The test and the model change in different commits. A commit of
+`model-steps` changes nothing outside the copy, and `ack` has lines
+outside it. So the test gives a socket and a segment with the fields
+that those of the file have, and with no other. A field then comes into
+the model in two commits that each pass `rake conform`. In the first,
+the test learns to give the field, and to read it where a socket of the
+file has it. In the second, the model gets the field. A commit of a
+`fix` cannot change the test, since the tool makes the fixes again
+before the test is there. Such a commit changes the code and the lines
+of the model beside it, and keeps the names of the fields that the test
+reads.
+
 The file `smoltcp/Cargo.lock` is not from smoltcp, which keeps no lock
 file. It names the crates that the tests of smoltcp are built with
 here, so that they are the same each time. It is the deviation `lock`.
