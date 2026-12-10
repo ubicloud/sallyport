@@ -49,7 +49,10 @@
 //! - `path` has `way`, the count of segments on their way from each end,
 //!   and `lost`, the count of segments that the path has lost. `expires`
 //!   says that a timer may expire, and `loses` that the path may lose a
-//!   segment.
+//!   segment. Where the file has them, `swapped` is the count of segments
+//!   that the path carried past an older one, and `swaps` says that it may
+//!   carry one more. Any segment on its way may then arrive, and otherwise
+//!   only the oldest.
 //! - `dispatch`, `timer`, `tick`, `read` and `close` have `e`, `k` and
 //!   `outs`. An element of `outs` is the socket afterwards and the segments
 //!   that it sent. A tick is the end of the second in which a socket sends
@@ -321,6 +324,9 @@ struct Steps {
     segment: Option<BTreeSet<String>>,
     /// Whether the steps of a socket name its end.
     ends: bool,
+    /// This is true where the path counts the segments that it carried
+    /// past an older one.
+    swapped: bool,
     /// The segments of each `deliver` step, by the fields that find the
     /// step but `g`.
     arriving: HashMap<Value, Vec<Value>>,
@@ -335,6 +341,7 @@ impl Steps {
             socket: BTreeSet::new(),
             segment: None,
             ends: false,
+            swapped: false,
             arriving: HashMap::new(),
         };
         for (at, line) in file.lines().enumerate() {
@@ -363,7 +370,13 @@ impl Steps {
                     steps.arriving.entry(key).or_default().push(g);
                     (when, allows)
                 }
-                "path" => step.part(&["expires", "loses"]),
+                "path" => {
+                    steps.swapped |= step.names().contains("swapped");
+                    match steps.swapped {
+                        true => step.part(&["expires", "loses", "swaps"]),
+                        false => step.part(&["expires", "loses"]),
+                    }
+                }
                 _ => {
                     steps.ends |= step.names().contains("e");
                     step.part(&["outs"])
@@ -573,6 +586,9 @@ struct Event<'a> {
     e: usize,
     lose: bool,
     g: Option<&'a Value>,
+    /// The place on the path of the segment that arrives, where the event
+    /// gives none. The oldest is at 0.
+    at: usize,
     /// The size of the congestion window at the most, as the socket sends.
     cap: Option<usize>,
     /// The segment that arrives is the third duplicate ACK, if it is one.
@@ -581,9 +597,10 @@ struct Event<'a> {
 
 impl fmt::Display for Event<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let g = match self.g {
-            Some(g) => format!(" of {g}"),
-            None => String::new(),
+        let g = match (self.g, self.at) {
+            (Some(g), _) => format!(" of {g}"),
+            (None, 0) => String::new(),
+            (None, at) => format!(" of the segment {at} after the oldest"),
         };
         let lost = if self.lose {
             ", and the path loses the segment"
@@ -629,6 +646,8 @@ struct World<'a> {
     /// The segments on their way from each end, the oldest first.
     way: [VecDeque<Segment>; 2],
     lost: i64,
+    /// The count of segments that the path carried past an older one.
+    swapped: i64,
 }
 
 impl<'a> World<'a> {
@@ -790,6 +809,7 @@ impl<'a> World<'a> {
             ends,
             way: [VecDeque::new(), VecDeque::new()],
             lost: 0,
+            swapped: 0,
         }
     }
 
@@ -1057,7 +1077,7 @@ impl<'a> World<'a> {
                 .map(|sent| (self.segment(e, sent), sent.control));
             format!("{} {rest:?} {:?}", self.socket(e), way.collect::<Vec<_>>())
         });
-        format!("{ends:?} {}", self.lost)
+        format!("{ends:?} {} {}", self.lost, self.swapped)
     }
 
     /// The events that can come next. An end that is any TCP sends each
@@ -1065,17 +1085,17 @@ impl<'a> World<'a> {
     /// own.
     fn events(&self) -> Result<Vec<Event<'a>>, String> {
         let way = Value::rec([0, 1].map(|e| (ENDS[e], Value::Int(self.way[e].len() as i64))));
+        let mut when = vec![("way", way.clone()), ("lost", Value::Int(self.lost))];
+        if self.steps.swapped {
+            when.push(("swapped", Value::Int(self.swapped)));
+        }
         let path = self
             .steps
-            .find(
-                self.c,
-                "path",
-                &[("way", way.clone()), ("lost", Value::Int(self.lost))],
-            )
+            .find(self.c, "path", &when)
             .ok_or_else(|| {
                 format!(
-                    "the model has no path that carries {way} and has lost {}",
-                    self.lost
+                    "the model has no path that carries {way}, has lost {} and has carried {} past an older one",
+                    self.lost, self.swapped
                 )
             })?;
         let mut events = Vec::new();
@@ -1084,16 +1104,20 @@ impl<'a> World<'a> {
                 continue;
             };
             let expiry = self.expiry(e);
-            let arriving: Vec<Option<&'a Value>> = match &self.ends[1 - e] {
+            // The oldest segment on the path may arrive, and any other while
+            // the path may carry more past an older one.
+            let swaps = self.steps.swapped && path.bool("swaps");
+            let arriving: Vec<(usize, Option<&'a Value>)> = match &self.ends[1 - e] {
+                Some(_) if swaps => (0..self.way[1 - e].len()).map(|at| (at, None)).collect(),
                 Some(_) if self.way[1 - e].is_empty() => Vec::new(),
-                Some(_) => vec![None],
+                Some(_) => vec![(0, None)],
                 // The model lets any TCP send a segment in each state.
                 None => match self.steps.arriving(self.c, &self.when(e)) {
                     [] => Err(format!(
                         "the model has no segment that any TCP sends to {}",
                         self.socket(e)
                     ))?,
-                    all => all.iter().map(Some).collect(),
+                    all => all.iter().map(|g| (0, Some(g))).collect(),
                 },
             };
             let event = |kind, lose, g, cap, third| Event {
@@ -1101,6 +1125,7 @@ impl<'a> World<'a> {
                 e,
                 lose,
                 g,
+                at: 0,
                 cap,
                 third,
             };
@@ -1117,10 +1142,16 @@ impl<'a> World<'a> {
                         events.push(event(Kind::Timer, lose, None, cap, false));
                     }
                 }
-                for &g in &arriving {
-                    events.push(event(Kind::Deliver, lose, g, None, false));
-                    if self.may_be_third(e, g) {
-                        events.push(event(Kind::Deliver, lose, g, None, true));
+                for &(at, g) in &arriving {
+                    events.push(Event {
+                        at,
+                        ..event(Kind::Deliver, lose, g, None, false)
+                    });
+                    if self.may_be_third(e, at, g) {
+                        events.push(Event {
+                            at,
+                            ..event(Kind::Deliver, lose, g, None, true)
+                        });
                     }
                 }
             }
@@ -1163,12 +1194,12 @@ impl<'a> World<'a> {
     /// `e` could be a duplicate ACK that the socket has not counted three
     /// of.
     /// The model lets any duplicate ACK be the third.
-    fn may_be_third(&self, e: usize, g: Option<&Value>) -> bool {
+    fn may_be_third(&self, e: usize, at: usize, g: Option<&Value>) -> bool {
         let s = &self.at(e).socket;
         let empty = match g {
             Some(g) => g.int("len") == 0 && !(g.has("fin") && g.bool("fin")),
             None => {
-                let next = self.way[1 - e].front().expect("a segment");
+                let next = &self.way[1 - e][at];
                 next.payload.is_empty() && next.control == TcpControl::None
             }
         };
@@ -1386,7 +1417,10 @@ impl<'a> World<'a> {
             Kind::Deliver => {
                 let segment = match event.g {
                     Some(g) => self.arriving(1 - e, g),
-                    None => self.way[1 - e].pop_front().expect("a segment"),
+                    None => {
+                        self.swapped += i64::from(event.at > 0);
+                        self.way[1 - e].remove(event.at).expect("a segment")
+                    }
                 };
                 (self.deliver(cx, e, &segment), Some(segment))
             }
@@ -1542,6 +1576,7 @@ fn each(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
                         e,
                         lose: false,
                         g: (kind == Kind::Deliver).then(|| when.field("g")),
+                        at: 0,
                         cap,
                         third: false,
                     };
