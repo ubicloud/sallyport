@@ -584,6 +584,11 @@ pub struct Socket<'a> {
     /// The congestion control algorithm.
     congestion_controller: congestion::AnyController,
 
+    /// A test can give the congestion window a size that it has at the
+    /// most.
+    #[cfg(test)]
+    cwnd_cap: Option<usize>,
+
     /// tsval generator - if some, tcp timestamp is enabled
     tsval_generator: Option<TcpTimestampGenerator>,
 
@@ -669,6 +674,8 @@ impl<'a> Socket<'a> {
             tsval_generator: None,
             last_remote_tsval: 0,
             congestion_controller: congestion::AnyController::new(),
+            #[cfg(test)]
+            cwnd_cap: None,
 
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
@@ -1558,10 +1565,10 @@ impl<'a> Socket<'a> {
     }
 
     fn cwnd_remaining(&self) -> usize {
-        self.congestion_controller
-            .inner()
-            .window()
-            .saturating_sub(self.flight_size())
+        let window = self.congestion_controller.inner().window();
+        #[cfg(test)]
+        let window = window.min(self.cwnd_cap.unwrap_or(usize::MAX));
+        window.saturating_sub(self.flight_size())
     }
 
     /// Return the amount of octets queued in the receive buffer. This value can be larger than

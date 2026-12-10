@@ -26,8 +26,17 @@
 //! the model does not say of a socket is as it is in a new one, but for the
 //! place where a buffer begins in its storage.
 //!
-//! The test goes one way: it shows nothing of an outcome that the model
-//! allows and no socket takes.
+//! The model leaves free some choices that the code makes. It has no
+//! congestion window, so a socket may send fewer octets than the window of
+//! its remote has room for. It says of the duplicate ACKs that a socket has
+//! had only whether they are three. So in each part a socket sends with no
+//! cap on its congestion window, and with each cap that leaves room for
+//! fewer octets. An ACK that has no data arrives also as the third
+//! duplicate ACK. In the second part, the transmit buffer of a socket that
+//! sends begins at each place in its storage, since a segment ends where
+//! the storage does. So the second part goes both ways: each outcome that
+//! the model allows at a step must be one that a socket made for the step
+//! comes to.
 //!
 //! A line of the file is a record, as TLC prints one. Its field `c` is the
 //! constants of a configuration of the model, and its field `act` names
@@ -72,10 +81,11 @@
 //! wherever a timer runs, and the timer of a made socket expires for each.
 
 use super::*;
-use core::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::string::String;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// A value of TLA+.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -303,7 +313,7 @@ struct Steps {
     /// The configuration and the name of the step of each line.
     lines: Vec<(Value, String)>,
     /// The lines that the test has asked for.
-    met: RefCell<HashSet<usize>>,
+    met: Mutex<HashSet<usize>>,
     /// The names of the fields that a socket of the file has, and those of
     /// a segment. The test gives a socket and a segment with those fields
     /// alone.
@@ -321,7 +331,7 @@ impl Steps {
         let mut steps = Steps {
             found: HashMap::new(),
             lines: Vec::new(),
-            met: RefCell::new(HashSet::new()),
+            met: Mutex::new(HashSet::new()),
             socket: BTreeSet::new(),
             segment: None,
             ends: false,
@@ -391,7 +401,7 @@ impl Steps {
 
     fn find(&self, c: &Value, act: &str, when: &[(&str, Value)]) -> Option<&Value> {
         let (line, allows) = self.found.get(&Self::key(c, act, when))?;
-        self.met.borrow_mut().insert(*line);
+        self.met.lock().unwrap().insert(*line);
         Some(allows)
     }
 
@@ -402,6 +412,16 @@ impl Steps {
         all.map_or(&[], |all| all)
     }
 
+    /// Of the steps of a configuration, how many the test asked for, and
+    /// how many there are.
+    fn counts(&self, c: &Value) -> [usize; 2] {
+        let met = self.met.lock().unwrap();
+        let of = self.lines.iter().enumerate().filter(|(_, (of, _))| of == c);
+        of.fold([0, 0], |[n, all], (at, _)| {
+            [n + usize::from(met.contains(&at)), all + 1]
+        })
+    }
+
     /// Of the steps of a configuration, how many the test asked for, by
     /// the name of the step.
     fn met(&self, c: &Value) -> String {
@@ -409,7 +429,7 @@ impl Steps {
         for (at, (of, act)) in self.lines.iter().enumerate() {
             if of == c {
                 let (met, all) = counts.entry(act).or_default();
-                *met += usize::from(self.met.borrow().contains(&at));
+                *met += usize::from(self.met.lock().unwrap().contains(&at));
                 *all += 1;
             }
         }
@@ -553,6 +573,10 @@ struct Event<'a> {
     e: usize,
     lose: bool,
     g: Option<&'a Value>,
+    /// The size of the congestion window at the most, as the socket sends.
+    cap: Option<usize>,
+    /// The segment that arrives is the third duplicate ACK, if it is one.
+    third: bool,
 }
 
 impl fmt::Display for Event<'_> {
@@ -566,8 +590,28 @@ impl fmt::Display for Event<'_> {
         } else {
             ""
         };
-        write!(f, "{:?} at {}{g}{lost}", self.kind, ENDS[self.e])
+        let cap = match self.cap {
+            Some(cap) => format!(", with a congestion window of {cap} at the most"),
+            None => String::new(),
+        };
+        let third = if self.third {
+            ", as the third duplicate ACK"
+        } else {
+            ""
+        };
+        write!(
+            f,
+            "{:?} at {}{g}{cap}{third}{lost}",
+            self.kind, ENDS[self.e]
+        )
     }
+}
+
+/// The caps on the congestion window that the test gives a socket as it
+/// is dispatched, and as its timer expires. None is no cap.
+struct Caps {
+    dispatch: Vec<Option<usize>>,
+    timer: Vec<Option<usize>>,
 }
 
 /// The two ends, and the path between them.
@@ -622,13 +666,12 @@ impl<'a> World<'a> {
         unit.trailing_zeros() as u8
     }
 
-    /// Puts octets into an empty buffer. The buffer begins one octet into
-    /// its storage, so that what it holds can go around the end of the
-    /// storage.
-    fn fill(buffer: &mut SocketBuffer<'static>, data: &[u8]) {
+    /// Puts octets into an empty buffer. The buffer begins `at` octets into its
+    /// storage, so that what it holds can go around the end of the storage.
+    fn fill(buffer: &mut SocketBuffer<'static>, data: &[u8], at: usize) {
         if buffer.capacity() > 0 {
-            buffer.enqueue_unallocated(1);
-            buffer.dequeue_allocated(1);
+            buffer.enqueue_unallocated(at);
+            buffer.dequeue_allocated(at);
         }
         assert_eq!(buffer.write_unallocated(0, data), data.len());
         buffer.enqueue_unallocated(data.len());
@@ -637,13 +680,14 @@ impl<'a> World<'a> {
     /// A socket of an end that is in the state `k` of the model. `edge` says
     /// that the socket remembers an edge of its window, and `dups` is the count
     /// of duplicate ACKs that it has had. The model says only whether they are
-    /// three. Most configurations have sizes that no handshake gives: the scale
-    /// of a window comes from the size of the buffer, and the least MSS is more
-    /// than they have. So the fields are set here. What the model does not say
-    /// of a socket is as it is in a new one: the congestion window and the
-    /// estimate of the round-trip time. Only the buffers differ, as `fill`
-    /// says.
-    fn end(c: &Value, e: usize, k: &Value, edge: bool, dups: u8) -> End {
+    /// three. The transmit buffer begins `ring` octets into its storage, and
+    /// the receive buffer one octet. Most configurations have sizes that no
+    /// handshake gives: the scale of a window comes from the size of the
+    /// buffer, and the least MSS is more than they have. So the fields are set
+    /// here. What the model does not say of a socket is as it is in a new one:
+    /// the congestion window and the estimate of the round-trip time. Only the
+    /// buffers differ, as `fill` says.
+    fn end(c: &Value, e: usize, k: &Value, edge: bool, dups: u8, ring: usize) -> End {
         let shift = Self::shift(c, e);
         let (own, other) = (Self::FIRST[e], Self::FIRST[1 - e]);
         let now = Instant::ZERO;
@@ -681,12 +725,12 @@ impl<'a> World<'a> {
         let data: Vec<u8> = (k.int("una")..size(c, "data", e))
             .map(|at| octet(e, at))
             .collect();
-        Self::fill(&mut s.tx_buffer, &data);
+        Self::fill(&mut s.tx_buffer, &data, ring);
         // The receive buffer has the octets that the program has not read,
         // and beyond them the octets that came out of order.
         let (read, rcv) = (k.int("read"), k.int("rcv"));
         let taken: Vec<u8> = (read..rcv - fin).map(|at| octet(1 - e, at)).collect();
-        Self::fill(&mut s.rx_buffer, &taken);
+        Self::fill(&mut s.rx_buffer, &taken, 1);
         for held in k.set("held") {
             let Value::Int(held) = held else {
                 panic!("{held} is no number of an octet")
@@ -760,7 +804,7 @@ impl<'a> World<'a> {
         cx: &mut Context,
     ) -> World<'a> {
         Self::shaken(steps, c, new, cx).unwrap_or_else(|| {
-            let ends = [0, 1].map(|e| new[e].map(|k| Self::end(c, e, k, e == 0, 0)));
+            let ends = [0, 1].map(|e| new[e].map(|k| Self::end(c, e, k, e == 0, 0, 1)));
             Self::of(steps, c, new, ends)
         })
     }
@@ -860,10 +904,11 @@ impl<'a> World<'a> {
         e: usize,
         k: &Value,
         dups: u8,
+        ring: usize,
     ) -> World<'a> {
         let ends = [0, 1].map(|end| match end == e {
-            true => Some(Self::end(c, end, k, true, dups)),
-            false => new[end].map(|new| Self::end(c, end, new, end == 0, 0)),
+            true => Some(Self::end(c, end, k, true, dups, ring)),
+            false => new[end].map(|new| Self::end(c, end, new, end == 0, 0, 1)),
         });
         Self::of(steps, c, new, ends)
     }
@@ -1051,61 +1096,83 @@ impl<'a> World<'a> {
                     all => all.iter().map(Some).collect(),
                 },
             };
+            let event = |kind, lose, g, cap, third| Event {
+                kind,
+                e,
+                lose,
+                g,
+                cap,
+                third,
+            };
+            let caps = self.caps(e);
             for lose in [false, true] {
                 if lose && !path.bool("loses") {
                     break;
                 }
-                events.push(Event {
-                    kind: Kind::Dispatch,
-                    e,
-                    lose,
-                    g: None,
-                });
+                for &cap in &caps.dispatch {
+                    events.push(event(Kind::Dispatch, lose, None, cap, false));
+                }
                 if expiry.is_some() && path.bool("expires") {
-                    events.push(Event {
-                        kind: Kind::Timer,
-                        e,
-                        lose,
-                        g: None,
-                    });
+                    for &cap in &caps.timer {
+                        events.push(event(Kind::Timer, lose, None, cap, false));
+                    }
                 }
                 for &g in &arriving {
-                    events.push(Event {
-                        kind: Kind::Deliver,
-                        e,
-                        lose,
-                        g,
-                    });
+                    events.push(event(Kind::Deliver, lose, g, None, false));
+                    if self.may_be_third(e, g) {
+                        events.push(event(Kind::Deliver, lose, g, None, true));
+                    }
                 }
             }
             if *now < s.challenge_ack_timer && path.bool("expires") {
-                events.push(Event {
-                    kind: Kind::Tick,
-                    e,
-                    lose: false,
-                    g: None,
-                });
+                events.push(event(Kind::Tick, false, None, None, false));
             }
             if self.c.set("reads").contains(&Value::str(ENDS[e])) && !s.rx_buffer.is_empty() {
-                events.push(Event {
-                    kind: Kind::Read,
-                    e,
-                    lose: false,
-                    g: None,
-                });
+                events.push(event(Kind::Read, false, None, None, false));
             }
             // The test does not say when a program closes its stream: the
             // file does.
             if self.steps.find(self.c, "close", &self.when(e)).is_some() {
-                events.push(Event {
-                    kind: Kind::Close,
-                    e,
-                    lose: false,
-                    g: None,
-                });
+                events.push(event(Kind::Close, false, None, None, false));
             }
         }
         Ok(events)
+    }
+
+    /// The model has no congestion window, and lets a socket send fewer
+    /// octets than the window of the remote and a segment have room for, as
+    /// any congestion window may have it do. So the test has the socket send
+    /// with no cap on its congestion window, and with each cap that leaves
+    /// room for fewer octets than a segment and the stream of the end have.
+    /// A socket that has no octet in flight has room for one at the least.
+    /// After a retransmission timeout, the socket has none in flight.
+    fn caps(&self, e: usize) -> Caps {
+        let s = &self.at(e).socket;
+        let most = size(self.c, "mss", e).min(size(self.c, "data", e)) as usize;
+        let flight = s.remote_last_seq - s.local_seq_no;
+        let least = usize::from(flight == 0);
+        let dispatch = (least..most).map(|n| Some(flight + n));
+        let timer = (1..most).map(Some);
+        Caps {
+            dispatch: [None].into_iter().chain(dispatch).collect(),
+            timer: [None].into_iter().chain(timer).collect(),
+        }
+    }
+
+    /// Says whether the segment that may arrive at the socket of the end
+    /// `e` could be a duplicate ACK that the socket has not counted three
+    /// of.
+    /// The model lets any duplicate ACK be the third.
+    fn may_be_third(&self, e: usize, g: Option<&Value>) -> bool {
+        let s = &self.at(e).socket;
+        let empty = match g {
+            Some(g) => g.int("len") == 0 && !(g.has("fin") && g.bool("fin")),
+            None => {
+                let next = self.way[1 - e].front().expect("a segment");
+                next.payload.is_empty() && next.control == TcpControl::None
+            }
+        };
+        empty && s.local_rx_dup_acks < 2
     }
 
     /// The socket is dispatched, and sends one segment at the most.
@@ -1254,7 +1321,7 @@ impl<'a> World<'a> {
         e: usize,
         when: &[(&str, Value)],
         sent: Option<&Segment>,
-    ) -> Result<(), String> {
+    ) -> Result<Value, String> {
         let step = Self::named(act, when);
         let Some(allows) = self.steps.find(self.c, act, when) else {
             return Err(format!("the model has no {step}"));
@@ -1267,7 +1334,7 @@ impl<'a> World<'a> {
             ),
         ]);
         if allows.set("outs").contains(&did) {
-            return Ok(());
+            return Ok(did);
         }
         let outs: Vec<String> = allows
             .set("outs")
@@ -1284,6 +1351,21 @@ impl<'a> World<'a> {
     /// the socket sent, and the segment that arrived. It fails when a
     /// program reads an octet that is not of the stream.
     fn happen(
+        &mut self,
+        cx: &mut Context,
+        event: Event<'a>,
+    ) -> Result<(Option<Segment>, Option<Segment>), String> {
+        let e = event.e;
+        self.at_mut(e).socket.cwnd_cap = event.cap;
+        if event.third {
+            self.at_mut(e).socket.local_rx_dup_acks = 2;
+        }
+        let happened = self.happen_now(cx, event);
+        self.at_mut(e).socket.cwnd_cap = None;
+        happened
+    }
+
+    fn happen_now(
         &mut self,
         cx: &mut Context,
         event: Event<'a>,
@@ -1339,7 +1421,7 @@ impl<'a> World<'a> {
     /// answer is false when the event says that the path loses a segment and
     /// the socket sends none, for the path then has nothing to lose.
     /// Otherwise the answer is true.
-    fn step(&mut self, cx: &mut Context, event: Event<'a>) -> Result<bool, String> {
+    fn step(&mut self, cx: &mut Context, event: Event<'a>) -> Result<(bool, Value), String> {
         let e = event.e;
         let mut when = self.when(e);
         let act = event.kind.act();
@@ -1349,7 +1431,7 @@ impl<'a> World<'a> {
         if let Some(arrived) = &arrived {
             when.push(("g", self.segment(1 - e, arrived)));
         }
-        self.allowed(act, e, &when, sent.as_ref())?;
+        let did = self.allowed(act, e, &when, sent.as_ref())?;
         self.octets(e, sent.as_ref())
             .map_err(|why| format!("at the {}\n  {why}", Self::named(act, &when)))?;
         // The clock of an end goes on only when the test has a timer expire.
@@ -1364,7 +1446,7 @@ impl<'a> World<'a> {
         }
         let came = sent.is_some() || !event.lose;
         self.carry(event, sent);
-        Ok(came)
+        Ok((came, did))
     }
 }
 
@@ -1428,40 +1510,75 @@ fn each(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
             (false, Kind::Deliver) => &[0, 1, 2],
             (false, _) => &[0],
         };
+        // The transmit buffer can begin anywhere in its storage, and a
+        // segment that the socket sends ends where the storage does.
+        let rings = match kind {
+            Kind::Dispatch | Kind::Timer => 0..size(c, "data", e).max(1) as usize,
+            _ => 1..2,
+        };
+        let mut took = BTreeSet::new();
         for &dups in counts {
-            let mut world = World::made(steps, c, new, e, k, dups);
-            assert_eq!(world.socket(e), *k, "the socket that was made");
-            let differs = |then: &str, why: String| -> ! {
-                panic!(
-                    "the code and the model differ in the configuration\n    {c}\n  \
-                     at a socket that was made for a step, with {dups} duplicate ACKs counted{then}\n  {why}"
-                )
-            };
-            let event = Event {
-                kind,
-                e,
-                lose: false,
-                g: (kind == Kind::Deliver).then(|| when.field("g")),
-            };
-            if let Err(why) = world.step(cx, event) {
-                differs("", why);
-            }
-            // The step can leave a value in a socket field that the model does
-            // not name. That value shows when the socket is dispatched next.
-            // The file has a timer step also where the path lets no timer
-            // expire, and the model can then have no step for the socket
-            // afterwards.
-            if steps.find(c, "dispatch", &world.when(e)).is_some() {
-                let event = Event {
-                    kind: Kind::Dispatch,
-                    g: None,
-                    ..event
+            for ring in rings.clone() {
+                let caps = {
+                    let world = World::made(steps, c, new, e, k, dups, ring);
+                    match kind {
+                        Kind::Dispatch => world.caps(e).dispatch,
+                        Kind::Timer => world.caps(e).timer,
+                        _ => vec![None],
+                    }
                 };
-                if let Err(why) = world.step(cx, event) {
-                    let made = World::named(when.text("act"), &fields);
-                    differs(&format!(", when it is dispatched after the {made}"), why);
+                for cap in caps {
+                    let mut world = World::made(steps, c, new, e, k, dups, ring);
+                    assert_eq!(world.socket(e), *k, "the socket that was made");
+                    let differs = |then: &str, why: String| -> ! {
+                        panic!(
+                            "the code and the model differ in the configuration\n    {c}\n  \
+                             at a socket that was made for a step, with {dups} duplicate ACKs counted, \
+                             a transmit buffer that begins at {ring} and a cap of {cap:?}{then}\n  {why}"
+                        )
+                    };
+                    let event = Event {
+                        kind,
+                        e,
+                        lose: false,
+                        g: (kind == Kind::Deliver).then(|| when.field("g")),
+                        cap,
+                        third: false,
+                    };
+                    match world.step(cx, event) {
+                        Err(why) => differs("", why),
+                        Ok((_, did)) => took.insert(did),
+                    };
+                    // The step can leave a value in a socket field that the model does
+                    // not name. That value shows when the socket is dispatched next.
+                    // The file has a timer step also where the path lets no timer
+                    // expire, and the model can then have no step for the socket
+                    // afterwards.
+                    if steps.find(c, "dispatch", &world.when(e)).is_some() {
+                        let event = Event {
+                            kind: Kind::Dispatch,
+                            g: None,
+                            cap: None,
+                            ..event
+                        };
+                        if let Err(why) = world.step(cx, event) {
+                            let made = World::named(when.text("act"), &fields);
+                            differs(&format!(", when it is dispatched after the {made}"), why);
+                        }
+                    }
                 }
             }
+        }
+        // The test then checks the other way. Each outcome that the model
+        // allows must be one that a socket took, with some count of
+        // duplicate ACKs, some place of the transmit buffer and some cap.
+        let made = World::named(when.text("act"), &fields);
+        for out in steps.found[when].1.set("outs") {
+            assert!(
+                took.contains(out),
+                "the model allows more than the code does in the configuration\n    {c}\n  \
+                 no socket that was made for the step\n    {made}\n  came to the outcome\n    {out}"
+            );
         }
         count += 1;
     }
@@ -1517,8 +1634,8 @@ fn explore(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
             let mut world = again(cx);
             match world.step(cx, event) {
                 Err(why) => differs(Some(event), why),
-                Ok(false) => (),
-                Ok(true) => {
+                Ok((false, _)) => (),
+                Ok((true, _)) => {
                     if seen.insert(world.state()) {
                         states.push(Some((at, event)));
                     }
@@ -1592,21 +1709,69 @@ fn does_only_what_the_model_allows() {
     let file = std::path::Path::new(&file).display();
     let text = std::fs::read_to_string(file.to_string()).unwrap_or_else(|e| panic!("{file}: {e}"));
     let steps = Steps::read(&text);
-    let (iface, _, _) = crate::tests::setup(crate::phy::Medium::Ip);
-    let mut cx = iface.inner;
     let configurations = steps.configurations();
     assert!(!configurations.is_empty(), "the file has no step");
-    for c in &configurations {
-        let states = explore(&steps, c, &mut cx);
-        println!(
-            "{c}\n  the search came to {states} states, and to these of the steps: {}",
-            steps.met(c)
-        );
-        if World::shaken(&steps, c, new(&steps, c), &mut cx).is_some() {
-            println!("  the sockets began with a handshake");
+    // Each configuration is held to the file apart from the others, on as
+    // many threads as the computer runs at once. A thread takes the
+    // configuration with the most lines of those left, and the test says
+    // what came of each in the order of the file.
+    let mut order: Vec<usize> = (0..configurations.len()).collect();
+    let size = |c: &Value| steps.lines.iter().filter(|(of, _)| of == c).count();
+    let sizes: Vec<usize> = configurations.iter().map(size).collect();
+    order.sort_by_key(|&at| std::cmp::Reverse(sizes[at]));
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let said: Vec<Mutex<String>> = configurations.iter().map(|_| Mutex::default()).collect();
+    // Of the configurations that have two sockets, the steps that the
+    // searches came to, and all their steps.
+    let searched = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::thread::scope(|scope| {
+        for _ in 0..threads.min(configurations.len()) {
+            scope.spawn(|| {
+                // A thread that panics stops the others before they take
+                // another configuration.
+                struct Stop<'a>(&'a AtomicBool);
+                impl Drop for Stop<'_> {
+                    fn drop(&mut self) {
+                        if std::thread::panicking() {
+                            self.0.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+                let _stop = Stop(&failed);
+                let (iface, _, _) = crate::tests::setup(crate::phy::Medium::Ip);
+                let mut cx = iface.inner;
+                while !failed.load(Ordering::Relaxed) {
+                    let Some(&at) = order.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                        break;
+                    };
+                    let c = &configurations[at];
+                    let states = explore(&steps, c, &mut cx);
+                    if has_socket(c, 0) && has_socket(c, 1) {
+                        let counts = steps.counts(c);
+                        for (n, count) in searched.iter().zip(counts) {
+                            n.fetch_add(count, Ordering::Relaxed);
+                        }
+                    }
+                    let mut text = format!(
+                        "{c}\n  the search came to {states} states, and to these of the steps: {}\n",
+                        steps.met(c)
+                    );
+                    if World::shaken(&steps, c, new(&steps, c), &mut cx).is_some() {
+                        text += "  the sockets began with a handshake\n";
+                    }
+                    let made = each(&steps, c, &mut cx);
+                    text += &format!("  a socket was made for each of {made} steps\n");
+                    *said[at].lock().unwrap() = text;
+                }
+            });
         }
-        let made = each(&steps, c, &mut cx);
-        println!("  a socket was made for each of {made} steps");
+    });
+    for text in said {
+        print!("{}", text.into_inner().unwrap());
     }
+    let [met, all] = searched.map(|n| n.into_inner());
+    println!("the searches of two sockets came to {met} of their {all} steps");
     println!("{} lines, held to {file}", steps.lines.len());
 }
