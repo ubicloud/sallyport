@@ -255,13 +255,14 @@ differ in the size of their buffers and of the unit of their windows.
 The program of an end can close its stream, as soon as it likes or when
 its octets are acknowledged, and its socket then sends a FIN. The model
 has no reset, no keep-alive, no timeout and no end of TIME-WAIT. Its
-path keeps the order of the segments. An end can also be any TCP in
-place of a socket. Such an end sends any segment at any time: it stands
-for a remote that breaks the rules of TCP, and for a path that delays,
-repeats or reorders segments. Five variants have such an end, and TLC
-checks of them only what holds of one socket. The numbers of the model
-are small: at the most five octets each way, a buffer of four octets,
-and two lost segments. One variant has sizes that a socket of the
+path can lose a segment, and carry a segment past an older one. An end
+can also be any TCP in place of a socket. Such an end sends any segment
+at any time: it stands for a remote that breaks the rules of TCP, and
+for a path that delays, repeats or reorders segments without limit. Five
+variants have such an end, and TLC checks of them only what holds of one
+socket. The numbers of the model are small: at the most five octets each
+way, a buffer of four octets, two lost segments, and one segment carried
+past an older one. One variant has sizes that a socket of the
 library can have, and one end has the buffer of the library, so that a
 test can begin with a handshake.
 
@@ -291,7 +292,8 @@ that path, and must then be the new sockets of the model. From each
 state that it brings them to, it tries each event that the model has
 there: a socket is dispatched, a timer expires, the second after a
 challenge ACK ends, a segment arrives or is lost, a program reads, or a
-program closes its stream. An end that is any TCP has no socket in the
+program closes its stream. Where the path may carry a segment past an
+older one, each segment on its way may arrive. An end that is any TCP has no socket in the
 test. In each state it sends each segment that the model allows it. The
 second part makes a socket for each step that TLC wrote, in the state of
 that step, and has the event of the step happen to it. Where the model

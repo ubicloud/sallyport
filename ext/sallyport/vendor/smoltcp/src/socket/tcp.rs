@@ -1784,8 +1784,9 @@ impl<'a> Socket<'a> {
     // TLA-ack> \* first tests the ACK number of the segment. It sends a challenge ACK for
     // TLA-ack> \* one that is older than una by more than widest, and for one that is
     // TLA-ack> \* beyond its stream. It ignores any other ACK that is older than una, and
-    // TLA-ack> \* processes the rest of the segment, which is the deviation "old-ack". A
-    // TLA-ack> \* remote that is a socket sends no ACK older than una, as Sound says.
+    // TLA-ack> \* processes the rest of the segment, which is the deviation "old-ack". An
+    // TLA-ack> \* ACK of a remote that is a socket is older than una only once the path
+    // TLA-ack> \* has carried a segment past an older one, as Sound says.
     // TLA-ack> \*
     // TLA-ack> \* The window ends at the edge that told gives, or at far if that is
     // TLA-ack> \* further, and no further than the buffer does. That is the deviation
