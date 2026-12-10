@@ -306,31 +306,35 @@ timer of a socket may be due after an event. A change that makes a
 socket do what the model does not allow in one of those states fails the
 test.
 
-That test shows less than the test of `conn` does. It goes one way. The
-model allows a socket more than the code does, such as a segment that is
-shorter than the window has room for, and a fast retransmission at any
-duplicate ACK. The test shows nothing of an outcome that the model
-allows and no socket takes. For the same cause two sockets come to a
-little more than half of the steps that TLC wrote, and to no fast
-retransmission: the code waits for the third duplicate ACK, and a small
-configuration has too few octets for three. A remote that is any TCP
-sends three, and brings a socket to each step that TLC wrote for it. The
-first part goes on from a state once. It tells states apart without the
-clock, the estimate of the round-trip time and most of the congestion
-controller, so it can miss a state that those alone lead to. The second
-part comes to every step, but in a socket that the test made. What the
-model does not say of a socket is there as in a new socket, such as the
-congestion window. Only the buffers of a socket begin one octet into
-their storage, so that what they hold can go around the end of it. Where
-no handshake can give the sizes of the model, the test sets the fields
-of its sockets to them: the MSS of a remote is 48 octets at the least,
-and a small buffer gets no window scale. The model has no clock, so the
-test shows nothing of how long a timer runs. So it does not show that
-the timer of a probe doubles its wait, or that a socket sends one
-challenge ACK in a second. The library sets no delay for an ACK, and the
-model has none. A segment goes from one socket to the other as the
-record that smoltcp has of it, and not in the form that it has on the
-wire. TLC takes for granted that a socket which has cause to send is
+That test shows less than the test of `conn` does. The model allows a
+socket more than the code does, as it leaves free some choices that the
+code makes. It has no congestion window, so a socket may send a segment
+that is shorter than the window has room for. It says of the duplicate
+ACKs that a socket has had only whether they are three, so a socket may
+make a fast retransmission at any duplicate ACK. The test has the code
+make each such choice: a socket sends with each cap on its congestion
+window, and an ACK that has no data arrives also as the third duplicate
+ACK. So the second part goes both ways. Each outcome that the model
+allows at a step must be one that a socket made for the step comes to.
+The first part goes one way. In it two sockets come to about four fifths
+of the steps that TLC wrote for them, and it goes on from a state once.
+It tells states apart without the clock, the estimate of the round-trip
+time and most of the congestion controller, so it can miss a state that
+those alone lead to. The second part comes to every step, but in a
+socket that the test made. What the model does not say of a socket is
+there as in a new socket, such as the congestion window. Only the
+buffers of a socket differ. They begin one octet into their storage, so
+that what they hold can go around the end of it, and in the second part
+the transmit buffer of a socket that sends begins at each place in its
+storage. Where no handshake can give the sizes of the model, the test
+sets the fields of its sockets to them: the MSS of a remote is 48 octets
+at the least, and a small buffer gets no window scale. The model has no
+clock, so the test shows nothing of how long a timer runs. So it does
+not show that the timer of a probe doubles its wait, or that a socket
+sends one challenge ACK in a second. The library sets no delay for an
+ACK, and the model has none. A segment goes from one socket to the other
+as the record that smoltcp has of it, and not in the form that it has on
+the wire. TLC takes for granted that a socket which has cause to send is
 dispatched, and that a timer which runs expires. That is the work of
 `Stack::poll` and of the thread that calls it, which the test does not
 reach.
