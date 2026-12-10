@@ -186,7 +186,7 @@ socket.
 | `sudo env "PATH=$PATH" ruby -Ilib -Itest test/test_kernel.rb` | The tests against the TCP of the Linux kernel, behind wireguard-go in a network namespace. | `rake fixtures`, root |
 | `rake vpp`, then `sudo env "PATH=$PATH" ruby -Ilib -Itest test/test_vpp.rb` | The tests against VPP, which the task fetches as packages for Ubuntu 24.04. | root, ethtool |
 | `rake tla` | TLC on the TLA+ models. The task fetches TLC. | Java |
-| `rake tla:large` | TLC on the large variants of the models, which takes about twenty minutes on thirty cores. | Java |
+| `rake tla:large` | TLC on the large variants of the models, which takes about half an hour on thirty cores. | Java |
 | `rake conform` | The code that moves the bytes of a connection, in every state that TLC reaches of the model of it. Then the sockets of the copy of smoltcp, which may do only what TLC says that the model `ack` allows. | Java, Cargo |
 | `rake vendored` | The tests that smoltcp and boringtun have of their own, on the copies in `ext/sallyport/vendor`. First `rake deviations` checks that each change of a copy is of a deviation that has a class, and that the copies are laid out as rustfmt lays them out. | Cargo, the whole history |
 
@@ -238,12 +238,12 @@ octet which the peer told of a window for is acknowledged in the end,
 and the FIN of a stream that the program closes: with a window that its
 scale rounds, with window probes that cross, with losses, with data that
 comes out of order, and with a segment that brings again what the peer
-has. The model found three of the faults that the next section lists,
-which the deviations `ack-number`, `probe-timer` and `probe-fin` mend. A
-variant of it that has a fault is the copy without one deviation, or
-without a part of one, and TLC finds the fault in each. The deviations
-are those three, `ack-below-window`, `fast-retransmit`, `fin-retransmit`
-and `receive-window`.
+has. The model found four of the faults that the next section lists,
+which the deviations `ack-number`, `probe-timer` and `probe-fin` mend,
+`ack-number` two of them. A variant of it that has a fault is the copy
+without one deviation, or without a part of one, and TLC finds the fault
+in each. The deviations are those three, `ack-below-window`,
+`fast-retransmit`, `fin-retransmit` and `receive-window`.
 
 The lines of `ack` that say what a socket does are in the copy, beside
 the functions of smoltcp that they describe. A test of two stacks or of
@@ -352,7 +352,7 @@ The configurations that `rake tla` checks are small, so that a laptop
 checks them in a few minutes. `conn` and `ack` also have large variants,
 in lines that begin `TLA-conn.large/` or `TLA-ack.large/`. Those of `ack`
 have together what its small variants have one at a time.
-`rake tla:large` checks them, which takes TLC about twenty minutes on
+`rake tla:large` checks them, which takes TLC about half an hour on
 thirty cores, and more than an hour on four. For a configuration of
 your own, run `rake tla:extract` and give TLC one beside the modules in
 `tmp/tla`. `TLC_OPTS` and `JAVA_OPTS` pass options to TLC and to Java,
@@ -521,6 +521,20 @@ copy in this repository mends a fault where a deviation is named, and
   (`test_zero_window_probes_of_the_last_octet_cross`, among the tests of
   the copy). The tunnel ends a stream only when its bytes are
   acknowledged, so it sends no such probe.
+- A socket sends its FIN whatever the window of its peer. When its bytes
+  fill that window, the FIN is at the end of it, and the socket numbers
+  its ACKs one beyond that end, from after the FIN. A peer that has not
+  taken the FIN takes no ACK that is numbered there. Two sockets can
+  each fill the window of the other and close, and lose the segments
+  that have their last bytes and their FINs. When its timer runs out,
+  each sends its first segment that is not acknowledged again, and no
+  more, since its congestion window is then one segment. The other has
+  that segment, and answers with such an ACK, so neither learns what the
+  other has. The model `ack` found this. The deviation `ack-number`
+  mends it too: a socket takes an ACK one beyond the end of its window
+  (`test_fins_at_the_edge_of_each_window_after_a_loss`, among the tests
+  of the copy). The tunnel ends a stream only when its bytes are
+  acknowledged, so its timer sends its FIN again, and the peer takes it.
 - A socket's timeout counts the time since the peer's last packet,
   whether or not anything waits to be acknowledged. The documentation of
   `set_timeout` says that a connection does not time out while its

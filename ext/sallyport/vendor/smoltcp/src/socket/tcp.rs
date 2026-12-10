@@ -1791,13 +1791,14 @@ impl<'a> Socket<'a> {
     // TLA-ack> \* a segment by its data. A FIN is not counted, so a FIN alone is tested as
     // TLA-ack> \* an ACK is. An ACK is also in the window at its right edge, and one
     // TLA-ack> \* beyond it, which is the number after a FIN at the edge. "ack-number"
-    // TLA-ack> \* adds both. The fault is the test without the first.
+    // TLA-ack> \* adds both. The faults "strict edge" and "short edge" are the test
+    // TLA-ack> \* without each.
     // TLA-ack> Inside(e, k, g) ==
     // TLA-ack>   LET end == Edge(e, k)
     // TLA-ack>       from == Start(k, g)
     // TLA-ack>       size == g.seq + g.len - from
     // TLA-ack>       edge == from = end /\ ~g.fin /\ Fault # "strict edge"
-    // TLA-ack>       past == from = end + 1 /\ ~g.fin
+    // TLA-ack>       past == from = end + 1 /\ ~g.fin /\ Fault # "short edge"
     // TLA-ack>   IN IF size > 0
     // TLA-ack>      THEN end > k.rcv /\ (\/ from >= k.rcv /\ from < end
     // TLA-ack>                           \/ from + size > k.rcv /\ from + size <= end)

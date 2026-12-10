@@ -694,11 +694,11 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // The variants above are small, so that a laptop checks them in a few
 // minutes, and each is there for one thing that the configuration lacks.
 // A large variant has several of those things at once, and TLC finds
-// between one and a half and four million states in each. More haste,
-// more losses and longer segments take no step away: a timer may still
-// wait, the path may still lose nothing, and a segment may still be
-// short. No program closes its stream in a large variant, since a FIN
-// makes the states several times as many.
+// between one and five million states in each. More haste, more losses
+// and longer segments take no step away: a timer may still wait, the
+// path may still lose nothing, and a segment may still be short. No
+// program closes its stream in the first eight, since a FIN makes the
+// states several times as many.
 //
 // A unit is the whole buffer, as in the configuration. A timer expires
 // while a segment is on its way, the path may lose a segment, and a
@@ -775,6 +775,27 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack.large/one-octet> Losses = 1
 // TLA-ack.large/one-octet> Reads = {"a", "b"}
 // TLA-ack.large/one-octet> Closes = {}
+//
+// Each program closes its stream early, on a path that may lose two
+// segments. So a FIN can go at the edge of a window after octets that are
+// lost:
+//
+// TLA-ack.large/lossy-early> Data = [a |-> 2, b |-> 2]
+// TLA-ack.large/lossy-early> Room = [a |-> 2, b |-> 2]
+// TLA-ack.large/lossy-early> Unit = [a |-> 1, b |-> 1]
+// TLA-ack.large/lossy-early> Losses = 2
+// TLA-ack.large/lossy-early> Early = {"a", "b"}
+//
+// In that variant, an ACK is not processed if it is numbered one beyond
+// the right edge of the window, after a FIN at the edge. The model found
+// this (`test_fins_at_the_edge_of_each_window_after_a_loss`):
+//
+// TLA-ack.large/short-edge!Acknowledged> Data = [a |-> 2, b |-> 2]
+// TLA-ack.large/short-edge!Acknowledged> Room = [a |-> 2, b |-> 2]
+// TLA-ack.large/short-edge!Acknowledged> Unit = [a |-> 1, b |-> 1]
+// TLA-ack.large/short-edge!Acknowledged> Losses = 2
+// TLA-ack.large/short-edge!Acknowledged> Early = {"a", "b"}
+// TLA-ack.large/short-edge!Acknowledged> Fault = "short edge"
 
 /// The stream to the peer, as carry sees it.
 #[derive(Clone, Copy, Debug, PartialEq)]
