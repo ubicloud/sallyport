@@ -80,10 +80,17 @@
 //! and then the FIN. The model has no clock. A timer expires, and the
 //! second after a challenge ACK ends, when the path says that a timer may
 //! expire. The socket of an end in `c.keeps` has a keep-alive, which its
-//! timer sends where the socket waits for nothing else. The model has no
-//! end of TIME-WAIT, so the timer of that state never expires. The second
-//! part has no path: the file has a `timer` step wherever a timer runs,
-//! and the timer of a made socket expires for each.
+//! timer sends where the socket waits for nothing else. Where a socket of
+//! the file can be gone, the timer of TIME-WAIT ends the connection, and
+//! it expires where the file has a `timer` step for the socket. Elsewhere
+//! it never expires. The second part has no path: the file has a `timer`
+//! step wherever a timer runs, and the timer of a made socket expires for
+//! each.
+//!
+//! A socket whose connection has ended is the record `[state |-> "gone"]`
+//! in the file, and the test makes it as a socket that is reset. The
+//! interface answers a segment for it with a reset, which has no ACK. The
+//! model gives such a reset the ACK -1.
 
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -305,8 +312,10 @@ impl<'a> Text<'a> {
         } else if self.eat("FALSE") {
             Value::Bool(false)
         } else {
+            // The ACK of a reset that has none is -1.
+            let sign = if self.eat("-") { -1 } else { 1 };
             let digits = self.run(|c| !c.is_ascii_digit());
-            Value::Int(digits.parse().expect("a number"))
+            Value::Int(sign * digits.parse::<i64>().expect("a number"))
         }
     }
 }
@@ -329,6 +338,10 @@ struct Steps {
     /// This is true where the path counts the segments that it carried
     /// past an older one.
     swapped: bool,
+    /// Whether a socket of the file can be gone: its connection has ended,
+    /// and it has no remote. The interface then answers a segment for it
+    /// with a reset.
+    gone: bool,
     /// The segments of each `deliver` step, by the fields that find the
     /// step but `g`.
     arriving: HashMap<Value, Vec<Value>>,
@@ -344,9 +357,11 @@ impl Steps {
             segment: None,
             ends: false,
             swapped: false,
+            gone: false,
             arriving: HashMap::new(),
         };
         for (at, line) in file.lines().enumerate() {
+            steps.gone |= line.contains(r#"state |-> "gone""#);
             let mut text = Text { rest: line };
             let step = text.value();
             assert!(
@@ -530,7 +545,7 @@ fn octet(e: usize, at: i64) -> u8 {
 struct Segment {
     control: TcpControl,
     seq_number: TcpSeqNumber,
-    ack_number: TcpSeqNumber,
+    ack_number: Option<TcpSeqNumber>,
     window_len: u16,
     payload: Vec<u8>,
 }
@@ -540,8 +555,9 @@ impl Segment {
         assert!(
             matches!(
                 repr.control,
-                TcpControl::None | TcpControl::Psh | TcpControl::Fin
-            ) && repr.window_scale.is_none()
+                TcpControl::None | TcpControl::Psh | TcpControl::Fin | TcpControl::Rst
+            ) && (repr.ack_number.is_some() || repr.control == TcpControl::Rst)
+                && repr.window_scale.is_none()
                 && repr.max_seg_size.is_none()
                 && !repr.sack_permitted
                 && repr.sack_ranges == [None, None, None]
@@ -551,7 +567,7 @@ impl Segment {
         Segment {
             control: repr.control,
             seq_number: repr.seq_number,
-            ack_number: repr.ack_number.expect("an ACK"),
+            ack_number: repr.ack_number,
             window_len: repr.window_len,
             payload: repr.payload.into(),
         }
@@ -902,7 +918,7 @@ impl<'a> World<'a> {
                 },
                 _ => sent,
             };
-            answer = Self::arrive(cx, &mut sockets[1 - e], &sent).map(|(_, repr)| repr);
+            answer = Self::arrive(cx, &mut sockets[1 - e], &sent, false).map(|(_, repr)| repr);
             // The SYN has come to "b", which has chosen the number of its
             // SYN-ACK and has not sent it yet.
             if e == 0 && sent.control == TcpControl::Syn {
@@ -942,7 +958,14 @@ impl<'a> World<'a> {
         dups: u8,
         ring: usize,
     ) -> World<'a> {
+        // A socket whose connection has ended is a new one that is reset.
+        let gone = k.has("state") && k.text("state") == "gone";
         let ends = [0, 1].map(|end| match end == e {
+            true if gone => {
+                let mut end = Self::end(c, e, new[e].expect("a new socket"), e == 0, 0, 1);
+                end.socket.reset();
+                Some(end)
+            }
             true => Some(Self::end(c, end, k, true, dups, ring)),
             false => new[end].map(|new| Self::end(c, end, new, end == 0, 0, 1)),
         });
@@ -979,6 +1002,7 @@ impl<'a> World<'a> {
                 Some(expires_at)
             }
             Timer::Idle { keep_alive_at } => keep_alive_at,
+            Timer::Close { expires_at } if self.steps.gone => Some(expires_at),
             _ => None,
         }
     }
@@ -992,6 +1016,9 @@ impl<'a> World<'a> {
     /// The socket of the model that the socket of an end is.
     fn socket(&self, e: usize) -> Value {
         let End { socket: s, now } = self.at(e);
+        if self.steps.gone && s.tuple.is_none() {
+            return Value::rec([("state", Value::str("gone"))]);
+        }
         let read = Self::unread(e, s);
         let taken = read + s.rx_buffer.len() as i64;
         let rcv = taken + i64::from(s.rx_fin_received);
@@ -1039,12 +1066,18 @@ impl<'a> World<'a> {
         let all = Value::rec([
             ("seq", Value::Int(Self::number(e, sent.seq_number))),
             ("len", Value::Int(sent.payload.len() as i64)),
-            ("ack", Value::Int(Self::number(1 - e, sent.ack_number))),
+            // A reset of the interface has no ACK, and the model gives it
+            // the number -1.
+            (
+                "ack",
+                Value::Int(sent.ack_number.map_or(-1, |ack| Self::number(1 - e, ack))),
+            ),
             (
                 "win",
                 Value::Int(i64::from(sent.window_len) << self.shifts[e]),
             ),
             ("fin", Value::Bool(sent.control == TcpControl::Fin)),
+            ("rst", Value::Bool(sent.control == TcpControl::Rst)),
         ]);
         match &self.steps.segment {
             Some(names) => all.only(names),
@@ -1056,14 +1089,16 @@ impl<'a> World<'a> {
     fn arriving(&self, e: usize, g: &Value) -> Segment {
         let (seq, len) = (g.int("seq"), g.int("len"));
         let fin = g.has("fin") && g.bool("fin");
+        let rst = g.has("rst") && g.bool("rst");
+        let ack = g.int("ack");
         let segment = Segment {
-            control: if fin {
-                TcpControl::Fin
-            } else {
-                TcpControl::None
+            control: match (fin, rst) {
+                (_, true) => TcpControl::Rst,
+                (true, false) => TcpControl::Fin,
+                (false, false) => TcpControl::None,
             },
             seq_number: Self::FIRST[e] + seq as usize,
-            ack_number: Self::FIRST[1 - e] + g.int("ack") as usize,
+            ack_number: (ack >= 0).then(|| Self::FIRST[1 - e] + ack as usize),
             window_len: (g.int("win") >> self.shifts[e]) as u16,
             payload: (seq..seq + len).map(|at| octet(e, at)).collect(),
         };
@@ -1124,7 +1159,15 @@ impl<'a> World<'a> {
             let Some(End { socket: s, now }) = &self.ends[e] else {
                 continue;
             };
-            let expiry = self.expiry(e);
+            // The timer of TIME-WAIT ends the connection only where the
+            // socket has nothing to send first, as the file says. A socket
+            // whose connection has ended does nothing at its timer, and the
+            // model has no tick or read for it.
+            let ended = self.steps.gone && s.tuple.is_none();
+            let timer = self.expiry(e).is_some()
+                && path.bool("expires")
+                && (s.state != State::TimeWait
+                    || self.steps.find(self.c, "timer", &self.when(e)).is_some());
             // The oldest segment on the path may arrive, and any other while
             // the path may carry more past an older one.
             let swaps = self.steps.swapped && path.bool("swaps");
@@ -1158,7 +1201,7 @@ impl<'a> World<'a> {
                 for &cap in &caps.dispatch {
                     events.push(event(Kind::Dispatch, lose, None, cap, false));
                 }
-                if expiry.is_some() && path.bool("expires") {
+                if timer {
                     for &cap in &caps.timer {
                         events.push(event(Kind::Timer, lose, None, cap, false));
                     }
@@ -1176,10 +1219,13 @@ impl<'a> World<'a> {
                     }
                 }
             }
-            if *now < s.challenge_ack_timer && path.bool("expires") {
+            if *now < s.challenge_ack_timer && path.bool("expires") && !ended {
                 events.push(event(Kind::Tick, false, None, None, false));
             }
-            if self.c.set("reads").contains(&Value::str(ENDS[e])) && !s.rx_buffer.is_empty() {
+            if self.c.set("reads").contains(&Value::str(ENDS[e]))
+                && !s.rx_buffer.is_empty()
+                && !ended
+            {
                 events.push(event(Kind::Read, false, None, None, false));
             }
             // The test does not say when a program closes its stream: the
@@ -1247,6 +1293,7 @@ impl<'a> World<'a> {
         cx: &mut Context,
         socket: &mut Socket,
         repr: &TcpRepr,
+        resets: bool,
     ) -> Option<(IpRepr, TcpRepr<'static>)> {
         let repr = TcpRepr {
             src_port: REMOTE_PORT,
@@ -1261,20 +1308,22 @@ impl<'a> World<'a> {
             hop_limit: 64,
         });
         // A socket that has closed takes no segment. The interface answers
-        // with a reset, which the model does not have.
+        // one that is no reset with a reset, where the model has resets.
         if !socket.accepts(cx, &ip_repr, &repr) {
             assert_eq!(
                 socket.state,
                 State::Closed,
                 "a socket that takes no segment"
             );
-            return None;
+            return (resets && repr.control != TcpControl::Rst)
+                .then(|| Socket::rst_reply(&ip_repr, &repr));
         }
         socket.process(cx, &ip_repr, &repr)
     }
 
     /// A segment from the other end arrives.
     fn deliver(&mut self, cx: &mut Context, e: usize, segment: &Segment) -> Option<Segment> {
+        let resets = self.steps.gone;
         let End { socket, now } = self.at_mut(e);
         cx.set_now(*now);
         let repr = TcpRepr {
@@ -1282,7 +1331,7 @@ impl<'a> World<'a> {
             dst_port: LOCAL_PORT,
             control: segment.control,
             seq_number: segment.seq_number,
-            ack_number: Some(segment.ack_number),
+            ack_number: segment.ack_number,
             window_len: segment.window_len,
             window_scale: None,
             max_seg_size: None,
@@ -1291,7 +1340,7 @@ impl<'a> World<'a> {
             timestamp: None,
             payload: &segment.payload,
         };
-        Self::arrive(cx, socket, &repr).map(|(_, reply)| Segment::of(&reply))
+        Self::arrive(cx, socket, &repr, resets).map(|(_, reply)| Segment::of(&reply))
     }
 
     /// An octet that the end `e` sent, read, has taken or holds must be the
@@ -1564,8 +1613,8 @@ fn each(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
         }
         // The model says of the duplicate ACKs that a socket has had only
         // whether they are three. A segment arrives at a socket of each
-        // smaller count.
-        let counts: &[u8] = match (k.bool("dup"), kind) {
+        // smaller count. A socket whose connection has ended has none.
+        let counts: &[u8] = match (k.has("dup") && k.bool("dup"), kind) {
             (true, _) => &[3],
             (false, Kind::Deliver) => &[0, 1, 2],
             (false, _) => &[0],
@@ -1716,6 +1765,7 @@ fn reads_what_tlc_prints() {
     assert_eq!(value.field("k").set("held").len(), 2);
     assert_eq!(value.field("k").text("timer"), "idle");
     assert!(!value.field("k").bool("hush"));
+    assert_eq!(Text { rest: "-1" }.value(), Value::Int(-1));
     assert_eq!(
         *value.field("out"),
         Value::Seq(vec![Value::rec([("seq", Value::Int(12))])])
