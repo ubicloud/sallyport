@@ -110,8 +110,8 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-sock> Sent(k) == [k EXCEPT !.owed = "none"]
 
 // The module "sock" takes for granted that a peer which is there
-// acknowledges what it is sent. The model "ack" shows that of a peer
-// which is a socket of the same kind. It is of two sockets that
+// acknowledges what it is sent, its FIN too. The model "ack" shows that
+// of a peer which is a socket of the same kind. It is of two sockets that
 // Sock::make made, at the two ends of one connection, and of the path
 // between them. What a socket does is in the copy of smoltcp, beside the
 // functions that the lines describe, in vendor/smoltcp/src/socket/tcp.rs.
@@ -123,8 +123,10 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@0> \* The model says which segments a socket sends and which it takes, how
 // TLA-ack@0> \* it numbers a segment that has no data, and what its timers do. It
 // TLA-ack@0> \* begins when the handshake is over: end "a" made the connection, and
-// TLA-ack@0> \* end "b" took it. It has no FIN, no reset, no keep-alive and no
-// TLA-ack@0> \* timeout, and the path keeps the order of what it carries. The path can
+// TLA-ack@0> \* end "b" took it. The program of an end can close its stream, and its
+// TLA-ack@0> \* socket then sends a FIN. The model has no reset, no keep-alive, no
+// TLA-ack@0> \* timeout and no end of TIME-WAIT, and the path keeps the order of what
+// TLA-ack@0> \* it carries. The path can
 // TLA-ack@0> \* lose a segment, and the data of a later segment then comes out of
 // TLA-ack@0> \* order. A socket holds such data, and takes it when it has the octets
 // TLA-ack@0> \* before it. An end can also be any TCP in place of a socket. Such an
@@ -140,6 +142,8 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@0>           Losses,  \* the segments that the path may lose
 // TLA-ack@0>           Reads,   \* the ends whose program reads what its socket has taken
 // TLA-ack@0>           Sockets, \* the ends that have a socket of the code, and any other end is any TCP
+// TLA-ack@0>           Closes,  \* the ends whose program closes its stream
+// TLA-ack@0>           Early,   \* the ends of Closes whose program may close before all its octets are acknowledged
 // TLA-ack@0>           Fault    \* the fault that a variant puts in, or "none"
 // TLA-ack@0> VARIABLE s
 // TLA-ack@0> Ends == {"a", "b"}
@@ -167,10 +171,11 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@0> \* One end has a socket at the least. The path loses no segment where an
 // TLA-ack@0> \* end is any TCP, since that end stands for such a path.
 // TLA-ack@0> ASSUME Sockets \subseteq Ends /\ Sockets # {} /\ (Sockets # Ends => Losses = 0)
+// TLA-ack@0> ASSUME Closes \subseteq Ends /\ Early \subseteq Closes
 // TLA-ack@0> \* A socket is a record with these fields. A sequence number counts the
-// TLA-ack@0> \* octets of a stream from 0. A name in brackets is that of the copy. The
-// TLA-ack@0> \* octet of a probe counts as sent only when the remote has acknowledged
-// TLA-ack@0> \* it.
+// TLA-ack@0> \* octets of a stream from 0, and then the FIN of the stream, if its
+// TLA-ack@0> \* program closes it. A name in brackets is that of the copy. The octet of
+// TLA-ack@0> \* a probe counts as sent only when the remote has acknowledged it.
 // TLA-ack@0> \*   una    the socket has processed an ACK of every octet before this
 // TLA-ack@0> \*          one, and of no other (local_seq_no)
 // TLA-ack@0> \*   nxt    the socket sends this octet next (remote_last_seq)
@@ -181,8 +186,8 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@0> \*   widest the remote has told of no window that is wider than this one,
 // TLA-ack@0> \*          in a segment that the socket processed (remote_win_max)
 // TLA-ack@0> \*   timer  this is "idle", "rto" (the retransmission timer runs), "fast"
-// TLA-ack@0> \*          (a fast retransmission is due) or "probe" (the timer of the
-// TLA-ack@0> \*          window probe runs)
+// TLA-ack@0> \*          (a fast retransmission is due), "probe" (the timer of the
+// TLA-ack@0> \*          window probe runs) or "close" (the timer of TIME-WAIT runs)
 // TLA-ack@0> \*   dup    a duplicate ACK has brought a fast retransmission, and the
 // TLA-ack@0> \*          socket has processed nothing but duplicate ACKs since
 // TLA-ack@0> \*   rcv    the socket expects this octet next, and has taken each octet
@@ -198,6 +203,9 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@0> \*          (remote_adv_edge)
 // TLA-ack@0> \*   hush   it sent a challenge ACK less than a second ago
 // TLA-ack@0> \*          (challenge_ack_timer)
+// TLA-ack@0> \*   state  the socket is in this state of RFC 9293: "established",
+// TLA-ack@0> \*          "close-wait", "fin-wait-1", "fin-wait-2", "closing", "last-ack",
+// TLA-ack@0> \*          "time-wait" or "closed"
 // TLA-ack@0> \* Syn is the window that the SYN-ACK of "b" tells of. A SYN has no scale,
 // TLA-ack@0> \* so its window is 65535 octets at the most, and the code tells of all
 // TLA-ack@0> \* the buffer as far as that goes. Syn is the widest window that is also
@@ -220,15 +228,27 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@0>       win == IF made THEN Syn ELSE Room["a"]
 // TLA-ack@0>   IN [una |-> 0, nxt |-> 0, max |-> 0, win |-> win, widest |-> win, timer |-> "idle",
 // TLA-ack@0>       dup |-> FALSE, rcv |-> 0, held |-> {}, read |-> 0, owes |-> FALSE, hush |-> FALSE,
-// TLA-ack@0>       told |-> IF made THEN Room["a"] ELSE Syn * Unit["b"], far |-> IF made THEN Room["a"] ELSE Syn]
+// TLA-ack@0>       told |-> IF made THEN Room["a"] ELSE Syn * Unit["b"], far |-> IF made THEN Room["a"] ELSE Syn,
+// TLA-ack@0>       state |-> "established"]
 // TLA-ack@0> \* The state is the two sockets, the segments that are on their way from
 // TLA-ack@0> \* each end, and how many the path has lost.
 // TLA-ack@0> Init == s = [sock |-> [e \in Sockets |-> New(e)], way |-> [e \in Ends |-> <<>>], lost |-> 0]
 // TLA-ack@0> \* Whatever a socket does, the outcome is the socket afterwards and the
 // TLA-ack@0> \* segment that it sent, if it sent one. A segment is a record of its
-// TLA-ack@0> \* sequence number, the length of its data, its ACK number and its window.
+// TLA-ack@0> \* sequence number, the length of its data, whether it has a FIN, its ACK
+// TLA-ack@0> \* number and its window.
 // TLA-ack@0> Quiet(k) == [k |-> k, out |-> <<>>]
 // TLA-ack@0> Says(k, g) == [k |-> k, out |-> <<g>>]
+// TLA-ack@0> \* The FIN of an end has the number Data[e]. Stream is the numbers that a
+// TLA-ack@0> \* socket sends: its octets, and then its FIN once its program has closed
+// TLA-ack@0> \* the stream. A socket has a FIN to send, or one that the remote has not
+// TLA-ack@0> \* acknowledged, in the states of Fin (want_fin). Got is the octets of the
+// TLA-ack@0> \* remote that a socket has taken, and rcv is one more once it has taken
+// TLA-ack@0> \* the FIN.
+// TLA-ack@0> Open(k) == k.state \in {"established", "close-wait"}
+// TLA-ack@0> Stream(e, k) == IF Open(k) THEN Data[e] ELSE Data[e] + 1
+// TLA-ack@0> Fin(k) == k.state \in {"fin-wait-1", "closing", "last-ack"}
+// TLA-ack@0> Got(e, k) == Min(k.rcv, Data[Other(e)])
 //
 // TLA-ack@90> \* The path carries a segment to the other end, or loses it while it may
 // TLA-ack@90> \* lose more. An end that is any TCP takes the segment at once, and what
@@ -256,19 +276,28 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90> \* fewer segments than Haste are on their way.
 // TLA-ack@90> Ticks(k) == IF k.hush THEN {Quiet([k EXCEPT !.hush = FALSE])} ELSE {}
 // TLA-ack@90> Tick(e) == CanExpire(s) /\ s' \in Does(s, e, Ticks(s.sock[e]))
+// TLA-ack@90> \* The program of an end in Closes closes its stream when its socket has
+// TLA-ack@90> \* an ACK of every octet, as Conn does. One in Early may close it sooner.
+// TLA-ack@90> Ready(e, k) == e \in Closes /\ (k.una = Data[e] \/ e \in Early)
+// TLA-ack@90> Close(e) == Ready(e, s.sock[e]) /\ s' \in Does(s, e, Shuts(s.sock[e]))
 // TLA-ack@90> \* A remote that is any TCP sends any segment of the kind that the model
-// TLA-ack@90> \* has: octets of its stream, an ACK and a window. An ACK one below una
-// TLA-ack@90> \* stands for each older one that the socket ignores. An ACK that is
-// TLA-ack@90> \* older than una by one more than widest stands for each that it does
-// TLA-ack@90> \* not, where the numbers go that far. An ACK one beyond the octets of
-// TLA-ack@90> \* the socket stands for each further one. A window is a count of the
-// TLA-ack@90> \* units of the remote. The widest is wider than all that the socket has
-// TLA-ack@90> \* to send, and it stands for each wider one.
+// TLA-ack@90> \* has: octets of its stream, a FIN after them if it is in Closes, an ACK
+// TLA-ack@90> \* and a window. After its FIN, it sends an ACK that is numbered there.
+// TLA-ack@90> \* An ACK one below una stands for each older one that the socket
+// TLA-ack@90> \* ignores. An ACK that is older than una by one more than widest stands
+// TLA-ack@90> \* for each that it does not, where the numbers go that far. An ACK one
+// TLA-ack@90> \* beyond the stream of the socket stands for each further one. A window
+// TLA-ack@90> \* is a count of the units of the remote. The widest is wider than all
+// TLA-ack@90> \* that the socket has to send, and it stands for each wider one.
 // TLA-ack@90> Any(e, k) ==
 // TLA-ack@90>   LET o == Other(e)
 // TLA-ack@90>       wins == {n * Unit[o] : n \in 0..(Data[e] \div Unit[o] + 1)}
-// TLA-ack@90>       acks == Less(k.una, 1)..(Data[e] + 1) \cup IF k.una > k.widest THEN {k.una - k.widest - 1} ELSE {}
-// TLA-ack@90>   IN {g \in [seq : 0..Data[o], len : 0..Data[o], ack : acks, win : wins] : g.seq + g.len <= Data[o]}
+// TLA-ack@90>       acks == Less(k.una, 1)..(Stream(e, k) + 1) \cup IF k.una > k.widest THEN {k.una - k.widest - 1} ELSE {}
+// TLA-ack@90>       fins == IF o \in Closes THEN BOOLEAN ELSE {FALSE}
+// TLA-ack@90>       after == IF o \in Closes THEN 1 ELSE 0
+// TLA-ack@90>   IN {g \in [seq : 0..(Data[o] + after), len : 0..Data[o], fin : fins, ack : acks, win : wins] :
+// TLA-ack@90>         IF g.fin THEN g.seq + g.len = Data[o]
+// TLA-ack@90>         ELSE g.seq + g.len <= Data[o] + (IF g.len = 0 THEN after ELSE 0)}
 // TLA-ack@90> \* A segment may arrive at the socket of end e now if it is the oldest of
 // TLA-ack@90> \* those on their way from a socket, or if it comes from any TCP. Off(e) is
 // TLA-ack@90> \* the state with the segment that arrives off the path.
@@ -279,38 +308,46 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90> Off(e) == IF Other(e) \in Sockets THEN [s EXCEPT !.way[Other(e)] = Tail(@)] ELSE s
 // TLA-ack@90> Deliver(e) == \E g \in Arriving(e) : s' \in Does(Off(e), e, Takes(e, s.sock[e], g))
 // TLA-ack@90> \* The program of an end in Reads reads all that its socket has taken.
-// TLA-ack@90> Drains(e, k) == IF e \in Reads /\ k.rcv > k.read THEN {Quiet([k EXCEPT !.read = k.rcv])} ELSE {}
+// TLA-ack@90> Drains(e, k) == IF e \in Reads /\ Got(e, k) > k.read THEN {Quiet([k EXCEPT !.read = Got(e, k)])} ELSE {}
 // TLA-ack@90> Read(e) == s' \in Does(s, e, Drains(e, s.sock[e]))
-// TLA-ack@90> Next == \E e \in Sockets : Dispatch(e) \/ Timer(e) \/ Tick(e) \/ Deliver(e) \/ Read(e)
+// TLA-ack@90> Next == \E e \in Sockets : Dispatch(e) \/ Timer(e) \/ Tick(e) \/ Deliver(e) \/ Read(e) \/ Close(e)
 // TLA-ack@90> \* A socket that has cause to send is dispatched, the path delivers what
-// TLA-ack@90> \* it carries, and a program that reads does read. A timer that could
-// TLA-ack@90> \* expire again and again does expire, though the path is busy in between,
-// TLA-ack@90> \* and so does the second after a challenge ACK.
+// TLA-ack@90> \* it carries, and a program that reads does read, as one that closes does
+// TLA-ack@90> \* close. A timer that could expire again and again does expire, though
+// TLA-ack@90> \* the path is busy in between, and so does the second after a challenge
+// TLA-ack@90> \* ACK.
 // TLA-ack@90> Spec == Init /\ [][Next]_s
 // TLA-ack@90>         /\ \A e \in Sockets : /\ WF_s(Due(e, s.sock[e]) /\ Dispatch(e)) /\ SF_s(Timer(e))
 // TLA-ack@90>                               /\ WF_s(Deliver(e)) /\ WF_s(Read(e)) /\ SF_s(Tick(e))
+// TLA-ack@90>                               /\ WF_s(Close(e))
 // TLA-ack@90>
-// TLA-ack@90> \* The numbers of a socket are in order, and it has sent no octet that it
-// TLA-ack@90> \* does not have. The window that it was told of is no wider than
-// TLA-ack@90> \* widest. A socket has taken no octet beyond its buffer, and none
-// TLA-ack@90> \* beyond the edge of the window that it remembers. Each window that it
-// TLA-ack@90> \* told of fits in its buffer. A socket holds only octets that are beyond
+// TLA-ack@90> \* The numbers of a socket are in order, and it has sent nothing beyond
+// TLA-ack@90> \* its stream. The window that it was told of is no wider than widest. A
+// TLA-ack@90> \* socket has taken no octet beyond its buffer, and none beyond the edge
+// TLA-ack@90> \* of the window that it remembers. Each window that it told of fits in
+// TLA-ack@90> \* its buffer, and in one number more once it has taken the FIN, which
+// TLA-ack@90> \* has no room in the buffer. A socket holds only octets that are beyond
 // TLA-ack@90> \* the one that it expects, that its buffer has room for, and that the
-// TLA-ack@90> \* stream of the remote has. The rest is of two sockets. The remote has
-// TLA-ack@90> \* taken what the socket knows to be acknowledged. A socket has taken no
-// TLA-ack@90> \* octet beyond every window that it told of, and holds none that the
-// TLA-ack@90> \* remote has not sent. No ACK on the path is older than one that has
-// TLA-ack@90> \* arrived, and none is of an octet that the remote does not have.
+// TLA-ack@90> \* stream of the remote has. It has taken the FIN of the remote in the
+// TLA-ack@90> \* states that RFC 9293 has for that, and the remote has acknowledged its
+// TLA-ack@90> \* own FIN in the states that RFC 9293 has for that. The rest is of two
+// TLA-ack@90> \* sockets. The remote has taken what the socket knows to be
+// TLA-ack@90> \* acknowledged. A socket has taken no octet beyond every window that it
+// TLA-ack@90> \* told of, and holds none that the remote has not sent. No ACK on the
+// TLA-ack@90> \* path is older than one that has arrived, and none is of a number
+// TLA-ack@90> \* beyond the stream of the remote.
 // TLA-ack@90> Sound == \A e \in Sockets :
 // TLA-ack@90>   LET k == s.sock[e]
-// TLA-ack@90>   IN /\ k.una <= k.nxt /\ k.nxt <= k.max /\ k.max <= Data[e] /\ k.win <= k.widest
-// TLA-ack@90>      /\ k.read <= k.rcv /\ k.rcv <= k.read + Room[e] /\ k.rcv <= Max(k.told, k.far)
-// TLA-ack@90>      /\ k.far <= k.read + Room[e]
+// TLA-ack@90>   IN /\ k.una <= k.nxt /\ k.nxt <= k.max /\ k.max <= Stream(e, k) /\ k.win <= k.widest
+// TLA-ack@90>      /\ k.read <= Got(e, k) /\ Got(e, k) <= k.read + Room[e] /\ Got(e, k) <= Max(k.told, k.far)
+// TLA-ack@90>      /\ k.far <= k.read + Room[e] + (k.rcv - Got(e, k))
 // TLA-ack@90>      /\ \A n \in k.held : n > k.rcv /\ n < k.read + Room[e] /\ n < Data[Other(e)]
+// TLA-ack@90>      /\ k.rcv > Data[Other(e)] <=> k.state \in {"close-wait", "closing", "last-ack", "time-wait", "closed"}
+// TLA-ack@90>      /\ k.una > Data[e] <=> k.state \in {"fin-wait-2", "time-wait", "closed"}
 // TLA-ack@90>      /\ Other(e) \in Sockets =>
 // TLA-ack@90>           LET o == s.sock[Other(e)]
-// TLA-ack@90>           IN /\ k.una <= o.rcv /\ k.rcv <= k.far /\ \A n \in k.held : n < o.max
-// TLA-ack@90>              /\ \A i \in 1..Len(s.way[e]) : s.way[e][i].ack >= o.una /\ s.way[e][i].ack <= Data[Other(e)]
+// TLA-ack@90>           IN /\ k.una <= o.rcv /\ Got(e, k) <= k.far /\ \A n \in k.held : n < o.max
+// TLA-ack@90>              /\ \A i \in 1..Len(s.way[e]) : s.way[e][i].ack >= o.una /\ s.way[e][i].ack <= Stream(Other(e), o)
 // TLA-ack@90> \* Numbered, Within, Near and Acknowledged are of two sockets, and a
 // TLA-ack@90> \* configuration that has one leaves them out.
 // TLA-ack@90> \*
@@ -319,34 +356,41 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90> \* numbered lower.
 // TLA-ack@90> Numbered == \A e \in Ends : s.sock[Other(e)].rcv <= Number(e, s.sock[e]) + 1
 // TLA-ack@90> \* No socket has sent an octet beyond every window that the remote told
-// TLA-ack@90> \* of.
-// TLA-ack@90> Within == \A e \in Ends : s.sock[e].max <= s.sock[Other(e)].far
+// TLA-ack@90> \* of. A FIN is no octet, and a socket sends it whatever the window.
+// TLA-ack@90> Within == \A e \in Ends : Min(s.sock[e].max, Data[e]) <= s.sock[Other(e)].far
 // TLA-ack@90> \* A socket has sent less than a unit of the remote's window beyond the
-// TLA-ack@90> \* window that it knows of. The deviation "ack-number" rests on that.
-// TLA-ack@90> Near == \A e \in Ends : LET k == s.sock[e] IN k.max < k.una + k.win + Unit[Other(e)]
+// TLA-ack@90> \* window that it knows of. The deviation "ack-number" rests on that. A
+// TLA-ack@90> \* FIN is not counted.
+// TLA-ack@90> Near == \A e \in Ends : LET k == s.sock[e] IN Min(k.max, Data[e]) < k.una + k.win + Unit[Other(e)]
 // TLA-ack@90> \* A socket has a timer for what it waits for. The retransmission timer
-// TLA-ack@90> \* runs only while octets are in flight. The timer of the probe runs only
-// TLA-ack@90> \* while the window is shut, octets are left and none is in flight. While
-// TLA-ack@90> \* no timer runs, no octet is in flight, and the socket knows of a window
-// TLA-ack@90> \* if it has octets left.
+// TLA-ack@90> \* runs only while octets or the FIN are in flight. The timer of the probe
+// TLA-ack@90> \* runs only while the window is shut, octets are left and none is in
+// TLA-ack@90> \* flight. While no timer runs, nothing is in flight, and the socket knows
+// TLA-ack@90> \* of a window if it has octets left. Only a socket in TIME-WAIT has the
+// TLA-ack@90> \* timer of that state.
 // TLA-ack@90> Timed == \A e \in Sockets :
 // TLA-ack@90>   LET k == s.sock[e]
 // TLA-ack@90>   IN /\ k.timer = "probe" => k.win = 0 /\ k.nxt = k.una /\ k.una < Data[e]
 // TLA-ack@90>      /\ k.timer \in {"rto", "fast"} => k.nxt > k.una
 // TLA-ack@90>      /\ k.timer = "idle" => k.nxt = k.una /\ (k.una < Data[e] => k.win > 0)
+// TLA-ack@90>      /\ k.timer = "close" <=> k.state = "time-wait"
 // TLA-ack@90> \* In the end, and from then on, each socket has an ACK of every octet
 // TLA-ack@90> \* that the remote told of a window for. That is every octet where the
 // TLA-ack@90> \* program of the remote reads. Where it does not, that is each octet
 // TLA-ack@90> \* before the furthest edge that the remote told of. A socket tells of
 // TLA-ack@90> \* its window in units, so that edge can be short of where the buffer
-// TLA-ack@90> \* ends, by less than a unit.
-// TLA-ack@90> Goal(e) == IF Other(e) \in Reads THEN Data[e] ELSE Min(Data[e], s.sock[Other(e)].far)
+// TLA-ack@90> \* ends, by less than a unit. A socket whose program closes its stream
+// TLA-ack@90> \* has an ACK of its FIN too, once it has one of every octet.
+// TLA-ack@90> Goal(e) ==
+// TLA-ack@90>   LET data == IF Other(e) \in Reads THEN Data[e] ELSE Min(Data[e], s.sock[Other(e)].far)
+// TLA-ack@90>   IN IF e \in Closes /\ data = Data[e] THEN Data[e] + 1 ELSE data
 // TLA-ack@90> Acknowledged == <>[](\A e \in Ends : s.sock[e].una >= Goal(e))
 // TLA-ack@90> \* Steps is what a test of real sockets asks of the model in a state,
 // TLA-ack@90> \* and "tools/tla values" has TLC write it. Each element has the constants
 // TLA-ack@90> \* of its configuration, so one file holds the elements of them all.
 // TLA-ack@90> Sizes == [data |-> Data, room |-> Room, unit |-> Unit, mss |-> Mss, haste |-> Haste,
-// TLA-ack@90>           losses |-> Losses, reads |-> Reads, sockets |-> Sockets, fault |-> Fault]
+// TLA-ack@90>           losses |-> Losses, reads |-> Reads, sockets |-> Sockets, closes |-> Closes,
+// TLA-ack@90>           early |-> Early, fault |-> Fault]
 // TLA-ack@90> \* A dispatched socket may have no cause to send. It may then send nothing.
 // TLA-ack@90> Idles(e, k) == IF Due(e, k) THEN {} ELSE {Quiet(k)}
 // TLA-ack@90> \* Of(e) has one element for each step that the socket of end e may take
@@ -355,8 +399,9 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90> \* does what a socket of the other does not. outs is each outcome that the
 // TLA-ack@90> \* model allows of the step, and a step has an element where the model
 // TLA-ack@90> \* allows one. So a timer has an element if it runs, a tick if the socket
-// TLA-ack@90> \* is in that second, and a read if the program reads and has an octet to
-// TLA-ack@90> \* read. A timer that runs has its element in each state, and so has that
+// TLA-ack@90> \* is in that second, a read if the program reads and has an octet to
+// TLA-ack@90> \* read, and a close if the program closes its stream now, as Ready says.
+// TLA-ack@90> \* A timer that runs has its element in each state, and so has that
 // TLA-ack@90> \* second. The model lets either end only where CanExpire holds, which
 // TLA-ack@90> \* Path says.
 // TLA-ack@90> \*   new       the socket when the handshake is over
@@ -364,6 +409,7 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90> \*   timer     its timer expires
 // TLA-ack@90> \*   tick      the second after its challenge ACK is over
 // TLA-ack@90> \*   read      its program reads
+// TLA-ack@90> \*   close     its program closes its stream
 // TLA-ack@90> \*   deliver   the segment g arrives, which is one of Arriving(e)
 // TLA-ack@90> Of(e) ==
 // TLA-ack@90>   LET k == s.sock[e]
@@ -373,6 +419,7 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90>      \cup Step("timer", Fires(e, k))
 // TLA-ack@90>      \cup Step("tick", Ticks(k))
 // TLA-ack@90>      \cup Step("read", Drains(e, k))
+// TLA-ack@90>      \cup (IF Ready(e, k) THEN Step("close", Shuts(k)) ELSE {})
 // TLA-ack@90>      \cup {[c |-> Sizes, act |-> "deliver", e |-> e, k |-> k, g |-> g, outs |-> Takes(e, k, g)] : g \in Arriving(e)}
 // TLA-ack@90> \* What the path may do, by what a test sees of it: how many segments are
 // TLA-ack@90> \* on their way from each end, and how many are lost.
@@ -380,13 +427,14 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90>          expires |-> CanExpire(s), loses |-> CanLose(s)]
 // TLA-ack@90> Steps == {Path} \cup UNION {Of(e) : e \in Sockets}
 //
-// The window scale rounds a window down to its unit. In this
-// configuration a unit is the whole buffer, which is four octets. So a
-// socket that has taken one octet which its program has not read tells of
-// no window, and the window of the SYN-ACK is one octet. An end has three
-// octets to send, so no buffer fills. A buffer of two octets is too
-// small: TLC then finds no fault in the variants "rewound-number",
-// "shut-number" and "probes-on".
+// The window scale rounds a window down to its unit. In this configuration
+// a unit is the whole buffer, which is four octets. So a socket that has
+// taken one octet which its program has not read tells of no window, and
+// the window of the SYN-ACK is one octet. An end has three octets to send,
+// so no buffer fills. The program of each end closes its stream when its
+// socket has an ACK of every octet, and the socket then sends a FIN. A
+// buffer of two octets is too small: TLC then finds no fault in the
+// variants "rewound-number", "shut-number" and "probes-on".
 //
 // TLA-ack.cfg> SPECIFICATION Spec
 // TLA-ack.cfg> CONSTANTS Data = [a |-> 3, b |-> 3]
@@ -397,16 +445,20 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack.cfg>   Losses = 0
 // TLA-ack.cfg>   Reads = {}
 // TLA-ack.cfg>   Sockets = {"a", "b"}
+// TLA-ack.cfg>   Closes = {"a", "b"}
+// TLA-ack.cfg>   Early = {}
 // TLA-ack.cfg>   Fault = "none"
 // TLA-ack.cfg> INVARIANTS Sound Numbered Within Near Timed
 // TLA-ack.cfg> PROPERTIES Acknowledged
 // TLA-ack.cfg> CHECK_DEADLOCK FALSE
 //
 // A timer expires while a segment is on its way, so that the probes of the
-// two ends cross:
+// two ends cross. Each program may close its stream before the remote has
+// acknowledged every octet of it, so that a probe and a FIN cross too:
 //
 // TLA-ack.cfg/crossing> Data = [a |-> 2, b |-> 2]
 // TLA-ack.cfg/crossing> Haste = 2
+// TLA-ack.cfg/crossing> Early = {"a", "b"}
 //
 // A buffer holds two units, so that a socket also tells of a window that
 // is less than its room, and not only of none:
@@ -424,26 +476,41 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack.cfg/lossy> Unit = [a |-> 1, b |-> 1]
 // TLA-ack.cfg/lossy> Losses = 2
 //
-// Each program reads, from a buffer that holds one octet:
+// Each program reads, from a buffer that holds one octet. No program
+// closes its stream:
 //
 // TLA-ack.cfg/reading> Data = [a |-> 2, b |-> 2]
 // TLA-ack.cfg/reading> Room = [a |-> 1, b |-> 1]
 // TLA-ack.cfg/reading> Unit = [a |-> 1, b |-> 1]
 // TLA-ack.cfg/reading> Reads = {"a", "b"}
+// TLA-ack.cfg/reading> Closes = {}
+//
+// The same, and the program of "a" closes its stream, so that the FIN
+// comes to a socket whose program reads:
+//
+// TLA-ack.cfg/reading-closes> Data = [a |-> 2, b |-> 2]
+// TLA-ack.cfg/reading-closes> Room = [a |-> 1, b |-> 1]
+// TLA-ack.cfg/reading-closes> Unit = [a |-> 1, b |-> 1]
+// TLA-ack.cfg/reading-closes> Reads = {"a", "b"}
+// TLA-ack.cfg/reading-closes> Closes = {"a"}
 //
 // Each program reads, from a buffer that holds two octets. A read then
 // makes room while an octet is in flight, so that a socket sends an
 // update of its window with the number of an ACK that it sent before.
-// That is no duplicate ACK:
+// That is no duplicate ACK. No program closes its stream, which keeps
+// the states few:
 //
 // TLA-ack.cfg/updates> Data = [a |-> 2, b |-> 2]
 // TLA-ack.cfg/updates> Room = [a |-> 2, b |-> 2]
 // TLA-ack.cfg/updates> Unit = [a |-> 1, b |-> 1]
 // TLA-ack.cfg/updates> Reads = {"a", "b"}
+// TLA-ack.cfg/updates> Closes = {}
 //
 // A segment can hold all that the window has room for, so one that is
 // sent again can have octets that the remote has and octets that it
-// lacks. The path may lose a segment:
+// lacks. The path may lose a segment. No program reads, and a buffer
+// holds two of the three octets of a stream, so no program closes its
+// stream:
 //
 // TLA-ack.cfg/segments> Room = [a |-> 2, b |-> 2]
 // TLA-ack.cfg/segments> Unit = [a |-> 1, b |-> 1]
@@ -453,11 +520,12 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // The path may lose two segments, so that a socket holds octets that came
 // out of order. A segment then also brings octets that the socket holds
 // already, or octets that end before those. The buffer has three octets,
-// which keeps the states few:
+// and no program closes its stream, which keeps the states few:
 //
 // TLA-ack.cfg/held> Room = [a |-> 3, b |-> 3]
 // TLA-ack.cfg/held> Unit = [a |-> 1, b |-> 1]
 // TLA-ack.cfg/held> Losses = 2
+// TLA-ack.cfg/held> Closes = {}
 //
 // The ends have units of different sizes. Each scales the window that it
 // tells of by its own unit, and reads the window that the other tells of
@@ -482,42 +550,77 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack.cfg/handshake> Haste = 2
 // TLA-ack.cfg/handshake> Losses = 1
 //
+// Each program may close its stream before the remote has acknowledged
+// every octet of it. A FIN can then go with octets, or wait while the
+// window is shut. End "a" has two octets to send, and "b" one:
+//
+// TLA-ack.cfg/early> Data = [a |-> 2, b |-> 1]
+// TLA-ack.cfg/early> Early = {"a", "b"}
+//
 // End "a" is any TCP, and the socket of "b" took the connection from it.
 // The SYN-ACK of "b" told of fewer octets than its buffer holds, and the
 // code reads that window by the unit of later segments. So the window
 // that "b" remembers ends beyond its buffer until "b" sends a segment.
 // End "a" sends octets there and beyond the window, and it takes its
-// window back:
+// window back. No program closes its stream:
 //
 // TLA-ack.cfg/any-a> Data = [a |-> 5, b |-> 0]
 // TLA-ack.cfg/any-a> Room = [a |-> 1, b |-> 4]
 // TLA-ack.cfg/any-a> Unit = [a |-> 1, b |-> 2]
 // TLA-ack.cfg/any-a> Sockets = {"b"}
+// TLA-ack.cfg/any-a> Closes = {}
 // TLA-ack.cfg/any-a> INVARIANTS Sound Timed
 // TLA-ack.cfg/any-a> PROPERTIES
+//
+// End "a" is any TCP, and sends a FIN where it likes. The socket of "b"
+// has nothing to send, and its program closes its stream at once. So the
+// socket meets each segment that "a" may send in FIN-WAIT-1 and
+// FIN-WAIT-2, and a FIN that comes beyond its window:
+//
+// TLA-ack.cfg/any-fin> Data = [a |-> 3, b |-> 0]
+// TLA-ack.cfg/any-fin> Room = [a |-> 1, b |-> 2]
+// TLA-ack.cfg/any-fin> Unit = [a |-> 1, b |-> 1]
+// TLA-ack.cfg/any-fin> Sockets = {"b"}
+// TLA-ack.cfg/any-fin> INVARIANTS Sound Timed
+// TLA-ack.cfg/any-fin> PROPERTIES
+//
+// As in "any-fin", but the buffer of "b" holds all the octets of "a". So
+// the socket takes the FIN of "a" and meets each segment in CLOSING and
+// TIME-WAIT, and a FIN at the edge of its window after a hole:
+//
+// TLA-ack.cfg/any-whole> Data = [a |-> 2, b |-> 0]
+// TLA-ack.cfg/any-whole> Room = [a |-> 1, b |-> 2]
+// TLA-ack.cfg/any-whole> Unit = [a |-> 1, b |-> 1]
+// TLA-ack.cfg/any-whole> Sockets = {"b"}
+// TLA-ack.cfg/any-whole> INVARIANTS Sound Timed
+// TLA-ack.cfg/any-whole> PROPERTIES
 //
 // End "b" is any TCP, and has units of two octets. When it takes its
 // window back by one octet, the socket of "a" numbers a segment that has
 // no data from max, and when by two, from nxt. End "b" also sends an
 // octet with an ACK that is new, with one that is older than una, and
 // with one that is older than una by more than the widest window that
-// it told of:
+// it told of. The program of "a" closes its stream when its octets are
+// acknowledged, and "b" sends no FIN:
 //
 // TLA-ack.cfg/any-b> Data = [a |-> 2, b |-> 1]
 // TLA-ack.cfg/any-b> Room = [a |-> 2, b |-> 2]
 // TLA-ack.cfg/any-b> Unit = [a |-> 1, b |-> 2]
 // TLA-ack.cfg/any-b> Sockets = {"a"}
+// TLA-ack.cfg/any-b> Closes = {"a"}
 // TLA-ack.cfg/any-b> INVARIANTS Sound Timed
 // TLA-ack.cfg/any-b> PROPERTIES
 //
 // Each of these variants is the copy without a deviation, or without a
-// part of one, and the model finds the fault in each. A retransmission
-// timeout moves back the number of an ACK that has no data, and the path
-// may lose a segment
+// part of one, and the model finds the fault in each. No program closes
+// its stream in the first six, which keeps their states few. A
+// retransmission timeout moves back the number of an ACK that has no data,
+// and the path may lose a segment
 // (`flights_whose_acks_are_lost_both_ways_are_acknowledged`):
 //
 // TLA-ack.cfg/rewound-number!Acknowledged> Unit = [a |-> 1, b |-> 1]
 // TLA-ack.cfg/rewound-number!Acknowledged> Losses = 1
+// TLA-ack.cfg/rewound-number!Acknowledged> Closes = {}
 // TLA-ack.cfg/rewound-number!Acknowledged> Fault = "rewound number"
 //
 // A socket that waits to probe numbers such an ACK from the octet of its
@@ -527,6 +630,7 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // (`bytes_past_a_window_that_its_unit_shut_are_acknowledged`):
 //
 // TLA-ack.cfg/shut-number!Acknowledged> Losses = 1
+// TLA-ack.cfg/shut-number!Acknowledged> Closes = {}
 // TLA-ack.cfg/shut-number!Acknowledged> Fault = "shut number"
 //
 // An ACK is not processed if it is numbered from the right edge of the
@@ -536,6 +640,7 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack.cfg/strict-edge!Acknowledged> Room = [a |-> 2, b |-> 2]
 // TLA-ack.cfg/strict-edge!Acknowledged> Unit = [a |-> 1, b |-> 1]
 // TLA-ack.cfg/strict-edge!Acknowledged> Losses = 2
+// TLA-ack.cfg/strict-edge!Acknowledged> Closes = {}
 // TLA-ack.cfg/strict-edge!Acknowledged> Fault = "strict edge"
 //
 // An ACK that is numbered one below the window is not processed
@@ -543,6 +648,7 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 //
 // TLA-ack.cfg/deaf-below!Acknowledged> Data = [a |-> 2, b |-> 2]
 // TLA-ack.cfg/deaf-below!Acknowledged> Haste = 2
+// TLA-ack.cfg/deaf-below!Acknowledged> Closes = {}
 // TLA-ack.cfg/deaf-below!Acknowledged> Fault = "deaf below"
 //
 // A fast retransmission sends octets for the first time
@@ -552,13 +658,38 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack.cfg/sends-anew!Within> Unit = [a |-> 1, b |-> 1]
 // TLA-ack.cfg/sends-anew!Within> Mss = 3
 // TLA-ack.cfg/sends-anew!Within> Losses = 1
+// TLA-ack.cfg/sends-anew!Within> Closes = {}
 // TLA-ack.cfg/sends-anew!Within> Fault = "sends anew"
 //
 // The timer of the probe runs on when the last octet is acknowledged. The
 // model found this too
 // (`an_end_whose_last_byte_probed_a_shut_window_hears_its_peer`):
 //
+// TLA-ack.cfg/probes-on!Timed> Closes = {}
 // TLA-ack.cfg/probes-on!Timed> Fault = "probes on"
+//
+// A fast retransmission sends nothing while the FIN is alone in flight,
+// and no timer runs then (`test_fast_retransmit_fin_alone`):
+//
+// TLA-ack.cfg/lone-fin!Timed> Fault = "lone fin"
+//
+// A socket takes the FIN of a segment that it cut at the edge of the
+// window. End "a" is any TCP, as in "any-fin"
+// (`test_fin_of_segment_cut_at_window_edge_is_ignored`):
+//
+// TLA-ack.cfg/cut-fin!Sound> Data = [a |-> 3, b |-> 0]
+// TLA-ack.cfg/cut-fin!Sound> Room = [a |-> 1, b |-> 2]
+// TLA-ack.cfg/cut-fin!Sound> Unit = [a |-> 1, b |-> 1]
+// TLA-ack.cfg/cut-fin!Sound> Sockets = {"b"}
+// TLA-ack.cfg/cut-fin!Sound> Fault = "cut fin"
+//
+// A window probe of the last octet has the FIN too. Each program may close
+// its stream early, as in "early"
+// (`test_zero_window_probes_of_the_last_octet_cross`):
+//
+// TLA-ack.cfg/fin-on-probe!Numbered> Data = [a |-> 2, b |-> 1]
+// TLA-ack.cfg/fin-on-probe!Numbered> Early = {"a", "b"}
+// TLA-ack.cfg/fin-on-probe!Numbered> Fault = "fin on probe"
 //
 // The variants above are small, so that a laptop checks them in a few
 // minutes, and each is there for one thing that the configuration lacks.
@@ -566,7 +697,8 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // between one and a half and four million states in each. More haste,
 // more losses and longer segments take no step away: a timer may still
 // wait, the path may still lose nothing, and a segment may still be
-// short.
+// short. No program closes its stream in a large variant, since a FIN
+// makes the states several times as many.
 //
 // A unit is the whole buffer, as in the configuration. A timer expires
 // while a segment is on its way, the path may lose a segment, and a
@@ -575,6 +707,7 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack.large/coarse> Mss = 3
 // TLA-ack.large/coarse> Haste = 2
 // TLA-ack.large/coarse> Losses = 1
+// TLA-ack.large/coarse> Closes = {}
 //
 // The same, and a window has no scale:
 //
@@ -582,6 +715,7 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack.large/fine> Mss = 3
 // TLA-ack.large/fine> Haste = 2
 // TLA-ack.large/fine> Losses = 1
+// TLA-ack.large/fine> Closes = {}
 //
 // The same, and a buffer holds two units:
 //
@@ -589,6 +723,7 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack.large/halves> Mss = 3
 // TLA-ack.large/halves> Haste = 2
 // TLA-ack.large/halves> Losses = 1
+// TLA-ack.large/halves> Closes = {}
 //
 // Each end has four octets to send, and a buffer of one unit that holds
 // them. A segment can hold them all, and the path may lose a segment. A
@@ -597,6 +732,7 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack.large/four> Data = [a |-> 4, b |-> 4]
 // TLA-ack.large/four> Mss = 4
 // TLA-ack.large/four> Losses = 1
+// TLA-ack.large/four> Closes = {}
 //
 // One program reads, from a buffer that holds less than the remote has to
 // send, so the window of that end opens again and the other stays shut. A
@@ -611,6 +747,7 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack.large/a-reads> Haste = 2
 // TLA-ack.large/a-reads> Losses = 1
 // TLA-ack.large/a-reads> Reads = {"a"}
+// TLA-ack.large/a-reads> Closes = {}
 //
 // TLA-ack.large/b-reads> Room = [a |-> 2, b |-> 2]
 // TLA-ack.large/b-reads> Unit = [a |-> 2, b |-> 2]
@@ -618,6 +755,7 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack.large/b-reads> Haste = 2
 // TLA-ack.large/b-reads> Losses = 1
 // TLA-ack.large/b-reads> Reads = {"b"}
+// TLA-ack.large/b-reads> Closes = {}
 //
 // Each program reads, from such a buffer. The path loses nothing, and a
 // timer expires only while no segment is on its way:
@@ -626,6 +764,7 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack.large/both-read> Unit = [a |-> 2, b |-> 2]
 // TLA-ack.large/both-read> Mss = 2
 // TLA-ack.large/both-read> Reads = {"a", "b"}
+// TLA-ack.large/both-read> Closes = {}
 //
 // Each program reads, from a buffer that holds one octet. A timer expires
 // while a segment is on its way, and the path may lose a segment:
@@ -635,6 +774,7 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack.large/one-octet> Haste = 2
 // TLA-ack.large/one-octet> Losses = 1
 // TLA-ack.large/one-octet> Reads = {"a", "b"}
+// TLA-ack.large/one-octet> Closes = {}
 
 /// The stream to the peer, as carry sees it.
 #[derive(Clone, Copy, Debug, PartialEq)]
