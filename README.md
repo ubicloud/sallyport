@@ -238,12 +238,13 @@ octet which the peer told of a window for is acknowledged in the end,
 and the FIN of a stream that the program closes: with a window that its
 scale rounds, with window probes that cross, with losses, with data that
 comes out of order, and with a segment that brings again what the peer
-has. The model found four of the faults that the next section lists,
-which the deviations `ack-number`, `probe-timer` and `probe-fin` mend,
-`ack-number` two of them. A variant of it that has a fault is the copy
-without one deviation, or without a part of one, and TLC finds the fault
-in each. The deviations are those three, `ack-below-window`,
-`fast-retransmit`, `fin-retransmit` and `receive-window`.
+has, with a FIN or without. The model found four of the faults that the
+next section lists, which the deviations `ack-number`, `probe-timer` and
+`probe-fin` mend, `ack-number` two of them. A variant of it that has a
+fault is the copy without one deviation, or without a part of one, and
+TLC finds the fault in each. The deviations are those three,
+`ack-below-window`, `fast-retransmit`, `fin-retransmit` and
+`receive-window`.
 
 The lines of `ack` that say what a socket does are in the copy, beside
 the functions of smoltcp that they describe. A test of two stacks or of

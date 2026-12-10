@@ -527,6 +527,20 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack.cfg/segments> Mss = 3
 // TLA-ack.cfg/segments> Losses = 1
 //
+// As in "segments", but end "a" has two octets, which fill the buffer of
+// "b", and its program may close its stream before they are
+// acknowledged. So its FIN can go with them, at the right edge of the
+// window, in a segment that is sent again, and "a" then numbers its ACKs
+// one beyond that edge. End "b" has nothing to send, and its program
+// closes its stream, so that each socket can come to TIME-WAIT:
+//
+// TLA-ack.cfg/segments-closes> Data = [a |-> 2, b |-> 0]
+// TLA-ack.cfg/segments-closes> Room = [a |-> 2, b |-> 2]
+// TLA-ack.cfg/segments-closes> Unit = [a |-> 1, b |-> 1]
+// TLA-ack.cfg/segments-closes> Mss = 3
+// TLA-ack.cfg/segments-closes> Losses = 1
+// TLA-ack.cfg/segments-closes> Early = {"a"}
+//
 // The path may lose two segments, so that a socket holds octets that came
 // out of order. A segment then also brings octets that the socket holds
 // already, or octets that end before those. The buffer has three octets,
@@ -661,7 +675,8 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack.cfg/deaf-below!Acknowledged> Closes = {}
 // TLA-ack.cfg/deaf-below!Acknowledged> Fault = "deaf below"
 //
-// A fast retransmission sends octets for the first time
+// A fast retransmission sends octets for the first time. The sizes are
+// those of "segments"
 // (`a_fast_retransmission_has_no_bytes_that_were_not_sent`):
 //
 // TLA-ack.cfg/sends-anew!Within> Room = [a |-> 2, b |-> 2]
