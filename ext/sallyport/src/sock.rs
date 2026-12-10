@@ -313,13 +313,23 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90> Next == \E e \in Sockets : Dispatch(e) \/ Timer(e) \/ Tick(e) \/ Deliver(e) \/ Read(e) \/ Close(e)
 // TLA-ack@90> \* A socket that has cause to send is dispatched, the path delivers what
 // TLA-ack@90> \* it carries, and a program that reads does read, as one that closes does
-// TLA-ack@90> \* close. A timer that could expire again and again does expire, though
-// TLA-ack@90> \* the path is busy in between, and so does the second after a challenge
-// TLA-ack@90> \* ACK.
-// TLA-ack@90> Spec == Init /\ [][Next]_s
-// TLA-ack@90>         /\ \A e \in Sockets : /\ WF_s(Due(e, s.sock[e]) /\ Dispatch(e)) /\ SF_s(Timer(e))
-// TLA-ack@90>                               /\ WF_s(Deliver(e)) /\ WF_s(Read(e)) /\ SF_s(Tick(e))
-// TLA-ack@90>                               /\ WF_s(Close(e))
+// TLA-ack@90> \* close. Either the path lets no timer expire from some time on, or a
+// TLA-ack@90> \* timer that could expire again and again does expire, though the path is
+// TLA-ack@90> \* busy in between, and no socket stays in the second after a challenge
+// TLA-ack@90> \* ACK from some time on.
+// TLA-ack@90> \*
+// TLA-ack@90> \* That last part asks what SF_s(Tick(e)) asks of each socket: Tick can
+// TLA-ack@90> \* end that second each time that the path lets a timer expire, and no
+// TLA-ack@90> \* other step ends it. TLC divides the fairness into the ways in which it
+// TLA-ack@90> \* can hold, and goes over the states once for each. Here there are five:
+// TLA-ack@90> \* the path lets no timer expire from some time on, or each SF_s(Timer(e))
+// TLA-ack@90> \* holds in one of its two ways. Written as SF_s(Timer(e)) and
+// TLA-ack@90> \* SF_s(Tick(e)) for each socket, the fairness has sixteen.
+// TLA-ack@90> Spec == /\ Init /\ [][Next]_s
+// TLA-ack@90>         /\ \A e \in Sockets : /\ WF_s(Due(e, s.sock[e]) /\ Dispatch(e)) /\ WF_s(Deliver(e))
+// TLA-ack@90>                               /\ WF_s(Read(e)) /\ WF_s(Close(e))
+// TLA-ack@90>         /\ \/ <>[]~CanExpire(s)
+// TLA-ack@90>            \/ \A e \in Sockets : SF_s(Timer(e)) /\ []<>~s.sock[e].hush
 // TLA-ack@90>
 // TLA-ack@90> \* The numbers of a socket are in order, and it has sent nothing beyond
 // TLA-ack@90> \* its stream. The window that it was told of is no wider than widest. A

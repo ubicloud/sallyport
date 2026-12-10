@@ -186,7 +186,7 @@ socket.
 | `sudo env "PATH=$PATH" ruby -Ilib -Itest test/test_kernel.rb` | The tests against the TCP of the Linux kernel, behind wireguard-go in a network namespace. | `rake fixtures`, root |
 | `rake vpp`, then `sudo env "PATH=$PATH" ruby -Ilib -Itest test/test_vpp.rb` | The tests against VPP, which the task fetches as packages for Ubuntu 24.04. | root, ethtool |
 | `rake tla` | TLC on the TLA+ models. The task fetches TLC. | Java |
-| `rake tla:large` | TLC on the large variants of the models, which takes about half an hour on thirty cores. | Java |
+| `rake tla:large` | TLC on the large variants of the models, which takes about a quarter of an hour on thirty cores. | Java |
 | `rake conform` | The code that moves the bytes of a connection, in every state that TLC reaches of the model of it. Then the sockets of the copy of smoltcp, which may do only what TLC says that the model `ack` allows. | Java, Cargo |
 | `rake vendored` | The tests that smoltcp and boringtun have of their own, on the copies in `ext/sallyport/vendor`. First `rake deviations` checks that each change of a copy is of a deviation that has a class, and that the copies are laid out as rustfmt lays them out. | Cargo, the whole history |
 
@@ -352,10 +352,10 @@ The configurations that `rake tla` checks are small, so that a laptop
 checks them in a few minutes. `conn` and `ack` also have large variants,
 in lines that begin `TLA-conn.large/` or `TLA-ack.large/`. Those of `ack`
 have together what its small variants have one at a time.
-`rake tla:large` checks them, which takes TLC about half an hour on
-thirty cores, and more than an hour on four. For a configuration of
-your own, run `rake tla:extract` and give TLC one beside the modules in
-`tmp/tla`. `TLC_OPTS` and `JAVA_OPTS` pass options to TLC and to Java,
+`rake tla:large` checks them, which takes TLC about a quarter of an
+hour on thirty cores, and more than an hour on four. For a configuration
+of your own, run `rake tla:extract` and give TLC one beside the modules
+in `tmp/tla`. `TLC_OPTS` and `JAVA_OPTS` pass options to TLC and to Java,
 and `TLA_JOBS` is how many runs of TLC are made at once.
 
 ## What the other implementations showed
