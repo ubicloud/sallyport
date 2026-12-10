@@ -79,9 +79,11 @@
 //! A sequence number of the model counts the octets of a stream from 0,
 //! and then the FIN. The model has no clock. A timer expires, and the
 //! second after a challenge ACK ends, when the path says that a timer may
-//! expire. The model has no end of TIME-WAIT, so the timer of that state
-//! never expires. The second part has no path: the file has a `timer` step
-//! wherever a timer runs, and the timer of a made socket expires for each.
+//! expire. The socket of an end in `c.keeps` has a keep-alive, which its
+//! timer sends where the socket waits for nothing else. The model has no
+//! end of TIME-WAIT, so the timer of that state never expires. The second
+//! part has no path: the file has a `timer` step wherever a timer runs,
+//! and the timer of a made socket expires for each.
 
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -470,6 +472,16 @@ fn has_socket(c: &Value, e: usize) -> bool {
     !c.names().contains("sockets") || c.set("sockets").contains(&Value::str(ENDS[e]))
 }
 
+/// Whether the socket of the end `e` asks a quiet remote to answer, as
+/// `set_keep_alive` has it do.
+fn keeps_alive(c: &Value, e: usize) -> bool {
+    c.names().contains("keeps") && c.set("keeps").contains(&Value::str(ENDS[e]))
+}
+
+/// A socket of an end that keeps alive asks its remote to answer after it
+/// has sent nothing for this long, as a socket of the library does.
+const KEEP_ALIVE: Duration = Duration::from_secs(75);
+
 /// The model names each state that a socket can be in, as this table does.
 const STATES: [(&str, State); 8] = [
     ("established", State::Established),
@@ -715,6 +727,7 @@ impl<'a> World<'a> {
         let mut s = Socket::new(rx_buffer, tx_buffer);
         s.set_ack_delay(None);
         s.set_nagle_enabled(false);
+        s.keep_alive = keeps_alive(c, e).then_some(KEEP_ALIVE);
         s.state = match k.has("state") {
             true => state_named(k.text("state")),
             false => State::Established,
@@ -758,10 +771,10 @@ impl<'a> World<'a> {
             assert_eq!(s.rx_buffer.write_unallocated(at, &[octet(1 - e, *held)]), 1);
             s.assembler.add(at, 1).unwrap();
         }
-        // The last segment that was no probe acknowledged the octets before
-        // `ack`, and told of a window that ends at `told`. A socket that owes
-        // an ACK has taken octets since. The model does not say how many, and
-        // the code asks only whether it has.
+        // The last segment that was neither a probe nor a keep-alive
+        // acknowledged the octets before `ack`, and told of a window that ends
+        // at `told`. A socket that owes an ACK has taken octets since. The
+        // model does not say how many, and the code asks only whether it has.
         let told = k.int("told");
         let unit = size(c, "unit", e);
         let ack = if k.bool("owes") {
@@ -775,7 +788,9 @@ impl<'a> World<'a> {
         s.remote_adv_edge = edge.then(|| other + k.int("far") as usize);
         let wait = s.rtte.retransmission_timeout();
         s.timer = match k.text("timer") {
-            "idle" => Timer::new(),
+            "idle" => Timer::Idle {
+                keep_alive_at: s.keep_alive.map(|wait| now + wait),
+            },
             "rto" => Timer::Retransmit {
                 expires_at: now + wait,
             },
@@ -849,6 +864,7 @@ impl<'a> World<'a> {
             let mut s = Socket::new(rx_buffer, tx_buffer);
             s.set_ack_delay(None);
             s.set_nagle_enabled(false);
+            s.set_keep_alive(keeps_alive(c, e).then_some(KEEP_ALIVE));
             s
         });
         let can = |e: usize| {
@@ -952,12 +968,17 @@ impl<'a> World<'a> {
         when
     }
 
-    /// When the timer of a socket expires, if one runs.
+    /// When the timer of a socket expires, if one runs. A socket that has
+    /// no remote does nothing when it is dispatched, so its timer counts as
+    /// none: the keep-alive leaves one running in a socket that has closed.
     fn expiry(&self, e: usize) -> Option<Instant> {
-        match self.at(e).socket.timer {
+        let socket = &self.at(e).socket;
+        socket.tuple?;
+        match socket.timer {
             Timer::Retransmit { expires_at } | Timer::ZeroWindowProbe { expires_at, .. } => {
                 Some(expires_at)
             }
+            Timer::Idle { keep_alive_at } => keep_alive_at,
             _ => None,
         }
     }
@@ -1307,10 +1328,15 @@ impl<'a> World<'a> {
     /// socket of an end sent, and those that it has taken and holds, must be
     /// the octets of the stream.
     fn octets(&mut self, e: usize, sent: Option<&Segment>) -> Result<(), String> {
+        // The octet of a keep-alive is before every octet that is not
+        // acknowledged, and RFC 1122 lets it be any octet.
         if let Some(sent) = sent {
             let seq = Self::number(e, sent.seq_number);
+            let una = Self::number(e, self.at(e).socket.local_seq_no);
             for (at, data) in sent.payload.iter().enumerate() {
-                Self::same(e, "sent", e, seq + at as i64, *data)?;
+                if seq + at as i64 >= una {
+                    Self::same(e, "sent", e, seq + at as i64, *data)?;
+                }
             }
         }
         let read = Self::unread(e, &self.at(e).socket);
