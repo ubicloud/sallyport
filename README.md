@@ -238,12 +238,14 @@ octet which the peer told of a window for is acknowledged in the end,
 and the FIN of a stream that the program closes: with a window that its
 scale rounds, with window probes that cross, with losses, with data that
 comes out of order, and with a segment that brings again what the peer
-has, with a FIN or without. The model found four of the faults that the
-next section lists, which the deviations `ack-number`, `probe-timer` and
-`probe-fin` mend, `ack-number` two of them. A variant of it that has a
-fault is the copy without one deviation, or without a part of one, and
-TLC finds the fault in each. The deviations are those three,
-`ack-below-window`, `fast-retransmit`, `fin-retransmit` and
+has, with a FIN or without. It checks too that the connection of each
+socket ends where both programs close their streams, and that it ends
+only from CLOSING, LAST-ACK or TIME-WAIT. The model found four of the
+faults that the next section lists, which the deviations `ack-number`,
+`probe-timer` and `probe-fin` mend, `ack-number` two of them. A variant
+of it that has a fault is the copy without one deviation, or without a
+part of one, and TLC finds the fault in each. The deviations are those
+three, `ack-below-window`, `fast-retransmit`, `fin-retransmit` and
 `receive-window`.
 
 The lines of `ack` that say what a socket does are in the copy, beside
@@ -254,17 +256,21 @@ took it. Each end has all its octets from the start, and the ends can
 differ in the size of their buffers and of the unit of their windows.
 The program of an end can close its stream, as soon as it likes or when
 its octets are acknowledged, and its socket then sends a FIN. A socket
-can have a keep-alive. The model has no reset, no timeout and no end of
-TIME-WAIT. Its path can lose a segment, and carry a segment past an
-older one. An end can also be any TCP in place of a socket. Such an end
-sends any segment at any time: it stands for a remote that breaks the
-rules of TCP, and for a path that delays, repeats or reorders segments
-without limit. Five variants have such an end, and TLC checks of them
-only what holds of one socket. The numbers of the model are small: at
-the most five octets each way, a buffer of four octets, two lost
-segments, and one segment carried past an older one. One variant has
-sizes that a socket of the library can have, and one end has the buffer
-of the library, so that a test can begin with a handshake.
+can have a keep-alive. The connection of a socket ends when the remote
+acknowledges its FIN in LAST-ACK, when its timer of TIME-WAIT expires,
+or when it takes a reset. The interface answers a segment for a
+connection that has ended with a reset. The model has no timeout, and no
+program aborts its connection. Its path can lose a segment, and carry a
+segment past an older one. An end can also be any TCP in place of a
+socket. Such an end sends any segment at any time: it stands for a
+remote that breaks the rules of TCP, and for a path that delays, repeats
+or reorders segments without limit. Five variants have such an end, and
+TLC checks of them only what holds of one socket. The numbers of the
+model are small: at the most five octets each way, a buffer of four
+octets, two lost segments, and one segment carried past an older one.
+One variant has sizes that a socket of the library can have, and one end
+has the buffer of the library, so that a test can begin with a
+handshake.
 
 The code is held to `conn` as the kernel is held to `pair`. `carry` is
 the function that moves the bytes of an open connection and decides how
@@ -285,10 +291,11 @@ The copy of smoltcp is held to `ack` by a test of its own, which
 socket, in each state that it reaches of the small configurations that
 have no fault. A timer has its step wherever it runs, and so has the
 second after a challenge ACK, though the model lets either end only
-while few segments are on their way. The test has two parts. The first
-joins two sockets of the copy by a path. Where the ends have sizes that
-a socket of the copy can have, the sockets begin with a handshake on
-that path, and must then be the new sockets of the model. From each
+while few segments are on their way. The timer of TIME-WAIT has its step
+only where the socket has nothing to send. The test has two parts. The
+first joins two sockets of the copy by a path. Where the ends have sizes
+that a socket of the copy can have, the sockets begin with a handshake
+on that path, and must then be the new sockets of the model. From each
 state that it brings them to, it tries each event that the model has
 there: a socket is dispatched, a timer expires, the second after a
 challenge ACK ends, a segment arrives or is lost, a program reads, or a
@@ -556,7 +563,11 @@ copy in this repository mends a fault where a deviation is named, and
   (`data_after_the_end_of_a_stream_is_not_read`).
 - When TIME-WAIT is over, the socket is cleared, and with it the bytes
   that the program has not yet read
-  (`what_ruby_has_not_read_outlasts_time_wait`).
+  (`what_ruby_has_not_read_outlasts_time_wait`). TIME-WAIT lasts ten
+  seconds, where RFC 9293 has four minutes (section 3.6.1). A peer that
+  did not have the last ACK sends its FIN again, and after those ten
+  seconds it is answered with a reset. The model `ack` has TIME-WAIT end
+  so.
 - In LAST-ACK the socket answers an ACK that acknowledges nothing new
   with a challenge ACK, and does not take the window that the ACK carries.
   So it learns that a window which had shut is open again only from its
