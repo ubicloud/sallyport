@@ -1789,18 +1789,20 @@ impl<'a> Socket<'a> {
     // TLA-ack> Start(k, g) == IF g.fin /\ g.seq < k.rcv /\ g.seq + g.len = k.rcv THEN k.rcv ELSE g.seq
     // TLA-ack> \* Inside is the test of RFC 9293 for a segment in the window, which judges
     // TLA-ack> \* a segment by its data. A FIN is not counted, so a FIN alone is tested as
-    // TLA-ack> \* an ACK is. An ACK is also in the window at its right edge, which
-    // TLA-ack> \* "ack-number" adds. The fault is the test without that.
+    // TLA-ack> \* an ACK is. An ACK is also in the window at its right edge, and one
+    // TLA-ack> \* beyond it, which is the number after a FIN at the edge. "ack-number"
+    // TLA-ack> \* adds both. The fault is the test without the first.
     // TLA-ack> Inside(e, k, g) ==
     // TLA-ack>   LET end == Edge(e, k)
     // TLA-ack>       from == Start(k, g)
     // TLA-ack>       size == g.seq + g.len - from
     // TLA-ack>       edge == from = end /\ ~g.fin /\ Fault # "strict edge"
+    // TLA-ack>       past == from = end + 1 /\ ~g.fin
     // TLA-ack>   IN IF size > 0
     // TLA-ack>      THEN end > k.rcv /\ (\/ from >= k.rcv /\ from < end
     // TLA-ack>                           \/ from + size > k.rcv /\ from + size <= end)
-    // TLA-ack>      ELSE IF end = k.rcv THEN from = k.rcv
-    // TLA-ack>      ELSE from >= k.rcv /\ (from < end \/ edge)
+    // TLA-ack>      ELSE IF end = k.rcv THEN from = k.rcv \/ past
+    // TLA-ack>      ELSE from >= k.rcv /\ (from < end \/ edge \/ past)
     // TLA-ack> \* An ACK that is numbered one below the window is processed if it
     // TLA-ack> \* acknowledges something new, in a state where the socket waits for an
     // TLA-ack> \* ACK and the remote may probe. That is the deviation "ack-below-window",
@@ -2129,7 +2131,11 @@ impl<'a> Socket<'a> {
                         false
                     }
                     (true, true) => {
-                        if window_start == segment_start {
+                        // When a remote has sent its FIN at the edge of the window,
+                        // it numbers its ACKs one beyond the edge.
+                        if window_start == segment_start
+                            || (segment_start == window_end + 1 && repr.is_empty())
+                        {
                             true
                         } else {
                             net_debug!(
@@ -2147,10 +2153,13 @@ impl<'a> Socket<'a> {
                         // that has filled the window numbers its ACKs from the edge,
                         // which is the highest sequence number that it sent. While an
                         // octet of what it sent is missing, the window is not empty, and
-                        // the edge is not inside it.
+                        // the edge is not inside it. A remote that sent its FIN at the
+                        // edge, after such data, numbers its ACKs one beyond the edge.
                         if window_start <= segment_start
                             && (segment_start < window_end
-                                || (segment_start == window_end && repr.is_empty()))
+                                || ((segment_start == window_end
+                                    || segment_start == window_end + 1)
+                                    && repr.is_empty()))
                         {
                             true
                         } else {
@@ -2186,8 +2195,10 @@ impl<'a> Socket<'a> {
                     let overlap_start = window_start.max(segment_start);
                     let overlap_end = window_end.min(segment_end);
 
-                    // the checks done above imply this.
-                    debug_assert!(overlap_start <= overlap_end);
+                    // the checks done above imply this, but for an ACK one beyond
+                    // the edge, which has nothing in the window.
+                    debug_assert!(overlap_start <= overlap_end || segment_start == window_end + 1);
+                    let overlap_end = overlap_end.max(overlap_start);
 
                     self.local_rx_last_seq = Some(repr.seq_number);
 
@@ -6666,12 +6677,12 @@ mod test {
             })
         );
         assert_eq!(s.state, State::Established);
-        // So is an ACK that is numbered beyond the edge.
+        // So is an ACK that is numbered two beyond the edge.
         send!(
             s,
             time 2000,
             TcpRepr {
-                seq_number: REMOTE_SEQ + 1 + 64 + 1,
+                seq_number: REMOTE_SEQ + 1 + 64 + 2,
                 ack_number: Some(LOCAL_SEQ + 1 + 6),
                 ..SEND_TEMPL
             },
@@ -6682,6 +6693,93 @@ mod test {
             })
         );
         assert_eq!(s.tx_buffer.len(), 6);
+        // One beyond the edge is the number after a FIN at the edge, and an ACK
+        // that is numbered there is processed.
+        send!(
+            s,
+            time 3000,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 64 + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.tx_buffer.len(), 0);
+        // An RST or a FIN that is numbered there is still outside the window.
+        send!(
+            s,
+            time 4000,
+            TcpRepr {
+                control: TcpControl::Rst,
+                seq_number: REMOTE_SEQ + 1 + 64 + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::Established);
+        send!(
+            s,
+            time 4000,
+            TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1 + 64 + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 6,
+                ack_number: Some(REMOTE_SEQ + 1),
+                ..RECV_TEMPL
+            })
+        );
+        assert_eq!(s.state, State::Established);
+    }
+
+    #[test]
+    fn test_established_ack_beyond_shut_window() {
+        // The remote fills the window, and its FIN at the edge is lost. So the
+        // window is shut, and the remote numbers its ACKs one beyond the edge.
+        // Such an ACK is processed.
+        let mut s = socket_established_with_buffer_sizes(64, 6);
+        s.set_ack_delay(None);
+        s.send_slice(b"abc").unwrap();
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                window_len: 6,
+                payload: &b"abc"[..],
+                ..RECV_TEMPL
+            }]
+        );
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"uvwxyz"[..],
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 3,
+                ack_number: Some(REMOTE_SEQ + 1 + 6),
+                window_len: 0,
+                ..RECV_TEMPL
+            }]
+        );
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 6 + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 3),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.tx_buffer.len(), 0);
     }
 
     // =========================================================================================//
@@ -10925,6 +11023,42 @@ mod test {
             s.close();
         }
         talk(&mut a, &mut b, Instant::from_secs(5), true);
+        assert_eq!(a.state, State::TimeWait);
+        assert_eq!(b.state, State::TimeWait);
+    }
+
+    #[test]
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn test_fins_at_the_edge_of_each_window_after_a_loss() {
+        // Each of two sockets has room for two octets, sends "x" and "y", and
+        // closes. A segment has one octet. Each takes the "x" of the other, and
+        // the segments of "y" and the FIN are lost. Each FIN is at the edge of
+        // the window of the other. When its timer runs out, each sends "x"
+        // again, and no more, since its congestion window is then one segment.
+        // The other has "x", and answers with an ACK, which is numbered after
+        // the FIN, one beyond the edge.
+        let mut a = socket_established_with_buffer_sizes(64, 2);
+        let mut b = socket_established_with_buffer_sizes(64, 2);
+        for s in [&mut a, &mut b] {
+            s.set_congestion_control(CongestionControl::Cubic);
+            s.congestion_controller.inner_mut().set_mss(1);
+            s.remote_mss = 1;
+            s.remote_win_len = 2;
+            s.set_nagle_enabled(false);
+            s.set_ack_delay(None);
+            s.send_slice(b"xy").unwrap();
+            s.close();
+        }
+        let at = Instant::from_millis(0);
+        let x_of_a = Crossed::sent(&mut a, at, false).unwrap();
+        let x_of_b = Crossed::sent(&mut b, at, false).unwrap();
+        assert!(x_of_a.to(&mut b, at, false).is_none());
+        assert!(x_of_b.to(&mut a, at, false).is_none());
+        for s in [&mut a, &mut b] {
+            let lost = Crossed::sent(s, at, false).unwrap();
+            assert_eq!(lost.repr.control, TcpControl::Fin);
+        }
+        talk(&mut a, &mut b, Instant::from_secs(5), false);
         assert_eq!(a.state, State::TimeWait);
         assert_eq!(b.state, State::TimeWait);
     }
