@@ -253,18 +253,18 @@ handshake is over, with one end that made the connection and one that
 took it. Each end has all its octets from the start, and the ends can
 differ in the size of their buffers and of the unit of their windows.
 The program of an end can close its stream, as soon as it likes or when
-its octets are acknowledged, and its socket then sends a FIN. The model
-has no reset, no keep-alive, no timeout and no end of TIME-WAIT. Its
-path can lose a segment, and carry a segment past an older one. An end
-can also be any TCP in place of a socket. Such an end sends any segment
-at any time: it stands for a remote that breaks the rules of TCP, and
-for a path that delays, repeats or reorders segments without limit. Five
-variants have such an end, and TLC checks of them only what holds of one
-socket. The numbers of the model are small: at the most five octets each
-way, a buffer of four octets, two lost segments, and one segment carried
-past an older one. One variant has sizes that a socket of the
-library can have, and one end has the buffer of the library, so that a
-test can begin with a handshake.
+its octets are acknowledged, and its socket then sends a FIN. A socket
+can have a keep-alive. The model has no reset, no timeout and no end of
+TIME-WAIT. Its path can lose a segment, and carry a segment past an
+older one. An end can also be any TCP in place of a socket. Such an end
+sends any segment at any time: it stands for a remote that breaks the
+rules of TCP, and for a path that delays, repeats or reorders segments
+without limit. Five variants have such an end, and TLC checks of them
+only what holds of one socket. The numbers of the model are small: at
+the most five octets each way, a buffer of four octets, two lost
+segments, and one segment carried past an older one. One variant has
+sizes that a socket of the library can have, and one end has the buffer
+of the library, so that a test can begin with a handshake.
 
 The code is held to `conn` as the kernel is held to `pair`. `carry` is
 the function that moves the bytes of an open connection and decides how

@@ -2993,6 +2993,19 @@ impl<'a> Socket<'a> {
     // TLA-ack>            len == Min(1, Less(Data[e], k.nxt))
     // TLA-ack>            fin == Fin(k) /\ k.nxt + len = Data[e] /\ Fault = "fin on probe"
     // TLA-ack>        IN {Says(after, Segment(e, k, k.nxt, len, fin))}
+    // TLA-ack> \* The timer of the keep-alive expires (should_keep_alive). It runs where
+    // TLA-ack> \* the socket has a remote and no other timer runs. Dispatch then sends
+    // TLA-ack> \* what it has cause to send, if that has data or a FIN. Any other segment
+    // TLA-ack> \* is a keep-alive, which takes the place of an ACK or a window update. It
+    // TLA-ack> \* has one octet, numbered one below nxt, which the remote has taken
+    // TLA-ack> \* already, so the remote answers it. The socket remembers the edge of the
+    // TLA-ack> \* window that it tells of, as for a probe, and nothing else of what it
+    // TLA-ack> \* sent: it still owes the ACK or the update.
+    // TLA-ack> KeepsAlive(e, k) ==
+    // TLA-ack>   IF e \notin Keeps \/ k.timer # "idle" \/ k.state = "closed" THEN {}
+    // TLA-ack>   ELSE LET full == {o \in Dispatches(e, k) : o.out[1].len > 0 \/ o.out[1].fin}
+    // TLA-ack>            after == [k EXCEPT !.far = Max(@, k.rcv + Tells(e, k))]
+    // TLA-ack>        IN IF full # {} THEN full ELSE {Says(after, Segment(e, k, k.nxt - 1, 1, FALSE))}
     pub(crate) fn dispatch<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<(), E>
     where
         F: FnOnce(&mut Context, PacketMeta, (IpRepr, TcpRepr)) -> Result<(), E>,
