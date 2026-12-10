@@ -74,13 +74,16 @@ jobs:
   # connection, and the sockets of the copy of smoltcp.
   # TLC takes about a quarter of an hour over the large variants of the
   # models on thirty cores, so they have a runner of their own, and
-  # twice that time before the job is stopped.
+  # twice that time before the job is stopped. Holding the code to the
+  # models takes as long on eight cores, so it has a runner of its own
+  # too.
   models:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {runner: ubicloud-standard-8-ubuntu-2404, tasks: "tla conform"}
+          - {runner: ubicloud-standard-8-ubuntu-2404, tasks: "tla"}
+          - {runner: ubicloud-standard-8-ubuntu-2404, tasks: "conform"}
           - {runner: ubicloud-standard-30-ubuntu-2404, tasks: "tla:large"}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
