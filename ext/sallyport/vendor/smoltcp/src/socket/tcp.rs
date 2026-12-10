@@ -1229,6 +1229,10 @@ impl<'a> Socket<'a> {
         }
     }
 
+    // TLA-ack> \* abort. The program aborts the connection, and the socket comes to
+    // TLA-ack> \* CLOSED. It keeps its remote and the rest of its state until it has
+    // TLA-ack> \* sent its reset.
+    // TLA-ack> Aborted(k) == IF k = Gone \/ k.state = "closed" THEN {} ELSE {Quiet([k EXCEPT !.state = "closed"])}
     /// Aborts the connection, if any.
     ///
     /// This function instantly closes the socket. One reset packet will be sent to the remote
@@ -1779,16 +1783,17 @@ impl<'a> Socket<'a> {
 
     // TLA-ack> \* process: what a socket does with a segment g of the remote.
     // TLA-ack> \*
-    // TLA-ack> \* A socket whose connection has ended takes no segment (accepts). The
-    // TLA-ack> \* interface answers one that is no reset with a reset, numbered where
-    // TLA-ack> \* the ACK of the segment is (rst_reply). A socket takes a reset in the
-    // TLA-ack> \* window, and its connection ends. It drops any other reset. Any other
-    // TLA-ack> \* segment it first tests by its ACK number. It sends a challenge ACK for
-    // TLA-ack> \* one that is older than una by more than widest, and for one that is
-    // TLA-ack> \* beyond its stream. It ignores any other ACK that is older than una, and
-    // TLA-ack> \* processes the rest of the segment, which is the deviation "old-ack". An
-    // TLA-ack> \* ACK of a remote that is a socket is older than una only once the path
-    // TLA-ack> \* has carried a segment past an older one, as Sound says.
+    // TLA-ack> \* A socket whose connection has ended takes no segment (accepts), nor
+    // TLA-ack> \* does one in CLOSED. The interface answers one that is no reset with a
+    // TLA-ack> \* reset, numbered where the ACK of the segment is (rst_reply). A socket
+    // TLA-ack> \* takes a reset in the window, and its connection ends. It drops any
+    // TLA-ack> \* other reset. Any other segment it first tests by its ACK number. It
+    // TLA-ack> \* sends a challenge ACK for one that is older than una by more than
+    // TLA-ack> \* widest, and for one that is beyond its stream. It ignores any other
+    // TLA-ack> \* ACK that is older than una, and processes the rest of the segment,
+    // TLA-ack> \* which is the deviation "old-ack". An ACK of a remote that is a socket is
+    // TLA-ack> \* older than una only once the path has carried a segment past an older
+    // TLA-ack> \* one, as Sound says.
     // TLA-ack> \*
     // TLA-ack> \* The window ends at the edge that told gives, or at far if that is
     // TLA-ack> \* further, and no further than the buffer does. That is the deviation
@@ -1913,7 +1918,7 @@ impl<'a> Socket<'a> {
     // TLA-ack> \* h, the socket after the segment. TLC then computes h once for each value
     // TLA-ack> \* of fast.
     // TLA-ack> Takes(e, k, g) ==
-    // TLA-ack>   IF k = Gone THEN IF g.rst THEN {Quiet(k)} ELSE {Says(k, Reset(g.ack))}
+    // TLA-ack>   IF k = Gone \/ k.state = "closed" THEN IF g.rst THEN {Quiet(k)} ELSE {Says(k, Reset(g.ack))}
     // TLA-ack>   ELSE IF g.rst THEN {Quiet(IF Struck(e, k, g) THEN Gone ELSE k)}
     // TLA-ack>   ELSE IF g.ack + k.widest < k.una \/ g.ack > Stream(e, k) THEN Challenges(e, k)
     // TLA-ack>   ELSE IF ~Inside(e, k, g) /\ ~Below(k, g)
@@ -2777,6 +2782,13 @@ impl<'a> Socket<'a> {
         }
     }
 
+    // TLA-ack> \* timed_out. The socket has heard nothing from the remote for as long as
+    // TLA-ack> \* its timeout, and comes to CLOSED as it is dispatched. In CLOSED a
+    // TLA-ack> \* socket sends a reset at its next dispatch, whatever else it has cause
+    // TLA-ack> \* to send, and then forgets its remote: the connection ends. The reset is
+    // TLA-ack> \* numbered as an ACK is.
+    // TLA-ack> Resets(e, k) == {Says(Gone, [Segment(e, k, k.nxt, 0, FALSE) EXCEPT !.rst = TRUE])}
+    // TLA-ack> TimesOut(e, k) == IF e \in Timeouts /\ k # Gone THEN Resets(e, k) ELSE {}
     fn timed_out(&self, timestamp: Instant) -> bool {
         match (self.remote_last_ts, self.timeout) {
             (Some(remote_last_ts), Some(timeout)) => timestamp >= remote_last_ts + timeout,
@@ -2946,11 +2958,12 @@ impl<'a> Socket<'a> {
     // TLA-ack> \* octets are left. It sets no timer otherwise, until it sends data.
     // TLA-ack> Rest(e, k) == IF k.win = 0 /\ k.una < Data[e] THEN "probe" ELSE "idle"
     // TLA-ack> \* The socket has cause to send now: a fast retransmission, an ACK that it
-    // TLA-ack> \* owes, a window to tell of, data while none is in flight, or its FIN. A
-    // TLA-ack> \* socket whose connection has ended has no remote, and sends nothing.
+    // TLA-ack> \* owes, a window to tell of, data while none is in flight, its FIN, or
+    // TLA-ack> \* its reset in CLOSED. A socket whose connection has ended has no
+    // TLA-ack> \* remote, and sends nothing.
     // TLA-ack> Due(e, k) ==
     // TLA-ack>   /\ k # Gone
-    // TLA-ack>   /\ \/ k.timer = "fast" \/ k.owes \/ Update(e, k)
+    // TLA-ack>   /\ \/ k.state = "closed" \/ k.timer = "fast" \/ k.owes \/ Update(e, k)
     // TLA-ack>      \/ (k.nxt = k.una /\ Most(e, k) > 0) \/ Fins(e, k)
     // TLA-ack> \* The socket sends a segment that is no probe. It has the FIN if its data
     // TLA-ack> \* ends where the stream does. Data or a FIN starts the retransmission
@@ -2972,9 +2985,10 @@ impl<'a> Socket<'a> {
     // TLA-ack> \* is the deviation "fin-retransmit". The fault "lone fin" is a socket
     // TLA-ack> \* without it: the socket sends nothing then, unless it has another cause
     // TLA-ack> \* to send, and no timer runs. Any other dispatch sends from nxt, or sends
-    // TLA-ack> \* an ACK alone.
+    // TLA-ack> \* an ACK alone, or a reset in CLOSED.
     // TLA-ack> Dispatches(e, k) ==
     // TLA-ack>   IF k = Gone THEN {}
+    // TLA-ack>   ELSE IF k.state = "closed" THEN Resets(e, k)
     // TLA-ack>   ELSE IF k.timer = "fast"
     // TLA-ack>   THEN LET top == IF Fault = "sends anew" THEN Data[e] ELSE Min(k.max, Data[e])
     // TLA-ack>            t == [k EXCEPT !.timer = Rest(e, k)]
@@ -2984,20 +2998,23 @@ impl<'a> Socket<'a> {
     // TLA-ack>   ELSE {Sent(e, k, k.nxt, len) : len \in {n \in Lens(e, k) : Due(e, k) \/ n > 0}}
     // TLA-ack> \* The retransmission timer expires. The socket sends again from the first
     // TLA-ack> \* octet that is not acknowledged, as a socket does that has no octet in
-    // TLA-ack> \* flight.
+    // TLA-ack> \* flight. In CLOSED it sends its reset, which has no data and so is
+    // TLA-ack> \* numbered as empty_segment_seq says.
     // TLA-ack> Expires(e, k) ==
     // TLA-ack>   IF k.timer # "rto" THEN {}
     // TLA-ack>   ELSE LET t == [k EXCEPT !.nxt = k.una, !.timer = Rest(e, k)]
-    // TLA-ack>        IN IF Due(e, t) THEN {Sent(e, t, t.nxt, n) : n \in Lens(e, t)} ELSE {Quiet(t)}
+    // TLA-ack>        IN IF k.state = "closed" THEN Resets(e, t)
+    // TLA-ack>           ELSE IF Due(e, t) THEN {Sent(e, t, t.nxt, n) : n \in Lens(e, t)} ELSE {Quiet(t)}
     // TLA-ack> \* The timer of the probe expires. The probe has one octet, which the
     // TLA-ack> \* socket does not count as sent. It tells of a window as every segment
     // TLA-ack> \* does, and the socket remembers that edge too. A probe has no octet
     // TLA-ack> \* when none is left, which only the fault "probes on" brings about. A
     // TLA-ack> \* probe has no FIN, which is the deviation "probe-fin". The fault "fin on
     // TLA-ack> \* probe" is a socket without it, whose probe of the last octet has the
-    // TLA-ack> \* FIN too.
+    // TLA-ack> \* FIN too. In CLOSED the socket sends its reset in place of a probe.
     // TLA-ack> Probes(e, k) ==
     // TLA-ack>   IF k.timer # "probe" THEN {}
+    // TLA-ack>   ELSE IF k.state = "closed" THEN Resets(e, k)
     // TLA-ack>   ELSE LET after == [k EXCEPT !.far = Max(@, k.rcv + Tells(e, k))]
     // TLA-ack>            len == Min(1, Less(Data[e], k.nxt))
     // TLA-ack>            fin == Fin(k) /\ k.nxt + len = Data[e] /\ Fault = "fin on probe"
@@ -3009,9 +3026,11 @@ impl<'a> Socket<'a> {
     // TLA-ack> \* has one octet, numbered one below nxt, which the remote has taken
     // TLA-ack> \* already, so the remote answers it. The socket remembers the edge of the
     // TLA-ack> \* window that it tells of, as for a probe, and nothing else of what it
-    // TLA-ack> \* sent: it still owes the ACK or the update.
+    // TLA-ack> \* sent: it still owes the ACK or the update. In CLOSED the socket sends
+    // TLA-ack> \* its reset in place of a keep-alive.
     // TLA-ack> KeepsAlive(e, k) ==
     // TLA-ack>   IF e \notin Keeps \/ k = Gone \/ k.timer # "idle" THEN {}
+    // TLA-ack>   ELSE IF k.state = "closed" THEN Resets(e, k)
     // TLA-ack>   ELSE LET full == {o \in Dispatches(e, k) : o.out[1].len > 0 \/ o.out[1].fin}
     // TLA-ack>            after == [k EXCEPT !.far = Max(@, k.rcv + Tells(e, k))]
     // TLA-ack>        IN IF full # {} THEN full ELSE {Says(after, Segment(e, k, k.nxt - 1, 1, FALSE))}
@@ -3019,8 +3038,11 @@ impl<'a> Socket<'a> {
     // TLA-ack> \* (reset). Dispatch first sends what the socket has cause to send. The
     // TLA-ack> \* timer takes ten seconds, and the remote may not have the last ACK by
     // TLA-ack> \* then. It then sends its FIN again, and the interface answers that with
-    // TLA-ack> \* a reset.
-    // TLA-ack> Lapses(e, k) == IF k.timer = "close" /\ ~Due(e, k) THEN {Quiet(Gone)} ELSE {}
+    // TLA-ack> \* a reset. In CLOSED the socket sends its reset first.
+    // TLA-ack> Lapses(e, k) ==
+    // TLA-ack>   IF k.timer # "close" THEN {}
+    // TLA-ack>   ELSE IF k.state = "closed" THEN Resets(e, k)
+    // TLA-ack>   ELSE IF Due(e, k) THEN {} ELSE {Quiet(Gone)}
     pub(crate) fn dispatch<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<(), E>
     where
         F: FnOnce(&mut Context, PacketMeta, (IpRepr, TcpRepr)) -> Result<(), E>,

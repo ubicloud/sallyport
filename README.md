@@ -239,14 +239,15 @@ and the FIN of a stream that the program closes: with a window that its
 scale rounds, with window probes that cross, with losses, with data that
 comes out of order, and with a segment that brings again what the peer
 has, with a FIN or without. It checks too that the connection of each
-socket ends where both programs close their streams, and that it ends
-only from CLOSING, LAST-ACK or TIME-WAIT. The model found four of the
-faults that the next section lists, which the deviations `ack-number`,
-`probe-timer` and `probe-fin` mend, `ack-number` two of them. A variant
-of it that has a fault is the copy without one deviation, or without a
-part of one, and TLC finds the fault in each. The deviations are those
-three, `ack-below-window`, `fast-retransmit`, `fin-retransmit` and
-`receive-window`.
+socket ends where both programs close their streams, and, where no
+program aborts it, only from CLOSING, LAST-ACK or TIME-WAIT. A socket
+that has a timeout ends its connection once the remote has ended its
+own. The model found four of the faults that the next section lists,
+which the deviations `ack-number`, `probe-timer` and `probe-fin` mend,
+`ack-number` two of them. A variant of it that has a fault is the copy
+without one deviation, or without a part of one, and TLC finds the fault
+in each. The deviations are those three, `ack-below-window`,
+`fast-retransmit`, `fin-retransmit` and `receive-window`.
 
 The lines of `ack` that say what a socket does are in the copy, beside
 the functions of smoltcp that they describe. A test of two stacks or of
@@ -255,22 +256,26 @@ handshake is over, with one end that made the connection and one that
 took it. Each end has all its octets from the start, and the ends can
 differ in the size of their buffers and of the unit of their windows.
 The program of an end can close its stream, as soon as it likes or when
-its octets are acknowledged, and its socket then sends a FIN. A socket
-can have a keep-alive. The connection of a socket ends when the remote
-acknowledges its FIN in LAST-ACK, when its timer of TIME-WAIT expires,
-or when it takes a reset. The interface answers a segment for a
-connection that has ended with a reset. The model has no timeout, and no
-program aborts its connection. Its path can lose a segment, and carry a
-segment past an older one. An end can also be any TCP in place of a
-socket. Such an end sends any segment at any time: it stands for a
-remote that breaks the rules of TCP, and for a path that delays, repeats
-or reorders segments without limit. Five variants have such an end, and
-TLC checks of them only what holds of one socket. The numbers of the
-model are small: at the most five octets each way, a buffer of four
-octets, two lost segments, and one segment carried past an older one.
-One variant has sizes that a socket of the library can have, and one end
-has the buffer of the library, so that a test can begin with a
-handshake.
+its octets are acknowledged, and its socket then sends a FIN. The
+program can also abort the connection, and its socket then sends a
+reset. A socket can have a keep-alive and a timeout. The connection of a
+socket ends when the remote acknowledges its FIN in LAST-ACK, when its
+timer of TIME-WAIT expires, when it takes a reset, or when it sends one.
+The interface answers a segment for a connection that has ended with a
+reset. The timeout of the model expires only once the remote has gone
+and nothing from it is on its way. That of the code also resets a
+connection that is only quiet, but the model takes a timeout to be
+longer than a remote is quiet while its connection lasts. Its path can
+lose a segment, and carry a segment past an older one. An end can also
+be any TCP in place of a socket. Such an end sends any segment at any
+time: it stands for a remote that breaks the rules of TCP, and for a
+path that delays, repeats or reorders segments without limit. Five
+variants have such an end, and TLC checks of them only what holds of one
+socket. The numbers of the model are small: at the most five octets each
+way, a buffer of four octets, two lost segments, and one segment carried
+past an older one. One variant has sizes that a socket of the library
+can have, and one end has the buffer of the library, so that a test can
+begin with a handshake.
 
 The code is held to `conn` as the kernel is held to `pair`. `carry` is
 the function that moves the bytes of an open connection and decides how
@@ -286,32 +291,33 @@ change that makes `carry` do otherwise than the model says fails that
 test. The test holds `shake` to the model in the same way, which is the
 function that decides what has become of a handshake.
 
-The copy of smoltcp is held to `ack` by a test of its own, which
-`rake conform` runs too. TLC writes each step that the model allows a
-socket, in each state that it reaches of the small configurations that
-have no fault. A timer has its step wherever it runs, and so has the
-second after a challenge ACK, though the model lets either end only
-while few segments are on their way. The timer of TIME-WAIT has its step
-only where the socket has nothing to send. The test has two parts. The
-first joins two sockets of the copy by a path. Where the ends have sizes
-that a socket of the copy can have, the sockets begin with a handshake
-on that path, and must then be the new sockets of the model. From each
+The copy of smoltcp is held to `ack` by a test of its own, which `rake
+conform` runs too. TLC writes each step that the model allows a socket,
+in each state that it reaches of the small configurations that have no
+fault. A timer has its step wherever it runs, and so has the second
+after a challenge ACK, though the model lets either end only while few
+segments are on their way. The timer of TIME-WAIT has its step only
+where the socket has nothing to send. The test has two parts. The first
+joins two sockets of the copy by a path. Where the ends have sizes that
+a socket of the copy can have, the sockets begin with a handshake on
+that path, and must then be the new sockets of the model. From each
 state that it brings them to, it tries each event that the model has
 there: a socket is dispatched, a timer expires, the second after a
-challenge ACK ends, a segment arrives or is lost, a program reads, or a
-program closes its stream. Where the path may carry a segment past an
-older one, each segment on its way may arrive. An end that is any TCP has no socket in the
-test. In each state it sends each segment that the model allows it. The
-second part makes a socket for each step that TLC wrote, in the state of
-that step, and has the event of the step happen to it. Where the model
-has a step for the socket afterwards, the test then dispatches it once
-more. That shows what the event left in a field that the model does not
-name. In both parts the segment that the socket sends, and the socket
-afterwards, must be an outcome that TLC wrote for the step. The test has
-two rules of its own. The model has the numbers of the octets and not
-the octets, so the octets that a socket sends, takes, holds and gives to
-a program must be those of the stream. The model has no clock, so no
-timer of a socket may be due after an event. A change that makes a
+challenge ACK ends, a segment arrives or is lost, a program reads, a
+program closes its stream or aborts the connection, or a timeout
+expires. Where the path may carry a segment past an older one, each
+segment on its way may arrive. An end that is any TCP has no socket in
+the test. In each state it sends each segment that the model allows it.
+The second part makes a socket for each step that TLC wrote, in the
+state of that step, and has the event of the step happen to it. Where
+the model has a step for the socket afterwards, the test then dispatches
+it once more. That shows what the event left in a field that the model
+does not name. In both parts the segment that the socket sends, and the
+socket afterwards, must be an outcome that TLC wrote for the step. The
+test has two rules of its own. The model has the numbers of the octets
+and not the octets, so the octets that a socket sends, takes, holds and
+gives to a program must be those of the stream. The model has no clock,
+so no timer of a socket may be due after an event. A change that makes a
 socket do what the model does not allow in one of those states fails the
 test.
 
