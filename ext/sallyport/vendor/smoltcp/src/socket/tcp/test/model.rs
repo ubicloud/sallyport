@@ -52,13 +52,20 @@
 //!   segment. Where the file has them, `swapped` is the count of segments
 //!   that the path carried past an older one, and `swaps` says that it may
 //!   carry one more. Any segment on its way may then arrive, and otherwise
-//!   only the oldest.
-//! - `dispatch`, `timer`, `tick`, `read` and `close` have `e`, `k` and
-//!   `outs`. An element of `outs` is the socket afterwards and the segments
-//!   that it sent. A tick is the end of the second in which a socket sends
-//!   no other challenge ACK. A read is the program of an end in `c.reads`,
-//!   which reads all that the socket has for it. A close is the program of
-//!   an end that closes its stream.
+//!   only the oldest. Where the file has `silent`, the ends whose timeout
+//!   may expire, the path has `gone` too, the ends whose connection has
+//!   ended.
+//! - `dispatch`, `timer`, `tick`, `read`, `close`, `abort` and `timeout`
+//!   have `e`, `k` and `outs`. An element of `outs` is the socket
+//!   afterwards and the segments that it sent. A tick is the end of the
+//!   second in which a socket sends no other challenge ACK. A read is the
+//!   program of an end in `c.reads`, which reads all that the socket has
+//!   for it. A close is the program of an end that closes its stream. An
+//!   abort is the program of an end in `c.aborts`, which aborts the
+//!   connection. A timeout is that of the socket of an end in
+//!   `c.timeouts`. It expires where the path says that a timer may expire
+//!   and that the end is silent, and the clock of the socket then goes on
+//!   to the end of the timeout.
 //! - `deliver` has `e`, `k`, `g`, the segment that arrives, and `outs`.
 //!
 //! A step that has no `e` is of either end. The test makes the socket of
@@ -342,6 +349,9 @@ struct Steps {
     /// and it has no remote. The interface then answers a segment for it
     /// with a reset.
     gone: bool,
+    /// This is true where the path says which ends are gone, and at which
+    /// end a timeout may expire.
+    silent: bool,
     /// The segments of each `deliver` step, by the fields that find the
     /// step but `g`.
     arriving: HashMap<Value, Vec<Value>>,
@@ -358,6 +368,7 @@ impl Steps {
             ends: false,
             swapped: false,
             gone: false,
+            silent: false,
             arriving: HashMap::new(),
         };
         for (at, line) in file.lines().enumerate() {
@@ -388,11 +399,15 @@ impl Steps {
                     (when, allows)
                 }
                 "path" => {
-                    steps.swapped |= step.names().contains("swapped");
-                    match steps.swapped {
-                        true => step.part(&["expires", "loses", "swaps"]),
-                        false => step.part(&["expires", "loses"]),
-                    }
+                    let names = step.names();
+                    steps.swapped |= names.contains("swapped");
+                    steps.silent |= names.contains("silent");
+                    let allows = ["expires", "loses", "swaps", "silent"];
+                    let allows: Vec<&str> = allows
+                        .into_iter()
+                        .filter(|name| names.contains(*name))
+                        .collect();
+                    step.part(&allows)
                 }
                 _ => {
                     steps.ends |= step.names().contains("e");
@@ -497,6 +512,17 @@ fn keeps_alive(c: &Value, e: usize) -> bool {
 /// has sent nothing for this long, as a socket of the library does.
 const KEEP_ALIVE: Duration = Duration::from_secs(75);
 
+/// Whether the socket of the end `e` has a timeout.
+fn times_out(c: &Value, e: usize) -> bool {
+    c.names().contains("timeouts") && c.set("timeouts").contains(&Value::str(ENDS[e]))
+}
+
+/// A socket that has a timeout ends its connection when it has heard
+/// nothing from the remote for this long. That is far longer than the
+/// timers that the test has expire, one after another, before the remote
+/// answers.
+const TIMEOUT: Duration = Duration::from_secs(3600);
+
 /// The model names each state that a socket can be in, as this table does.
 const STATES: [(&str, State); 8] = [
     ("established", State::Established),
@@ -523,15 +549,6 @@ fn name_of(state: State) -> &'static str {
     found
         .unwrap_or_else(|| panic!("the model has no state {state}"))
         .0
-}
-
-/// The answer says whether a socket in the state has taken the FIN of the
-/// other end.
-fn fin_taken(state: State) -> bool {
-    matches!(
-        state,
-        State::CloseWait | State::Closing | State::LastAck | State::TimeWait | State::Closed
-    )
 }
 
 /// The function gives the value of the octet that the stream of the end
@@ -589,6 +606,8 @@ enum Kind {
     Tick,
     Read,
     Close,
+    Abort,
+    Timeout,
 }
 
 impl Kind {
@@ -601,6 +620,8 @@ impl Kind {
             Kind::Tick => "tick",
             Kind::Read => "read",
             Kind::Close => "close",
+            Kind::Abort => "abort",
+            Kind::Timeout => "timeout",
         }
     }
 }
@@ -744,13 +765,15 @@ impl<'a> World<'a> {
         s.set_ack_delay(None);
         s.set_nagle_enabled(false);
         s.keep_alive = keeps_alive(c, e).then_some(KEEP_ALIVE);
+        s.timeout = times_out(c, e).then_some(TIMEOUT);
         s.state = match k.has("state") {
             true => state_named(k.text("state")),
             false => State::Established,
         };
-        // A socket that has closed has no remote.
-        s.tuple = (s.state != State::Closed).then_some(TUPLE);
-        s.rx_fin_received = fin_taken(s.state);
+        // A socket that was aborted keeps its remote until it has sent its
+        // reset. It has taken the FIN of the remote if it has a number for it.
+        s.tuple = Some(TUPLE);
+        s.rx_fin_received = k.int("rcv") > size(c, "data", 1 - e);
         let fin = i64::from(s.rx_fin_received);
         s.local_seq_no = own + k.int("una") as usize;
         s.remote_last_seq = own + k.int("nxt") as usize;
@@ -881,6 +904,7 @@ impl<'a> World<'a> {
             s.set_ack_delay(None);
             s.set_nagle_enabled(false);
             s.set_keep_alive(keeps_alive(c, e).then_some(KEEP_ALIVE));
+            s.set_timeout(times_out(c, e).then_some(TIMEOUT));
             s
         });
         let can = |e: usize| {
@@ -1145,12 +1169,21 @@ impl<'a> World<'a> {
         if self.steps.swapped {
             when.push(("swapped", Value::Int(self.swapped)));
         }
+        let gone = (0..2).filter(|&e| {
+            self.ends[e]
+                .as_ref()
+                .is_some_and(|end| end.socket.tuple.is_none())
+        });
+        let gone = Value::Set(gone.map(|e| Value::str(ENDS[e])).collect());
+        if self.steps.silent {
+            when.push(("gone", gone.clone()));
+        }
         let path = self
             .steps
             .find(self.c, "path", &when)
             .ok_or_else(|| {
                 format!(
-                    "the model has no path that carries {way}, has lost {} and has carried {} past an older one",
+                    "the model has no path that carries {way}, has lost {}, has carried {} past an older one and has the ends {gone} gone",
                     self.lost, self.swapped
                 )
             })?;
@@ -1171,6 +1204,12 @@ impl<'a> World<'a> {
             // The oldest segment on the path may arrive, and any other while
             // the path may carry more past an older one.
             let swaps = self.steps.swapped && path.bool("swaps");
+            // The model lets a timeout expire where the path says, and the
+            // file says which socket has one.
+            let timeout = self.steps.silent
+                && path.bool("expires")
+                && path.set("silent").contains(&Value::str(ENDS[e]))
+                && self.steps.find(self.c, "timeout", &self.when(e)).is_some();
             let arriving: Vec<(usize, Option<&'a Value>)> = match &self.ends[1 - e] {
                 Some(_) if swaps => (0..self.way[1 - e].len()).map(|at| (at, None)).collect(),
                 Some(_) if self.way[1 - e].is_empty() => Vec::new(),
@@ -1206,6 +1245,9 @@ impl<'a> World<'a> {
                         events.push(event(Kind::Timer, lose, None, cap, false));
                     }
                 }
+                if timeout {
+                    events.push(event(Kind::Timeout, lose, None, None, false));
+                }
                 for &(at, g) in &arriving {
                     events.push(Event {
                         at,
@@ -1232,6 +1274,10 @@ impl<'a> World<'a> {
             // file does.
             if self.steps.find(self.c, "close", &self.when(e)).is_some() {
                 events.push(event(Kind::Close, false, None, None, false));
+            }
+            // Nor when a program aborts the connection.
+            if self.steps.find(self.c, "abort", &self.when(e)).is_some() {
+                events.push(event(Kind::Abort, false, None, None, false));
             }
         }
         Ok(events)
@@ -1512,6 +1558,21 @@ impl<'a> World<'a> {
                 self.at_mut(e).socket.close();
                 (None, None)
             }
+            Kind::Abort => {
+                self.at_mut(e).socket.abort();
+                (None, None)
+            }
+            Kind::Timeout => {
+                // The clock goes to the time when the socket has heard
+                // nothing from the remote for as long as its timeout, as for
+                // a timer.
+                let End { socket, now } = self.at_mut(e);
+                let heard = socket.remote_last_ts.expect("a time of the remote");
+                let at = (heard + socket.timeout.expect("a timeout")).max(*now);
+                socket.challenge_ack_timer += at - *now;
+                *now = at;
+                (self.dispatch(cx, e), None)
+            }
         })
     }
 
@@ -1596,6 +1657,8 @@ fn each(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
             "read" => Kind::Read,
             "deliver" => Kind::Deliver,
             "close" => Kind::Close,
+            "abort" => Kind::Abort,
+            "timeout" => Kind::Timeout,
             "new" | "path" => continue,
             act => panic!("the test has no event for the step {act}"),
         };
