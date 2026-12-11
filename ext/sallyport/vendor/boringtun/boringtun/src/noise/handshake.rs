@@ -86,6 +86,20 @@ pub(crate) fn b2s_mac_24(key: &[u8], data1: &[u8]) -> [u8; 24] {
     hmac.finalize_fixed().into()
 }
 
+/// Checks that a Diffie-Hellman exchange produced a contributory shared secret
+///
+/// X25519 against the identity point or a small order point results in an all-zero
+/// shared secret, which must not be used in the key schedule (RFC 7748, section 6.1)
+fn check_shared_secret(
+    shared: x25519::SharedSecret,
+) -> Result<x25519::SharedSecret, WireGuardError> {
+    if shared.was_contributory() {
+        Ok(shared)
+    } else {
+        Err(WireGuardError::InvalidPublicKey)
+    }
+}
+
 #[inline]
 /// This wrapper involves an extra copy and MAY BE SLOWER
 fn aead_chacha20_seal(ciphertext: &mut [u8], key: &[u8], counter: u64, data: &[u8], aad: &[u8]) {
@@ -345,7 +359,8 @@ pub fn parse_handshake_anon(
         &[0x01],
     );
     // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
-    let ephemeral_shared = static_private.diffie_hellman(&peer_ephemeral_public);
+    let ephemeral_shared =
+        check_shared_secret(static_private.diffie_hellman(&peer_ephemeral_public))?;
     let temp = b2s_hmac(&chaining_key, &ephemeral_shared.to_bytes());
     // initiator.chaining_key = HMAC(temp, 0x1)
     chaining_key = b2s_hmac(&temp, &[0x01]);
@@ -501,10 +516,11 @@ impl Handshake {
             &[0x01],
         );
         // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
-        let ephemeral_shared = self
-            .params
-            .static_private
-            .diffie_hellman(&peer_ephemeral_public);
+        let ephemeral_shared = check_shared_secret(
+            self.params
+                .static_private
+                .diffie_hellman(&peer_ephemeral_public),
+        )?;
         let temp = b2s_hmac(&chaining_key, &ephemeral_shared.to_bytes());
         // initiator.chaining_key = HMAC(temp, 0x1)
         chaining_key = b2s_hmac(&temp, &[0x01]);
@@ -585,21 +601,21 @@ impl Handshake {
         // responder.chaining_key = HMAC(temp, 0x1)
         let mut chaining_key = b2s_hmac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.ephemeral_public))
-        let ephemeral_shared = state
-            .ephemeral_private
-            .diffie_hellman(&unencrypted_ephemeral);
+        let ephemeral_shared = check_shared_secret(
+            state
+                .ephemeral_private
+                .diffie_hellman(&unencrypted_ephemeral),
+        )?;
         let temp = b2s_hmac(&chaining_key, &ephemeral_shared.to_bytes());
         // responder.chaining_key = HMAC(temp, 0x1)
         chaining_key = b2s_hmac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.static_public))
-        let temp = b2s_hmac(
-            &chaining_key,
-            &self
-                .params
+        let static_shared = check_shared_secret(
+            self.params
                 .static_private
-                .diffie_hellman(&unencrypted_ephemeral)
-                .to_bytes(),
-        );
+                .diffie_hellman(&unencrypted_ephemeral),
+        )?;
+        let temp = b2s_hmac(&chaining_key, &static_shared.to_bytes());
         // responder.chaining_key = HMAC(temp, 0x1)
         chaining_key = b2s_hmac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, preshared_key)
@@ -1062,13 +1078,12 @@ mod tests {
         }
     }
 
-    // This is a fault. An initiator whose ephemeral key is of small order has its
-    // exchange with our static key give zeros, and the handshake goes on with them. So
-    // does our response, whose exchange with that key gives zeros too. The keys of the
-    // session can then be worked out later from the static key of the initiator, with
-    // the preshared key if there is one.
+    // An initiator whose ephemeral key is of small order has its exchange with our static
+    // key give zeros. Were the handshake to go on with them, the keys of the session could
+    // be worked out later from the static key of the initiator, with the preshared key if
+    // there is one.
     #[test]
-    fn handshake_initiation_takes_non_contributory_peer_ephemeral_key() {
+    fn handshake_initiation_rejects_non_contributory_peer_ephemeral_key() {
         let responder_private = x25519::StaticSecret::random_from_rng(OsRng);
         let responder_public = x25519::PublicKey::from(&responder_private);
         let peer_private = x25519::StaticSecret::random_from_rng(OsRng);
@@ -1079,9 +1094,14 @@ mod tests {
                 initiation_from_point(&responder_public, &peer_private, &point);
             let initiation = || handshake_init(&point, &encrypted_static, &encrypted_timestamp);
 
-            let half = parse_handshake_anon(&responder_private, &responder_public, &initiation())
-                .expect("parse_handshake_anon takes the initiation");
-            assert_eq!(&half.peer_static_public, peer_public.as_bytes());
+            // A peer that is not configured yet must be rejected
+            match parse_handshake_anon(&responder_private, &responder_public, &initiation()) {
+                Err(WireGuardError::InvalidPublicKey) => (),
+                other => panic!(
+                    "parse_handshake_anon expected InvalidPublicKey, got {:?}",
+                    other.map(|half| half.peer_static_public)
+                ),
+            }
 
             let mut handshake = Handshake::new(
                 responder_private.clone(),
@@ -1091,21 +1111,23 @@ mod tests {
                 None,
             );
             let mut response = [0u8; super::super::HANDSHAKE_RESP_SZ];
-            assert!(
-                handshake
-                    .receive_handshake_initialization(initiation(), &mut response)
-                    .is_ok(),
-                "receive_handshake_initialization answers the initiation with a session"
-            );
+            // A configured peer must be rejected as well
+            match handshake.receive_handshake_initialization(initiation(), &mut response) {
+                Err(WireGuardError::InvalidPublicKey) => (),
+                other => panic!(
+                    "receive_handshake_initialization expected InvalidPublicKey, got {:?}",
+                    other.map(|_| ())
+                ),
+            }
         }
     }
 
-    // This is a fault. A responder whose ephemeral key is of small order has both
-    // exchanges with it give zeros, and the handshake goes on with them. The keys of the
-    // session can then be worked out later from the static key of the responder, with
-    // the preshared key if there is one.
+    // A responder whose ephemeral key is of small order has both exchanges with it give
+    // zeros. Were the handshake to go on with them, the keys of the session could be
+    // worked out later from the static key of the responder, with the preshared key if
+    // there is one.
     #[test]
-    fn handshake_response_takes_non_contributory_peer_ephemeral_key() {
+    fn handshake_response_rejects_non_contributory_peer_ephemeral_key() {
         let static_private = x25519::StaticSecret::random_from_rng(OsRng);
         let static_public = x25519::PublicKey::from(&static_private);
         let peer_private = x25519::StaticSecret::random_from_rng(OsRng);
@@ -1126,10 +1148,13 @@ mod tests {
                 unencrypted_ephemeral: &point,
                 encrypted_nothing: &encrypted_nothing,
             };
-            assert!(
-                handshake.receive_handshake_response(response).is_ok(),
-                "receive_handshake_response makes a session"
-            );
+            match handshake.receive_handshake_response(response) {
+                Err(WireGuardError::InvalidPublicKey) => (),
+                other => panic!(
+                    "receive_handshake_response expected InvalidPublicKey, got {:?}",
+                    other.map(|_| ())
+                ),
+            }
         }
     }
 }
