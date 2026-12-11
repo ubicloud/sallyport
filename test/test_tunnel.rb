@@ -137,6 +137,33 @@ class TestTunnel < Minitest::Test
     assert_operator b.peers.first.handshake_age, :<, 10
   end
 
+  # Says whether a UDP socket can be bound to the loopback address of
+  # IPv6. A tunnel's UDP socket is an IPv6 one only where the system has
+  # IPv6, and the test of a peer there needs the address.
+  def ipv6_loopback?
+    socket = UDPSocket.new(Socket::AF_INET6)
+    socket.bind("::1", 0)
+    true
+  rescue SystemCallError
+    false
+  ensure
+    socket&.close
+  end
+
+  # As above, with b told that a is at an IPv6 address. The handshake
+  # tells a where b is, and a connection crosses.
+  def test_two_tunnels_shake_hands_over_ipv6
+    skip "the host has no IPv6 on its loopback" unless ipv6_loopback?
+    (a_key, a_public), (b_key, b_public) = keypair, keypair
+    a = tunnel(private_key: a_key, addresses: ["10.9.0.1"], peers: [{public_key: b_public, allowed_ips: ["10.9.0.2/32"]}])
+    a_is = {public_key: a_public, allowed_ips: ["10.9.0.1/32"], endpoint: "[::1]:#{a.listen_port}"}
+    b = tunnel(private_key: b_key, addresses: ["10.9.0.2"], peers: [a_is.merge(persistent_keepalive: 25)])
+    eventually { a.peers.first.alive? && b.peers.first.alive? }
+    assert_equal "[::1]:#{b.listen_port}", a.peers.first.endpoint
+    client, server = connection(a, b)
+    assert_equal "over IPv6", transfer(client, server, "over IPv6")
+  end
+
   def test_a_configuration_for_wg_quick
     key, = keypair
     _, peer = keypair

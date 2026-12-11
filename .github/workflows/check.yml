@@ -27,7 +27,9 @@ jobs:
       - run: bundle exec rake test
   # These tests have another implementation at the other end: Wireproxy,
   # and the Linux kernel behind wireguard-go. Both are built here. A test
-  # that cannot run fails in this job, where every one should.
+  # that cannot run fails in this job, where every one should. Elsewhere
+  # the test of a peer at an IPv6 address skips on a host that has no
+  # IPv6, so it runs here too.
   ring:
     strategy:
       fail-fast: false
@@ -49,6 +51,7 @@ jobs:
           cache: false
       - run: bundle exec rake compile fixtures
       - run: bundle exec rake test TEST=test/test_ring.rb
+      - run: bundle exec ruby -w -Ilib -Itest test/test_tunnel.rb -n test_two_tunnels_shake_hands_over_ipv6
       # The kernel's ring is in a network namespace, which takes root.
       - run: sudo env "PATH=$PATH" SALLYPORT_NO_SKIP=1 ruby -w -Ilib -Itest test/test_kernel.rb
   # VPP is a third WireGuard and a fourth TCP. It is fetched as packages,
