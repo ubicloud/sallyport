@@ -6,6 +6,21 @@
 //! arrives on it, as its first byte. So the caller waits in its own I/O,
 //! where it waits for everything else and can be interrupted.
 
+/// Marks the place where a step of the model wake begins, by the place
+/// that the model gives the thread there, and names what the thread has
+/// there that holds descriptors. A test can stop a thread at it, as
+/// seam.rs says. In any other build it is nothing.
+#[cfg(test)]
+macro_rules! seam {
+    ($name:literal $(, $has:expr)*) => {
+        crate::seam::at($name, &[$(&$has),*])
+    };
+}
+#[cfg(not(test))]
+macro_rules! seam {
+    ($name:literal $(, $has:expr)*) => {};
+}
+
 mod config;
 mod conn;
 mod ctl;
@@ -14,6 +29,8 @@ mod keys;
 mod packet;
 mod pair;
 mod peers;
+#[cfg(test)]
+mod seam;
 mod sock;
 mod sys;
 mod tcp;
@@ -54,12 +71,14 @@ impl Handle {
     /// error if the system refused the pair.
     fn pair(&self, kind: c_int, cmd: impl FnOnce(OwnedFd) -> Cmd) -> Result<RawFd, c_int> {
         let (ours, theirs) = sys::socketpair(kind).map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
+        seam!("push", ours, theirs);
         let mut cmds = self.shared.cmds.lock().unwrap_or_else(|e| e.into_inner());
         if self.shared.dead.load(Ordering::Acquire) {
             return Err(libc::ENETDOWN);
         }
         cmds.push(cmd(ours));
         drop(cmds);
+        seam!("wake");
         self.shared.wake();
         Ok(theirs.into_raw_fd())
     }
@@ -176,13 +195,18 @@ pub unsafe extern "C" fn sp_close(h: *mut c_void, linger_ms: c_int) {
     }
     let mut h = Box::from_raw(h.cast::<Handle>());
     h.shared.linger.store(linger_ms.max(0) as u32, Ordering::Release);
+    seam!("stop");
     h.shared.stop.store(true, Ordering::Release);
+    seam!("wake");
     h.shared.wake();
+    seam!("join");
     if let Some(thread) = h.thread.take() {
         let _ = thread.join();
     }
+    seam!("free");
     // The eventfd is closed here, as the handle is dropped. The thread
     // has ended, and nothing else can write to the eventfd or wait on it.
+    drop(h);
 }
 
 /// Begins a TCP connection through the tunnel, and returns a descriptor

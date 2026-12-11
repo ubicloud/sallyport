@@ -228,8 +228,11 @@ impl Engine {
     // TLA-wake> EHandle == s' \in EHandleTo(s)
     /// Takes the commands that have been queued, and does each.
     fn commands(&mut self) {
-        let cmds = std::mem::take(&mut *self.shared.cmds.lock().unwrap_or_else(|e| e.into_inner()));
-        for cmd in cmds {
+        seam!("take");
+        let mut cmds = std::mem::take(&mut *self.shared.cmds.lock().unwrap_or_else(|e| e.into_inner())).into_iter();
+        loop {
+            seam!("handle", cmds);
+            let Some(cmd) = cmds.next() else { return };
             self.stirred |= !matches!(cmd, Cmd::Tell { .. });
             match cmd {
                 Cmd::Connect { fd, addr, port } if self.peers.reaches(&addr) => self.stack.connect(fd, addr, port),
@@ -307,11 +310,18 @@ impl Engine {
         let (udp, v6) = (&self.udp, self.udp_v6);
         self.peers.start(&mut |d, to| sys::udp_send(udp, v6, d, to));
         let mut fds: Vec<libc::pollfd> = Vec::new();
-        while !self.shared.stop.load(Ordering::Acquire) {
+        loop {
+            seam!("top");
+            if self.shared.stop.load(Ordering::Acquire) {
+                break;
+            }
             self.commands();
             self.serve(&mut fds, TICK);
         }
         self.finish(&mut fds);
+        // The engine is dropped as run returns, as it is when a panic
+        // unwinds.
+        seam!("unwind");
     }
 
     // TLA-wake> \* A turn does the thread's work, which the model leaves out, and then
@@ -332,6 +342,7 @@ impl Engine {
     /// connections, sends what they have to send, and then waits until
     /// there is more to do, or for `most` at the longest.
     fn serve(&mut self, fds: &mut Vec<libc::pollfd>, most: Duration) {
+        seam!("turn");
         let more = self.udp_in();
         let ticked = Instant::now() >= self.next_tick;
         if ticked {
@@ -379,6 +390,7 @@ impl Engine {
             events: libc::POLLOUT,
             revents: 0,
         }));
+        seam!("poll");
         if !sys::poll(fds, wait) {
             // poll could not look, which a signal does to it now and
             // then, and a limit of the process may do each time. The
@@ -388,6 +400,7 @@ impl Engine {
             std::thread::sleep(wait.min(Duration::from_millis(10)));
         }
         if fds.first().is_some_and(|eventfd| eventfd.revents != 0) {
+            seam!("drain");
             sys::drain(self.shared.eventfd.as_raw_fd());
         }
     }
@@ -465,7 +478,9 @@ impl Engine {
     /// linger allows. It then resets every connection that has not ended,
     /// so that no peer is left to wait for one that is gone.
     fn finish(&mut self, fds: &mut Vec<libc::pollfd>) {
+        seam!("refuse");
         self.refuse_commands();
+        seam!("linger");
         self.stack.orphan();
         let until = Instant::now() + Duration::from_millis(self.shared.linger.load(Ordering::Acquire).into());
         while !self.stack.finished() && Instant::now() < until {
@@ -525,7 +540,9 @@ impl Engine {
 /// has failed looks closed to Ruby, and not silent.
 impl Drop for Engine {
     fn drop(&mut self) {
+        seam!("drop");
         self.refuse_commands();
+        seam!("fields");
     }
 }
 
