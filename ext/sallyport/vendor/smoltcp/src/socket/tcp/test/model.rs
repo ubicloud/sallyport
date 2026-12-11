@@ -523,16 +523,22 @@ fn keeps_alive(c: &Value, e: usize) -> bool {
 /// has sent nothing for this long, as a socket of the library does.
 const KEEP_ALIVE: Duration = Duration::from_secs(75);
 
+/// The retransmission timer of a socket waits this long at the least, as
+/// that of a socket of the library does. A new socket waits a second.
+const MIN_RTO: Duration = Duration::from_millis(200);
+
 /// Whether the socket of the end `e` has a timeout.
 fn times_out(c: &Value, e: usize) -> bool {
     c.names().contains("timeouts") && c.set("timeouts").contains(&Value::str(ENDS[e]))
 }
 
-/// A socket that has a timeout ends its connection when it has heard
-/// nothing from the remote for this long. That is far longer than the
-/// timers that the test has expire, one after another, before the remote
-/// answers.
-const TIMEOUT: Duration = Duration::from_secs(3600);
+/// A socket of the library ends its connection when it has heard nothing
+/// from the remote for this long, and so does a socket of the test that
+/// has a timeout. The model takes a timeout to be longer than a remote is
+/// quiet while the connection lasts. The clock of a socket goes on when a
+/// timer of it expires, so its timers must not have it go that far before
+/// it hears from the remote.
+const TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The model names each state that a socket can be in, as this table does.
 const STATES: [(&str, State); 8] = [
@@ -777,6 +783,7 @@ impl<'a> World<'a> {
         s.set_nagle_enabled(false);
         s.keep_alive = keeps_alive(c, e).then_some(KEEP_ALIVE);
         s.timeout = times_out(c, e).then_some(TIMEOUT);
+        s.set_min_rto(MIN_RTO);
         s.state = match k.has("state") {
             true => state_named(k.text("state")),
             false => State::Established,
@@ -925,6 +932,7 @@ impl<'a> World<'a> {
             s.set_nagle_enabled(false);
             s.set_keep_alive(keeps_alive(c, e).then_some(KEEP_ALIVE));
             s.set_timeout(times_out(c, e).then_some(TIMEOUT));
+            s.set_min_rto(MIN_RTO);
             s
         });
         let can = |e: usize| {
@@ -1580,6 +1588,18 @@ impl<'a> World<'a> {
                 // its end goes on with the clock.
                 let expiry = self.expiry(e).expect("a timer");
                 let End { socket, now } = self.at_mut(e);
+                // Were the clock to go as far as the timeout, the socket
+                // would end a connection that the model keeps, and the
+                // cause would be the clock of the test and not the code.
+                if let (Some(heard), Some(timeout)) = (socket.remote_last_ts, socket.timeout)
+                    && expiry >= heard + timeout
+                {
+                    return Err(format!(
+                        "the timer of {} expires when it has heard nothing from the remote for {}, and its timeout is {timeout}",
+                        ENDS[e],
+                        expiry - heard
+                    ));
+                }
                 socket.challenge_ack_timer += expiry - *now;
                 *now = expiry;
                 (self.dispatch(cx, e), None)
