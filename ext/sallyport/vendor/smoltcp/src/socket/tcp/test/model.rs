@@ -499,6 +499,24 @@ impl Steps {
 /// The names of the ends in the model. End "a" made the connection.
 const ENDS: [&str; 2] = ["a", "b"];
 
+/// The first sequence numbers of the streams of the two ends. The searches
+/// of a configuration have the pair of its place in the file, in turn, and
+/// the second part has each pair. Under test, the code gives the same
+/// number to each socket that it makes. So the test gives each end of a
+/// handshake a number of its own, and a socket that mixes up the two
+/// streams then fails. The first pair is that of the other tests of the
+/// copy. In the others, the octet after the first is numbered 2^31 at one
+/// end, where the number changes its sign, and 2^32, which is 0, at the
+/// other.
+const FIRSTS: [[TcpSeqNumber; 2]; 3] = [
+    [
+        TcpSeqNumber(LOCAL_SEQ.0 + 1),
+        TcpSeqNumber(REMOTE_SEQ.0 + 1),
+    ],
+    [TcpSeqNumber(i32::MAX), TcpSeqNumber(-1)],
+    [TcpSeqNumber(-1), TcpSeqNumber(i32::MAX)],
+];
+
 /// The size `name` of the configuration `c` at the end `e`.
 fn size(c: &Value, name: &str, e: usize) -> i64 {
     match c.field(name) {
@@ -714,22 +732,15 @@ struct World<'a> {
     lost: i64,
     /// The count of segments that the path carried past an older one.
     swapped: i64,
+    /// The first sequence number of the stream of each end.
+    first: [TcpSeqNumber; 2],
 }
 
 impl<'a> World<'a> {
-    /// The first sequence number of the stream of each end. Under test, the
-    /// code gives the same number to each socket that it makes. So the test
-    /// gives each end of a handshake a number of its own, and a socket that
-    /// mixes up the two streams then fails.
-    const FIRST: [TcpSeqNumber; 2] = [
-        TcpSeqNumber(LOCAL_SEQ.0 + 1),
-        TcpSeqNumber(REMOTE_SEQ.0 + 1),
-    ];
-
     /// This turns the code's sequence number of an octet in the stream of
     /// the end `e` into the model's number for that octet.
-    fn number(e: usize, at: TcpSeqNumber) -> i64 {
-        i64::from(at.0.wrapping_sub(Self::FIRST[e].0))
+    fn number(&self, e: usize, at: TcpSeqNumber) -> i64 {
+        i64::from(at.0.wrapping_sub(self.first[e].0))
     }
 
     /// A socket that has sent no segment begins its stream after `seq`, in
@@ -772,9 +783,17 @@ impl<'a> World<'a> {
     /// here. What the model does not say of a socket is as it is in a new one:
     /// the congestion window and the estimate of the round-trip time. Only the
     /// buffers differ, as `fill` says.
-    fn end(c: &Value, e: usize, k: &Value, edge: bool, dups: u8, ring: usize) -> End {
+    fn end(
+        c: &Value,
+        e: usize,
+        k: &Value,
+        edge: bool,
+        dups: u8,
+        ring: usize,
+        first: [TcpSeqNumber; 2],
+    ) -> End {
         let shift = Self::shift(c, e);
-        let (own, other) = (Self::FIRST[e], Self::FIRST[1 - e]);
+        let (own, other) = (first[e], first[1 - e]);
         let now = Instant::ZERO;
         let rx_buffer = SocketBuffer::new(vec![0; size(c, "room", e) as usize]);
         let tx_buffer = SocketBuffer::new(vec![0; size(c, "data", e) as usize]);
@@ -872,6 +891,7 @@ impl<'a> World<'a> {
         c: &'a Value,
         new: [Option<&'a Value>; 2],
         ends: [Option<End>; 2],
+        first: [TcpSeqNumber; 2],
     ) -> World<'a> {
         World {
             steps,
@@ -882,6 +902,7 @@ impl<'a> World<'a> {
             way: [VecDeque::new(), VecDeque::new()],
             lost: 0,
             swapped: 0,
+            first,
         }
     }
 
@@ -897,12 +918,13 @@ impl<'a> World<'a> {
         steps: &'a Steps,
         c: &'a Value,
         new: [Option<&'a Value>; 2],
+        first: [TcpSeqNumber; 2],
         controlled: bool,
         cx: &mut Context,
     ) -> World<'a> {
-        let mut world = Self::shaken(steps, c, new, cx).unwrap_or_else(|| {
-            let ends = [0, 1].map(|e| new[e].map(|k| Self::end(c, e, k, e == 0, 0, 1)));
-            Self::of(steps, c, new, ends)
+        let mut world = Self::shaken(steps, c, new, first, cx).unwrap_or_else(|| {
+            let ends = [0, 1].map(|e| new[e].map(|k| Self::end(c, e, k, e == 0, 0, 1, first)));
+            Self::of(steps, c, new, ends, first)
         });
         for end in world.ends.iter_mut().flatten().filter(|_| !controlled) {
             end.socket.set_congestion_control(CongestionControl::None);
@@ -922,6 +944,7 @@ impl<'a> World<'a> {
         steps: &'a Steps,
         c: &'a Value,
         new: [Option<&'a Value>; 2],
+        first: [TcpSeqNumber; 2],
         cx: &mut Context,
     ) -> Option<World<'a>> {
         let mut sockets = [0, 1].map(|e| {
@@ -944,7 +967,7 @@ impl<'a> World<'a> {
         }
         cx.set_now(Instant::ZERO);
         sockets[0].connect(cx, REMOTE_END, LOCAL_END).unwrap();
-        Self::begin(&mut sockets[0], LOCAL_SEQ);
+        Self::begin(&mut sockets[0], first[0] - 1);
         sockets[1].listen(LISTEN_END).unwrap();
         // The SYN, the SYN-ACK, and the ACK of the SYN-ACK.
         let mut answer = None;
@@ -974,7 +997,7 @@ impl<'a> World<'a> {
             // The SYN has come to "b", which has chosen the number of its
             // SYN-ACK and has not sent it yet.
             if e == 0 && sent.control == TcpControl::Syn {
-                Self::begin(&mut sockets[1], REMOTE_SEQ);
+                Self::begin(&mut sockets[1], first[1] - 1);
             }
         }
         assert!(answer.is_none(), "an answer to the ACK of the SYN-ACK");
@@ -983,8 +1006,8 @@ impl<'a> World<'a> {
             let data: Vec<u8> = (0..size(c, "data", e)).map(|at| octet(e, at)).collect();
             assert_eq!(sockets[e].send_slice(&data), Ok(data.len()));
         }
-        let first = sockets.each_ref().map(|s| s.local_seq_no);
-        assert_eq!(first, Self::FIRST, "the first numbers of the handshake");
+        let begun = sockets.each_ref().map(|s| s.local_seq_no);
+        assert_eq!(begun, first, "the first numbers of the handshake");
         let mut ends = sockets.map(|socket| {
             Some(End {
                 socket,
@@ -996,15 +1019,17 @@ impl<'a> World<'a> {
                 *end = None;
             }
         }
-        Some(Self::of(steps, c, new, ends))
+        Some(Self::of(steps, c, new, ends, first))
     }
 
     /// The end `e` has a socket that is in the state `k`, and the other end
     /// has a new one if it has a socket.
+    #[allow(clippy::too_many_arguments)]
     fn made(
         steps: &'a Steps,
         c: &'a Value,
         new: [Option<&'a Value>; 2],
+        first: [TcpSeqNumber; 2],
         e: usize,
         k: &Value,
         dups: u8,
@@ -1014,14 +1039,14 @@ impl<'a> World<'a> {
         let gone = k.has("state") && k.text("state") == "gone";
         let ends = [0, 1].map(|end| match end == e {
             true if gone => {
-                let mut end = Self::end(c, e, new[e].expect("a new socket"), e == 0, 0, 1);
+                let mut end = Self::end(c, e, new[e].expect("a new socket"), e == 0, 0, 1, first);
                 end.socket.reset();
                 Some(end)
             }
-            true => Some(Self::end(c, end, k, true, dups, ring)),
-            false => new[end].map(|new| Self::end(c, end, new, end == 0, 0, 1)),
+            true => Some(Self::end(c, end, k, true, dups, ring, first)),
+            false => new[end].map(|new| Self::end(c, end, new, end == 0, 0, 1, first)),
         });
-        Self::of(steps, c, new, ends)
+        Self::of(steps, c, new, ends, first)
     }
 
     /// The end `e`, which has a socket.
@@ -1061,8 +1086,9 @@ impl<'a> World<'a> {
 
     /// The model's number of the first octet that the program of the end `e`
     /// has not read.
-    fn unread(e: usize, s: &Socket) -> i64 {
-        Self::number(1 - e, s.remote_seq_no) - i64::from(s.rx_fin_received)
+    fn unread(&self, e: usize) -> i64 {
+        let s = &self.at(e).socket;
+        self.number(1 - e, s.remote_seq_no) - i64::from(s.rx_fin_received)
     }
 
     /// The socket of the model that the socket of an end is.
@@ -1071,7 +1097,7 @@ impl<'a> World<'a> {
         if self.steps.gone && s.tuple.is_none() {
             return Value::rec([("state", Value::str("gone"))]);
         }
-        let read = Self::unread(e, s);
+        let read = self.unread(e);
         let taken = read + s.rx_buffer.len() as i64;
         let rcv = taken + i64::from(s.rx_fin_received);
         let held = s.assembler.iter_data().flat_map(|(from, to)| from..to);
@@ -1087,13 +1113,13 @@ impl<'a> World<'a> {
         // The model has an edge from the start, where the code has none
         // until the socket sends a segment that is no SYN.
         let far = match s.remote_adv_edge {
-            Some(edge) => Self::number(1 - e, edge),
+            Some(edge) => self.number(1 - e, edge),
             None => self.new[e].expect("a new socket").int("far"),
         };
         Value::rec([
-            ("una", Value::Int(Self::number(e, s.local_seq_no))),
-            ("nxt", Value::Int(Self::number(e, s.remote_last_seq))),
-            ("max", Value::Int(Self::number(e, s.remote_max_seq))),
+            ("una", Value::Int(self.number(e, s.local_seq_no))),
+            ("nxt", Value::Int(self.number(e, s.remote_last_seq))),
+            ("max", Value::Int(self.number(e, s.remote_max_seq))),
             ("win", Value::Int(s.remote_win_len as i64)),
             ("widest", Value::Int(s.remote_win_max as i64)),
             ("timer", Value::str(timer)),
@@ -1105,7 +1131,7 @@ impl<'a> World<'a> {
             ),
             ("read", Value::Int(read)),
             ("owes", Value::Bool(s.ack_to_transmit())),
-            ("told", Value::Int(Self::number(1 - e, told))),
+            ("told", Value::Int(self.number(1 - e, told))),
             ("far", Value::Int(far)),
             ("hush", Value::Bool(*now < s.challenge_ack_timer)),
             ("state", Value::str(name_of(s.state))),
@@ -1116,13 +1142,13 @@ impl<'a> World<'a> {
     /// The segment of the model that a segment from an end is.
     fn segment(&self, e: usize, sent: &Segment) -> Value {
         let all = Value::rec([
-            ("seq", Value::Int(Self::number(e, sent.seq_number))),
+            ("seq", Value::Int(self.number(e, sent.seq_number))),
             ("len", Value::Int(sent.payload.len() as i64)),
             // A reset of the interface has no ACK, and the model gives it
             // the number -1.
             (
                 "ack",
-                Value::Int(sent.ack_number.map_or(-1, |ack| Self::number(1 - e, ack))),
+                Value::Int(sent.ack_number.map_or(-1, |ack| self.number(1 - e, ack))),
             ),
             (
                 "win",
@@ -1149,8 +1175,8 @@ impl<'a> World<'a> {
                 (true, false) => TcpControl::Fin,
                 (false, false) => TcpControl::None,
             },
-            seq_number: Self::FIRST[e] + seq as usize,
-            ack_number: (ack >= 0).then(|| Self::FIRST[1 - e] + ack as usize),
+            seq_number: self.first[e] + seq as usize,
+            ack_number: (ack >= 0).then(|| self.first[1 - e] + ack as usize),
             window_len: (g.int("win") >> self.shifts[e]) as u16,
             payload: (seq..seq + len).map(|at| octet(e, at)).collect(),
         };
@@ -1189,7 +1215,7 @@ impl<'a> World<'a> {
         let rest = (
             s.local_rx_dup_acks.min(4),
             s.pending_fast_retransmit,
-            s.local_rx_last_ack.map(|at| Self::number(e, at)),
+            s.local_rx_last_ack.map(|at| self.number(e, at)),
             s.congestion_controller.inner().window().min(data),
         );
         format!("{} {rest:?}", self.socket(e))
@@ -1462,7 +1488,7 @@ impl<'a> World<'a> {
     /// The program reads all that the socket has taken. The octets must be
     /// those of the stream.
     fn read(&mut self, e: usize) -> Result<(), String> {
-        let from = Self::unread(e, &self.at(e).socket);
+        let from = self.unread(e);
         let socket = &mut self.at_mut(e).socket;
         let mut data = vec![0; socket.rx_buffer.len()];
         let mut got = 0;
@@ -1483,15 +1509,15 @@ impl<'a> World<'a> {
         // The octet of a keep-alive is before every octet that is not
         // acknowledged, and RFC 1122 lets it be any octet.
         if let Some(sent) = sent {
-            let seq = Self::number(e, sent.seq_number);
-            let una = Self::number(e, self.at(e).socket.local_seq_no);
+            let seq = self.number(e, sent.seq_number);
+            let una = self.number(e, self.at(e).socket.local_seq_no);
             for (at, data) in sent.payload.iter().enumerate() {
                 if seq + at as i64 >= una {
                     Self::same(e, "sent", e, seq + at as i64, *data)?;
                 }
             }
         }
-        let read = Self::unread(e, &self.at(e).socket);
+        let read = self.unread(e);
         let socket = &mut self.at_mut(e).socket;
         let mut taken = vec![0; socket.rx_buffer.len()];
         assert_eq!(socket.rx_buffer.read_allocated(0, &mut taken), taken.len());
@@ -1708,7 +1734,7 @@ fn new<'a>(steps: &'a Steps, c: &Value) -> [Option<&'a Value>; 2] {
 /// model lets any duplicate ACK be the third. So a segment arrives at a
 /// socket three times where the model says that no fast retransmission has
 /// come: the socket has then counted no duplicate ACK, one, or two.
-fn each(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
+fn each(steps: &Steps, c: &Value, first: [TcpSeqNumber; 2], cx: &mut Context) -> usize {
     let new = new(steps, c);
     let mut whens: Vec<(usize, &Value)> = steps
         .found
@@ -1761,7 +1787,7 @@ fn each(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
         for &dups in counts {
             for ring in rings.clone() {
                 let caps = {
-                    let world = World::made(steps, c, new, e, k, dups, ring);
+                    let world = World::made(steps, c, new, first, e, k, dups, ring);
                     match kind {
                         Kind::Dispatch => world.caps(e).dispatch,
                         Kind::Timer => world.caps(e).timer,
@@ -1769,11 +1795,12 @@ fn each(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
                     }
                 };
                 for cap in caps {
-                    let mut world = World::made(steps, c, new, e, k, dups, ring);
+                    let mut world = World::made(steps, c, new, first, e, k, dups, ring);
                     assert_eq!(world.socket(e), *k, "the socket that was made");
                     let differs = |then: &str, why: String| -> ! {
                         panic!(
                             "the code and the model differ in the configuration\n    {c}\n  \
+                             with the first numbers {first:?}, \
                              at a socket that was made for a step, with {dups} duplicate ACKs counted, \
                              a transmit buffer that begins at {ring} and a cap of {cap:?}{then}\n  {why}"
                         )
@@ -1837,18 +1864,24 @@ fn each(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
 /// all the same, once for each socket that it tells apart, and does not go
 /// on from there. The sockets have the congestion controller of a new
 /// socket where `controlled` says so, and else none.
-fn explore(steps: &Steps, c: &Value, controlled: bool, cx: &mut Context) -> usize {
+fn explore(
+    steps: &Steps,
+    c: &Value,
+    first: [TcpSeqNumber; 2],
+    controlled: bool,
+    cx: &mut Context,
+) -> usize {
     let new = new(steps, c);
-    let first = World::new(steps, c, new, controlled, cx);
+    let begun = World::new(steps, c, new, first, controlled, cx);
     for (e, new) in new.iter().enumerate() {
         if let Some(new) = new {
-            assert_eq!(first.socket(e), **new, "the new socket of {}", ENDS[e]);
+            assert_eq!(begun.socket(e), **new, "the new socket of {}", ENDS[e]);
         }
     }
     // Each state has the state before it and the event that led from
     // there. The first state has none.
     let mut states: Vec<Option<(usize, Event)>> = vec![None];
-    let mut seen = HashSet::from([first.state()]);
+    let mut seen = HashSet::from([begun.state()]);
     // The ends whose socket has had the events that the path did not let
     // come, by what the search tells apart of the socket.
     let mut tried = HashSet::new();
@@ -1862,7 +1895,7 @@ fn explore(steps: &Steps, c: &Value, controlled: bool, cx: &mut Context) -> usiz
         }
         events.reverse();
         let again = |cx: &mut Context| {
-            let mut world = World::new(steps, c, new, controlled, cx);
+            let mut world = World::new(steps, c, new, first, controlled, cx);
             for event in &events {
                 let (sent, _) = world.happen(cx, *event).expect("an event that passed");
                 world.carry(*event, sent);
@@ -1871,7 +1904,7 @@ fn explore(steps: &Steps, c: &Value, controlled: bool, cx: &mut Context) -> usiz
         };
         let differs = |event: Option<Event>, why: String| -> ! {
             let mut text = format!(
-                "the code and the model differ in the configuration\n    {c}\n  after the events\n"
+                "the code and the model differ in the configuration\n    {c}\n  with the first numbers {first:?}, after the events\n"
             );
             for event in events.iter().chain(&event) {
                 text += &format!("    {event}\n");
@@ -2012,9 +2045,10 @@ fn does_only_what_the_model_allows() {
                         break;
                     };
                     let c = &configurations[at];
-                    let states = explore(&steps, c, false, &mut cx);
+                    let first = FIRSTS[at % FIRSTS.len()];
+                    let states = explore(&steps, c, first, false, &mut cx);
                     let controlled = (control != CongestionControl::None)
-                        .then(|| explore(&steps, c, true, &mut cx));
+                        .then(|| explore(&steps, c, first, true, &mut cx));
                     if has_socket(c, 0) && has_socket(c, 1) {
                         let counts = steps.counts(c);
                         for (n, count) in searched.iter().zip(counts) {
@@ -2029,11 +2063,18 @@ fn does_only_what_the_model_allows() {
                          and to these of the steps: {}\n",
                         steps.met(c)
                     );
-                    if World::shaken(&steps, c, new(&steps, c), &mut cx).is_some() {
+                    let numbers = first.map(|n| n.0 as u32);
+                    text += &format!("  the streams began at {} and {}\n", numbers[0], numbers[1]);
+                    if World::shaken(&steps, c, new(&steps, c), first, &mut cx).is_some() {
                         text += "  the sockets began with a handshake\n";
                     }
-                    let made = each(&steps, c, &mut cx);
-                    text += &format!("  a socket was made for each of {made} steps\n");
+                    // A socket made for a step costs little next to the
+                    // search, so the second part takes each pair.
+                    let made = FIRSTS.map(|first| each(&steps, c, first, &mut cx));
+                    text += &format!(
+                        "  a socket was made for each of {} steps, with each pair of first numbers\n",
+                        made[0]
+                    );
                     *said[at].lock().unwrap() = text;
                 }
             });
