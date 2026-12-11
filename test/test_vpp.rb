@@ -45,7 +45,7 @@ class TestVPP < Minitest::Test
   # this UDP port. VPP is 10.7.0.2 inside the tunnel. Returns the path of
   # what VPP says.
   def vpp(private_key, peer_public_key, peer_port)
-    dir = Dir.mktmpdir("sallyport-vpp")
+    dir = @vpp_dir = Dir.mktmpdir("sallyport-vpp")
     @closers << -> { FileUtils.rm_rf(dir) }
     quiet("ip", "link", "del", "sp-host")
     sh("ip", "link", "add", "sp-host", "type", "veth", "peer", "name", "sp-vpp")
@@ -91,6 +91,19 @@ class TestVPP < Minitest::Test
     spawn_fixture("env", "LD_LIBRARY_PATH=#{LIB}", File.join(ROOT, "usr/bin/vpp"), "-c", File.join(dir, "startup.conf"),
                   out: log, err: %i[child out])
     log
+  end
+
+  # Has VPP's command line run a command, and returns what it printed.
+  def vppctl(*command)
+    out = IO.popen(["env", "LD_LIBRARY_PATH=#{LIB}", File.join(ROOT, "usr/bin/vppctl"),
+                    "-s", File.join(@vpp_dir, "cli.sock"), *command], err: %i[child out], &:read)
+    flunk "vppctl #{command.join(" ")} failed:\n#{out}" unless $?.success?
+    out
+  end
+
+  # Returns each session of TCP that VPP has, but for its listener.
+  def vpp_sessions
+    vppctl("show", "session", "verbose").lines.grep(/\[T\]/).grep_v(/LISTEN/)
   end
 
   # Starts a tunnel and VPP, and makes a connection round the ring.
@@ -168,5 +181,23 @@ class TestVPP < Minitest::Test
     _, client, server = around(debug: "drop=1500:30")
     data = Random.new(13).bytes(6 << 20)
     assert_equal Digest::SHA256.hexdigest(data), Digest::SHA256.hexdigest(transfer(server, client, data))
+  end
+
+  # VPP loses the last bytes that the tunnel sends it: a rule of the
+  # host's firewall drops each datagram to VPP while they are sent, and
+  # goes before the close. VPP takes a reset anywhere in its window
+  # (tcp_segment_validate, in src/vnet/tcp/tcp_input.c), and sends no
+  # challenge ACK for one. So the close ends both of VPP's sessions, the
+  # one that lost the bytes too.
+  def test_vpp_ends_a_connection_whose_tail_it_lost_at_a_close
+    t, client, = around
+    assert_equal 2, vpp_sessions.size
+    sh("iptables", "-I", "OUTPUT", "-d", VPP, "-p", "udp", "-j", "DROP")
+    @closers << -> { quiet("iptables", "-D", "OUTPUT", "-d", VPP, "-p", "udp", "-j", "DROP") }
+    client.write("lost")
+    eventually { IO.popen(["iptables", "-nvxL", "OUTPUT", "1"], &:read).split.first.to_i.positive? }
+    sh("iptables", "-D", "OUTPUT", "-d", VPP, "-p", "udp", "-j", "DROP")
+    t.close(linger: 0)
+    eventually(within: 1) { vpp_sessions.empty? }
   end
 end
