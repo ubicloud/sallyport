@@ -327,7 +327,10 @@ says fails that test. The test holds `shake` to the model in the same
 way, which is the function that decides what has become of a handshake,
 and then `greet` and `admit`, which decide what `step` does with the
 handshake: whether the connection opens, what Ruby is told, and whether
-the socket is reset.
+the socket is reset. In each state of a handshake and of an open
+connection, the test also holds whether `poll` returns for the
+connection. That follows from what the code asks of poll and what `pair`
+says that poll reports, and it must be what the model has.
 
 The copy of smoltcp is held to `ack` by a test of its own, which `rake
 conform` runs too. TLC writes each step that the model allows a socket,

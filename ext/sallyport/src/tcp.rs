@@ -669,7 +669,7 @@ impl Stack {
             c.phase = step(phase, s, ctl, self.clock, self.closing);
             // The set is told what to watch the pair for from now on. A
             // pair that is closed has left the set by itself.
-            let watch = c.phase.watch(s).map(|p| (p.fd, p.events));
+            let watch = c.phase.watch(|tail| Sock::asks(s, tail)).map(|p| (p.fd, p.events));
             match (c.watched, watch) {
                 (was, now) if was == now => {}
                 (was, Some((fd, events))) => sys::watch(set, fd, events, c.id, was.is_some_and(|(old, _)| old == fd)),

@@ -596,8 +596,10 @@ impl Phase {
     // TLA-conn>                 [] OTHER -> FALSE
     /// Returns what poll is to watch for a connection in this phase: our
     /// end of its pair, and the events to ask about. A phase that has no
-    /// pair has nothing to watch.
-    pub fn watch(&self, s: &Socket) -> Option<libc::pollfd> {
+    /// pair has nothing to watch. `socket_asks` says what Sock::asks says
+    /// of the connection's socket, given its tail, and only the arm of an
+    /// open connection calls it.
+    pub fn watch(&self, socket_asks: impl FnOnce(&VecDeque<u8>) -> (bool, bool)) -> Option<libc::pollfd> {
         let (pair, events) = match self {
             Phase::Listening { .. } | Phase::Dead => return None,
             // Ruby may write before it has the status, and nothing reads
@@ -605,7 +607,7 @@ impl Phase {
             // read, for which it would return for ever.
             Phase::Connecting { pair, .. } => (pair, 0),
             Phase::Open(Open { pair, left, tail, .. }) => {
-                let (room, holds) = Sock::asks(s, tail);
+                let (room, holds) = socket_asks(tail);
                 (pair, asks(pair, room, holds, left.is_some())?)
             }
         };
@@ -882,16 +884,17 @@ mod tests {
     // TLA-conn@95> \* pass. For one that is at a step, it has the state after that step,
     // TLA-conn@95> \* which Ruby may have come to by acting between two steps. For a
     // TLA-conn@95> \* connection whose handshake is not over, it has what shake says, and the
-    // TLA-conn@95> \* state after Begin.
+    // TLA-conn@95> \* state after Begin. For each, it has whether poll returns for the
+    // TLA-conn@95> \* descriptor.
     // TLA-conn@95> Passes == CASE s.phase = "open" ->
     // TLA-conn@95>                  {[at |-> s.at, from |-> Sight(s),
     // TLA-conn@95>                    to |-> Sight(IF s.at = "idle" THEN Pass(s) ELSE Whole(s)),
     // TLA-conn@95>                    asks |-> [read |-> AskIn(s), write |-> AskOut(s), watched |-> Watched(s)],
-    // TLA-conn@95>                    caps |-> [pair |-> PairCap, tx |-> TxCap, rx |-> RxCap]]}
+    // TLA-conn@95>                    ready |-> FdReady(s), caps |-> [pair |-> PairCap, tx |-> TxCap, rx |-> RxCap]]}
     // TLA-conn@95>             [] s.phase \in Early ->
     // TLA-conn@95>                  {[at |-> "shake", from |-> Sight(s), listens |-> s.listens, old |-> s.old,
     // TLA-conn@95>                    opening |-> K!Opening(s.k), shake |-> Shake(s), room |-> s.room,
-    // TLA-conn@95>                    to |-> Sight(Begin(s)), said |-> Begin(s).said,
+    // TLA-conn@95>                    to |-> Sight(Begin(s)), said |-> Begin(s).said, ready |-> FdReady(s),
     // TLA-conn@95>                    caps |-> [pair |-> PairCap, tx |-> TxCap, rx |-> RxCap]]}
     // TLA-conn@95>             [] OTHER -> {}
 
@@ -1102,6 +1105,17 @@ mod tests {
         (pair, sock, left, wait, phase)
     }
 
+    /// Says whether poll returns for a pair of the model, when it is asked
+    /// these events of it, as the module "pair" says that poll reports. It
+    /// reports a hangup, and bytes that Ruby left unread, unasked.
+    fn ready(pair: &ModelPair, asked: Option<libc::c_short>) -> bool {
+        let has = |event: libc::c_short| asked.is_some_and(|events| events & event != 0);
+        let readable = pair.from_ruby > 0 || pair.from_shut;
+        let writable = 4 * pair.for_ruby <= pair.cap;
+        let reported = has(libc::POLLIN) && readable || has(libc::POLLOUT) && writable;
+        asked.is_some() && (reported || pair.from_shut && pair.for_shut || pair.err)
+    }
+
     /// Returns the half of a line of Passes that is under `side`. Each
     /// stream begins at the first byte that the socket or the pair holds
     /// of it: Ruby's at the first that the socket holds, which the peer
@@ -1178,6 +1192,7 @@ mod tests {
         let Some(path) = std::env::var_os("SALLYPORT_PASSES") else { return };
         let passes = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
         assert!(passes.lines().count() > 1000, "TLC reaches more states than {path:?} has");
+        let flag = |b: bool| b.to_string().to_uppercase();
         for line in passes.lines() {
             let f = fields(line);
             if f["at"] == "shake" {
@@ -1189,6 +1204,20 @@ mod tests {
                     _ => Opening::Failed,
                 };
                 let old = f["old"] == "TRUE";
+                // Phase::watch must not ask of the socket of a connection
+                // whose handshake is not over. The phase began as long ago
+                // as the record says.
+                let began = NOW - if old { SYN_WAIT } else { Duration::from_secs(1) };
+                let (ours, _ruby) = sys::socketpair(libc::SOCK_STREAM).unwrap();
+                let early = if phase == "connecting" {
+                    Phase::Connecting { pair: Pair::new(ours), since: began }
+                } else {
+                    Phase::Listening { listener: 0, since: began }
+                };
+                let asked = early
+                    .watch(|_| panic!("Phase::watch asks of the socket of a connection whose handshake is not over"))
+                    .map(|watched| watched.events);
+                assert_eq!(flag(ready(&pair, asked)), f["ready"], "poll returns otherwise in {line}");
                 let said = format!("{:?}", shake(gone, opening, old)).to_lowercase();
                 assert_eq!(said, f["shake"], "shake says otherwise in {line}");
                 // step goes on as Begin says. The listener's pair takes the
@@ -1242,6 +1271,7 @@ mod tests {
                 let watched =
                     (f["asks.watched"] == "TRUE").then_some(ask("read", libc::POLLIN) | ask("write", libc::POLLOUT));
                 assert_eq!(asked, watched, "poll is asked otherwise in {line}");
+                assert_eq!(flag(ready(&pair, asked)), f["ready"], "poll returns otherwise in {line}");
 
                 let (mut left, mut wait) = (since(&left, TCP_TIMEOUT), since(&wait, FIN_WAIT));
                 let closing = f["from.closing"] == "TRUE";
