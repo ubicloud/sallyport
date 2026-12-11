@@ -135,6 +135,8 @@ pub struct Pair {
 }
 
 impl PairCalls for Pair {
+    // TLA-pair@60> \* Pair::say. The pair takes the status where it would take a write.
+    // TLA-pair@60> Says(p) == Write(p) = "bytes"
     /// Sends the status that is the first byte of a connection that Ruby
     /// makes, and says whether the pair took it. A pair that has nothing
     /// in it takes a byte, unless Ruby has shut down its reading or the

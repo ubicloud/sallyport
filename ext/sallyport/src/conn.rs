@@ -272,12 +272,16 @@ fn shake(left: bool, opening: Opening, old: bool) -> Shake {
 // TLA-conn> \* that it makes, or with the descriptor of one that it accepts. The pair
 // TLA-conn> \* of the listener may have no room for a descriptor. The connection then
 // TLA-conn> \* waits, and step offers it again at a later pass. A connection that
-// TLA-conn> \* becomes open is carried in the same pass.
+// TLA-conn> \* becomes open is carried in the same pass. The pair takes the status
+// TLA-conn> \* where it would take a write, so it refuses it once Ruby has begun to
+// TLA-conn> \* close its end. A connection that Ruby cannot be told of is not kept.
 // TLA-conn> Begin(t) ==
-// TLA-conn>   LET told(status) == [t EXCEPT !.said = IF t.phase = "connecting" THEN status ELSE @]
+// TLA-conn>   LET told(status) == [t EXCEPT !.said = IF t.phase = "connecting" /\ P!Says(t.p) THEN status ELSE @]
 // TLA-conn>       full == t.phase = "listening" /\ ~t.room
-// TLA-conn>   IN CASE Shake(t) = "done" /\ ~full ->
+// TLA-conn>       deaf == t.phase = "connecting" /\ ~P!Says(t.p)
+// TLA-conn>   IN CASE Shake(t) = "done" /\ ~full /\ ~deaf ->
 // TLA-conn>               [t EXCEPT !.said = "ok", !.phase = "open", !.old = FALSE, !.at = "take"]
+// TLA-conn>        [] Shake(t) = "done" /\ deaf -> Abort(t)
 // TLA-conn>        [] Shake(t) = "done" /\ full -> IF Fault = "resets for room" THEN Abort(t) ELSE Rest(t)
 // TLA-conn>        [] Shake(t) = "refused" -> Close(told("refused"))
 // TLA-conn>        [] Shake(t) = "timedout" -> Abort(told("timedout"))
@@ -634,15 +638,16 @@ impl Phase {
 // TLA-conn@90>                 /\ s.said \in {"refused", "timedout"} => s.phase \in {"dead", "removed"}
 // TLA-conn@90> SaidOnce == [][s.said # "none" => s'.said = s.said]_s
 // TLA-conn@90> \* What the promise sees of this model. Ruby has left when no more can go
-// TLA-conn@90> \* either way through the pair, or when it has closed the listener of a
-// TLA-conn@90> \* connection that it was not sent. It is owed no time for a connection
-// TLA-conn@90> \* that is not open yet, nor once the tunnel closes.
+// TLA-conn@90> \* either way through the pair, or once it has begun to close its end, or
+// TLA-conn@90> \* when it has closed the listener of a connection that it was not sent. It
+// TLA-conn@90> \* is owed no time for a connection that is not open yet, nor once the
+// TLA-conn@90> \* tunnel closes.
 // TLA-conn@90> Seen == [down |-> [src |-> IF s.phase \in Live THEN s.k.rx ELSE 0, dst |-> s.p.forRuby,
 // TLA-conn@90>                    open |-> s.phase \in Live /\ ~s.p.told, done |-> ~s.k.down],
 // TLA-conn@90>          up |-> [src |-> s.p.fromRuby, dst |-> IF s.phase \in Live THEN s.k.tx ELSE 0,
 // TLA-conn@90>                  open |-> s.phase \in Live /\ s.k.up = "open", done |-> s.p.done],
 // TLA-conn@90>          cut |-> s.k.cut, gone |-> s.k.gone,
-// TLA-conn@90>          left |-> P!HungUp(s.p) \/ ~s.listens,
+// TLA-conn@90>          left |-> P!HungUp(s.p) \/ s.p.gone # "no" \/ ~s.listens,
 // TLA-conn@90>          late |-> s.closing \/ s.left = "late" \/ s.wait = "late" \/ s.phase \in Early,
 // TLA-conn@90>          unread |-> K!Holds(s.k) \/ P!Unread(s.p)]
 // TLA-conn@90> Promise == INSTANCE stream
