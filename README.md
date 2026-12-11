@@ -191,7 +191,7 @@ socket.
 | `rake vpp`, then `sudo env "PATH=$PATH" ruby -Ilib -Itest test/test_vpp.rb` | The tests against VPP, which the task fetches as packages for Ubuntu 24.04. | root, ethtool |
 | `rake tla` | TLC on the TLA+ models. The task fetches TLC. | Java |
 | `rake tla:large` | TLC on the large variants of the models, which takes about a quarter of an hour on thirty cores. | Java |
-| `rake conform` | A socket pair of the kernel, in each state of the module `pair` that a test can bring about, and a listener's socket pair, in each state of the module `ctl` that the model `ctls` reaches. Then the code that begins a connection and moves its bytes, in every state that TLC reaches of the model of it. Then the listener of the stack, in each state of the model `listen` that a test can bring about. Then the sockets of the copy of smoltcp, which may do only what TLC says that the model `ack` allows. | Java, Cargo |
+| `rake conform` | A socket pair of the kernel, in each state of the module `pair` that a test can bring about, and a listener's socket pair, in each state of the module `ctl` that the model `ctls` reaches. Then the code that begins a connection and moves its bytes, in every state that TLC reaches of the model of it. Then the listener of the stack, in each state of the model `listen` that a test can bring about. Then the threads of a tunnel, in each step of the model `wake` that a test can bring about. Then the sockets of the copy of smoltcp, which may do only what TLC says that the model `ack` allows. | Java, Cargo |
 | `rake vendored` | The tests that smoltcp and boringtun have of their own, on the copies in `ext/sallyport/vendor`. First `rake deviations` checks that each change of a copy is of a deviation that has a class, and that the copies are laid out as rustfmt lays them out. | Cargo, the whole history |
 
 The tests against another implementation put it in a ring. A test writes
@@ -369,6 +369,55 @@ that its peer reset is still there, and every peer has been given one.
 The test does not require the stack to come to such a state. The variant
 `small-pair` is left out, as a pair of the kernel holds more connections
 than the largest backlog.
+
+The threads of a tunnel are held to `wake` by a test of real threads.
+`rake conform` has TLC write each step that the model has from each
+state that it reaches, with the thread that takes it. In a build for
+tests, a thread that the test holds stops at each place in the code
+where a step begins, until the test lets it go. There a caller names the
+two ends of the pair that it has made, and the tunnel's thread names the
+commands that it has taken and not yet done, so that the test can look
+at their descriptors. In the library the place is nothing. The test
+plays Ruby's part: the lock of a Tunnel, the holder of its handle, the
+threads that call the library, and the one that closes the tunnel. For
+each step, it starts a tunnel and brings it to the state of the step by
+the steps that lead there from the start. Then it lets the thread of the
+step go to its next stop. Where the step is a panic, the thread panics
+there instead. After each step the code must be in the state that TLC
+wrote: where each thread stands, which commands are queued, whether the
+thread is told to stop and takes commands, whether the eventfd counts a
+wake and is still open, who holds our end of each caller's pair, and
+whether the handle is freed. Our end counts as closed only once the
+other end hangs up and no descriptor of the process is open on our end,
+since a descriptor that is shut down also makes the other end hang up. A
+caller that comes once the thread refuses commands must fail with
+ENETDOWN and leave neither end of its pair open, and any other caller
+must be given Ruby's end. A caller asks for a listener, which the thread
+keeps until it lingers, for a connection to an address that no peer has,
+which the thread refuses, or for the number of connections, which the
+thread answers at its next turn. The test chooses what each caller asks
+for by what the steps do with its command, and it takes each step with
+each kind of command that the step moves or closes. Where poll is to
+return with no wake, the test sends the tunnel a datagram. Where the
+model has the thread that closes the tunnel wait for the tunnel's thread
+to end, the test lets it go on. It must not go on, and it must come to
+wait as pthread_join waits: in the kernel, for the tunnel's thread to
+end, with no limit of time. The model lets the thread do the commands
+that it took in any order, and the code does them in the order of the
+queue. The model also lets the thread keep a descriptor as it lingers.
+The code keeps one for a connection to an address that a peer routes to,
+and for an answer longer than its pair holds that Ruby has not read. The
+tunnel of the test has no peer, and its answers are short, so in the
+test the thread keeps none: it closes its listeners as it lingers, and
+it has answered each question at the turn before. So the test leaves out
+each step in which the thread does a command before one that was queued
+before it, or keeps a descriptor as it lingers, and the steps from the
+states that only such a step leads to. That is a few steps in a hundred.
+The test takes one step at a time, so it shows nothing of a race inside
+a step. A caller that tests `dead` before it takes the lock of the
+commands passes it, and so does a thread that sets `dead` after it has
+let the lock go. A tunnel that the test closes has no connections, so
+the test shows nothing of a thread that lingers to serve them.
 
 The copy of smoltcp is held to `ack` by a test of its own, which `rake
 conform` runs too. TLC writes each step that the model allows a socket,

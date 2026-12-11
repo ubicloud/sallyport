@@ -83,6 +83,12 @@ struct State {
     free: bool,
 }
 
+impl State {
+    fn stopped(&self, who: usize) -> bool {
+        self.go[who].is_none() && (self.ended[who] || self.at[who].is_some())
+    }
+}
+
 thread_local! {
     static HELD: RefCell<Option<(Arc<Schedule>, usize)>> = const { RefCell::new(None) };
 }
@@ -130,7 +136,10 @@ impl Schedule {
     /// Waits until each thread is at a seam or has ended. Returns the seam
     /// of each, or None for one that has ended.
     pub fn settle(&self) -> Vec<Option<&'static str>> {
-        self.until(|state| (0..state.at.len()).all(|who| state.ended[who] || state.at[who].is_some()), "settle");
+        self.until(
+            |state| (0..state.at.len()).all(|who| state.ended[who] || state.at[who].is_some()),
+            "a thread came to no seam",
+        );
         self.lock().at.clone()
     }
 
@@ -143,14 +152,31 @@ impl Schedule {
     /// Lets thread `who` go on from its seam, and waits until it has come
     /// to its next seam or ended. Returns that seam, or None.
     pub fn go(&self, who: usize, go: Go) -> Option<&'static str> {
-        {
-            let mut state = self.lock();
-            assert!(state.at[who].is_some(), "thread {who} is let go, and it is at no seam");
-            state.go[who] = Some(go);
-        }
-        self.moved.notify_all();
-        self.until(|state| state.go[who].is_none() && (state.ended[who] || state.at[who].is_some()), "go");
+        self.grant(who, go);
+        self.until(|state| state.stopped(who), "a thread came to no seam");
         self.lock().at[who]
+    }
+
+    /// Lets thread `who` go on from its seam, and says whether it comes to
+    /// its next seam or ends within `wait`. A thread that does not is
+    /// waiting between the two, and goes on once something lets it.
+    pub fn nudge(&self, who: usize, wait: Duration) -> bool {
+        self.grant(who, Go::Step);
+        self.within(wait, |state| state.stopped(who))
+    }
+
+    /// Says whether thread `who` has gone on as it was let, and has come
+    /// to its next seam or ended.
+    pub fn stopped(&self, who: usize) -> bool {
+        self.lock().stopped(who)
+    }
+
+    fn grant(&self, who: usize, go: Go) {
+        let mut state = self.lock();
+        assert!(state.at[who].is_some(), "thread {who} is let go, and it is at no seam");
+        state.go[who] = Some(go);
+        drop(state);
+        self.moved.notify_all();
     }
 
     /// Lets every thread go on, now and at each seam that it comes to.
@@ -159,15 +185,33 @@ impl Schedule {
         self.moved.notify_all();
     }
 
+    /// Lets every thread go on, and waits until each has ended.
+    pub fn end(&self) {
+        self.free();
+        self.until(|state| state.ended.iter().all(|&ended| ended), "a thread did not end");
+    }
+
+    /// Says whether the test has let every thread go on.
+    pub fn is_free(&self) -> bool {
+        self.lock().free
+    }
+
     fn until(&self, done: impl Fn(&State) -> bool, what: &str) {
-        let deadline = Instant::now() + LONGEST;
+        if !self.within(LONGEST, done) {
+            panic!("{what} in {LONGEST:?}, and the threads are at {:?}", self.lock().at);
+        }
+    }
+
+    /// Waits until `done` holds, for as long as `wait` at the most, and
+    /// says whether it held.
+    fn within(&self, wait: Duration, done: impl Fn(&State) -> bool) -> bool {
+        let deadline = Instant::now() + wait;
         let mut state = self.lock();
         while !done(&state) {
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                panic!("{what}: a thread came to no seam in {LONGEST:?}, and the threads are at {:?}", state.at);
-            };
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else { return false };
             state = self.moved.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
         }
+        true
     }
 
     /// The thread `who` waits at a seam until the test lets it go on.
@@ -235,6 +279,28 @@ mod tests {
         let mut ended = threads.into_iter().map(|thread| thread.join());
         assert!(ended.next().unwrap().unwrap_err().is::<Injected>());
         ended.next().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_thread_that_waits_between_two_seams_is_seen_to() {
+        let schedule = Schedule::new(1);
+        let (send, receive) = std::sync::mpsc::channel::<()>();
+        let thread = {
+            let schedule = schedule.clone();
+            std::thread::spawn(move || {
+                let _ended = schedule.hold(0);
+                at("one", &[]);
+                receive.recv().unwrap();
+                at("two", &[]);
+            })
+        };
+        assert_eq!(schedule.settle(), [Some("one")]);
+        assert!(!schedule.nudge(0, Duration::from_millis(20)));
+        assert!(!schedule.stopped(0));
+        send.send(()).unwrap();
+        assert_eq!(schedule.settle(), [Some("two")]);
+        assert!(schedule.nudge(0, LONGEST));
+        thread.join().unwrap();
     }
 
     #[test]

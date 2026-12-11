@@ -153,6 +153,14 @@ task conform: "tla:tools" do
   conform({"SALLYPORT_LISTEN_MOVES" => "tmp/tla/listen.Moves"},
           "cargo", "test", "--release", "--locked", "--manifest-path", "ext/sallyport/Cargo.toml",
           "tcp::tests::a_listener_does_what_the_model_says", "--", "--show-output")
+  # TLC writes each step that the model `wake` has from each state that
+  # it reaches, with the thread that takes it. A unit test stops the
+  # threads of a tunnel where each step begins, and lets one go at a
+  # time, along each step.
+  sh "tools/tla", "values", "wake", "Steps"
+  conform({"SALLYPORT_WAKE_STEPS" => "tmp/tla/wake.Steps"},
+          "cargo", "test", "--release", "--locked", "--manifest-path", "ext/sallyport/Cargo.toml",
+          "engine::tests::the_threads_of_a_tunnel_take_each_step_of_the_model_wake", "--", "--show-output")
   # TLC writes each step that the model `ack` allows a socket, in each
   # state that it reaches. A test in the copy of smoltcp holds sockets
   # to those steps: two that a path joins, and one that it makes for
