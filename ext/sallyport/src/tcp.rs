@@ -2572,6 +2572,63 @@ mod tests {
         assert_eq!(read(&mut client), (vec![], true));
     }
 
+    /// Has the next call of sys::watch in this thread fail.
+    fn refuse_the_next_watch() {
+        sys::REFUSED_WATCHES.with(|left| left.set(1));
+    }
+
+    /// Says whether the epoll set gives each connection and each listener
+    /// cause now. The pass over every connection is held off.
+    fn heard(a: &mut Stack) -> (Vec<bool>, Vec<bool>) {
+        a.checked = a.clock;
+        a.stir();
+        (a.conns.iter().map(|c| c.cause).collect(), a.listeners.iter().map(|l| l.cause).collect())
+    }
+
+    // The set refuses to watch the pair of A's connection. The stack goes
+    // on as if the set held the pair, and asks it only to change what it
+    // watches for. That fails too. So what Ruby writes waits for the pass
+    // over every connection, four times a second, for the life of the
+    // connection. This is the fault: the stack should ask the set again.
+    #[test]
+    fn a_pair_that_the_epoll_set_refused_is_never_watched() {
+        let (mut a, mut b) = (stack(A), stack(B));
+        let listener = listen(&mut b, 7, 4);
+        assert_eq!(message(&listener), Some(vec![status::OK]));
+        refuse_the_next_watch();
+        let mut client = connect(&mut a, B, 7);
+        settle(&mut a, &mut b);
+        assert_eq!(read(&mut client), (vec![status::OK], false));
+        let mut server = accept(&listener);
+        settle(&mut a, &mut b);
+        for _ in 0..2 {
+            client.write_all(b"from Ruby").unwrap();
+            assert_eq!(heard(&mut a), (vec![false], vec![]));
+            age(&mut a, CHECK);
+            settle(&mut a, &mut b);
+            assert_eq!(read(&mut server), (b"from Ruby".to_vec(), false));
+        }
+        assert!(a.conns[0].watched.is_some(), "the stack takes the pair for one that the set holds");
+    }
+
+    // The set refuses to watch the pair of a listener. Ruby closes the
+    // listener, and the stack finds it closed only on the pass over every
+    // connection. That pass does not ask the set again either. This is
+    // the fault: what Ruby does on the pair of a listener that the set
+    // refused waits for that pass, for the life of the listener.
+    #[test]
+    fn a_listener_that_the_epoll_set_refused_is_never_watched() {
+        let mut a = stack(A);
+        let first = listen(&mut a, 7, 4);
+        refuse_the_next_watch();
+        let refused = listen(&mut a, 8, 4);
+        assert_eq!([message(&first), message(&refused)], [Some(vec![status::OK]), Some(vec![status::OK])]);
+        age(&mut a, CHECK);
+        a.turn();
+        drop((first, refused));
+        assert_eq!(heard(&mut a), (vec![], vec![true, false]));
+    }
+
     #[test]
     fn a_connection_has_cause_for_a_pass_when_something_happens_to_it() {
         let (mut a, mut b) = (stack(A), stack(B));
