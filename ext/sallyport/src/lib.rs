@@ -17,6 +17,8 @@ mod peers;
 mod sock;
 mod sys;
 mod tcp;
+#[cfg(test)]
+mod tlc;
 
 use engine::{Cmd, Engine, Knobs, Of, Shared};
 use std::ffi::{c_char, c_int, c_void, CStr};
