@@ -1,5 +1,6 @@
-# The workflow runs on a push alone, since a pull request's head is checked
-# when it is pushed.
+# On the branch of the hunt, only the hunt runs: Linux's TCP behind
+# wireguard-go in a network namespace, through a relay that loses,
+# duplicates, reorders, delays and blackholes datagrams.
 name: check
 on: [push]
 permissions:
@@ -8,37 +9,17 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
-  test:
+  hunt:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubicloud-standard-2-ubuntu-2404]
-        ruby: ["3.1", "3.2", "3.3", "3.4", "4.0"]
         include:
-          - {runner: ubicloud-standard-2-arm-ubuntu-2404, ruby: "4.0"}
+          - {runner: ubicloud-standard-2-ubuntu-2404, seed: 101}
+          - {runner: ubicloud-standard-2-ubuntu-2404, seed: 102}
+          - {runner: ubicloud-standard-2-ubuntu-2404, seed: 103}
+          - {runner: ubicloud-standard-2-arm-ubuntu-2404, seed: 104}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v5
-      - uses: ruby/setup-ruby@v1
-        with:
-          ruby-version: ${{ matrix.ruby }}
-          bundler-cache: true
-      - run: bundle exec rake test
-  # These tests have another implementation at the other end: Wireproxy,
-  # and the Linux kernel behind wireguard-go. Both are built here. A test
-  # that cannot run fails in this job, where every one should. Elsewhere
-  # the test of a peer at an IPv6 address skips on a host that has no
-  # IPv6, so it runs here too.
-  ring:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubicloud-standard-2-ubuntu-2404, ubicloud-standard-2-arm-ubuntu-2404]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
-    env:
-      SALLYPORT_NO_SKIP: "1"
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - uses: ruby/setup-ruby@v1
@@ -49,100 +30,15 @@ jobs:
         with:
           go-version: "1.26"
           cache: false
-      - run: bundle exec rake compile fixtures
-      - run: bundle exec rake test TEST=test/test_ring.rb
-      - run: bundle exec ruby -w -Ilib -Itest test/test_tunnel.rb -n test_two_tunnels_shake_hands_over_ipv6
+      - run: bundle exec rake compile
+      - run: go build -C test/support/kernelpeer -o "$PWD/tmp/bin/kernelpeer" .
       # The kernel's ring is in a network namespace, which takes root.
-      - run: sudo env "PATH=$PATH" SALLYPORT_NO_SKIP=1 ruby -w -Ilib -Itest test/test_kernel.rb
-  # VPP is a third WireGuard and a fourth TCP. It is fetched as packages,
-  # and it takes root too.
-  vpp:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubicloud-standard-2-ubuntu-2404, ubicloud-standard-2-arm-ubuntu-2404]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v5
-      - uses: ruby/setup-ruby@v1
+      - run: >-
+          sudo env "PATH=$PATH" LOSSY_PRINT=1 LOSSY_BUDGET=1700
+          timeout 2300 ruby -w -Ilib test/lossy/kernel.rb ${{ matrix.seed }} 100 tmp/lossy
+      - if: always()
+        uses: actions/upload-artifact@v4
         with:
-          ruby-version: "4.0"
-          bundler-cache: true
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ethtool libunwind8
-      - run: bundle exec rake compile vpp
-      - run: sudo env "PATH=$PATH" SALLYPORT_NO_SKIP=1 ruby -w -Ilib -Itest test/test_vpp.rb
-  # TLC checks the TLA+ models that are in the source. Tests then hold
-  # the kernel and the code to what TLC writes of the models.
-  # TLC takes about a quarter of an hour over the large variants of the
-  # models on thirty cores, so they have a runner of their own, and
-  # twice that time before the job is stopped. Holding the code to the
-  # models takes up to half an hour on eight cores, most of it in the
-  # test of the copy of smoltcp, so it has a runner of its own too, and
-  # twice that time. The test searches each configuration of `ack` on a
-  # thread of its own, so more cores would not shorten the longest
-  # search.
-  models:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {runner: ubicloud-standard-8-ubuntu-2404, tasks: "tla", minutes: 30}
-          - {runner: ubicloud-standard-8-ubuntu-2404, tasks: "conform", minutes: 60}
-          - {runner: ubicloud-standard-30-ubuntu-2404, tasks: "tla:large", minutes: 30}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.minutes }}
-    steps:
-      - uses: actions/checkout@v5
-      - uses: ruby/setup-ruby@v1
-        with:
-          ruby-version: "4.0"
-          bundler-cache: true
-      - uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "21"
-      - run: bundle exec rake ${{ matrix.tasks }}
-  # These are the tests that wait for a timer of WireGuard or of TCP to
-  # run out.
-  slow:
-    runs-on: ubicloud-standard-2-ubuntu-2404
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v5
-      - run: cargo test --release --locked --manifest-path ext/sallyport/Cargo.toml -- --ignored
-  # These are the tests that smoltcp and boringtun have of their own. The
-  # repository changes its copies of the two, in ext/sallyport/vendor.
-  # tools/deviations holds each change to the rules of that directory. It
-  # reads the commits, so the checkout has them all.
-  vendored:
-    runs-on: ubicloud-standard-2-ubuntu-2404
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-      - uses: ruby/setup-ruby@v1
-        with:
-          ruby-version: "4.0"
-      - run: tools/deviations check
-      # Each project has rustfmt check its layout, so a deviation keeps
-      # to it, and not to the rustfmt.toml of this library.
-      - run: cargo fmt --manifest-path ext/sallyport/vendor/smoltcp/Cargo.toml -- --check --config-path /dev/null
-      - run: cargo fmt --all --manifest-path ext/sallyport/vendor/boringtun/Cargo.toml -- --check --config-path /dev/null
-      # The tests of the copies are built without --release, as each
-      # project builds its own, so that debug assertions and the checks
-      # for overflow are on. Some tests of smoltcp are built only with a
-      # congestion control, and the library is built with one.
-      - run: cargo test --lib --features socket-tcp-reno,socket-tcp-cubic --manifest-path ext/sallyport/vendor/smoltcp/Cargo.toml --locked --target-dir ext/sallyport/target/vendored
-      - run: cargo test -p boringtun --manifest-path ext/sallyport/vendor/boringtun/Cargo.toml --locked --target-dir ext/sallyport/target/vendored
-      # Some tests of boringtun move a clock of their own, and are built
-      # only with this feature.
-      - run: cargo test -p boringtun --features mock-instant --manifest-path ext/sallyport/vendor/boringtun/Cargo.toml --locked --target-dir ext/sallyport/target/vendored
-  lint:
-    runs-on: ubicloud-standard-2-ubuntu-2404
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v5
-      - run: cargo fmt --manifest-path ext/sallyport/Cargo.toml -- --check
-      - run: cargo clippy --release --locked --all-targets --manifest-path ext/sallyport/Cargo.toml -- -D warnings
+          name: lossy-${{ matrix.seed }}
+          path: tmp/lossy
+          retention-days: 3

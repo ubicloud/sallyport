@@ -27,6 +27,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"strconv"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -124,12 +125,31 @@ func enter(made chan<- inside) {
 	}
 	dials := make(chan dial)
 	made <- inside{device, listener, dials, family}
+	// A path that loses datagrams can take longer to carry a SYN, and
+	// KERNELPEER_DIAL_TIMEOUT, in seconds, gives a dial longer.
+	timeout := 10 * time.Second
+	if seconds, err := strconv.Atoi(os.Getenv("KERNELPEER_DIAL_TIMEOUT")); err == nil && seconds > 0 {
+		timeout = time.Duration(seconds) * time.Second
+	}
+	// Each dial has a thread of its own, which joins the namespace, so
+	// that a SYN that is lost holds back no other dial. The thread is not
+	// unlocked, and so it ends with its goroutine.
+	namespace, err := unix.Open("/proc/thread-self/ns/net", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		log.Fatalf("namespace: %v", err)
+	}
 	for d := range dials {
-		conn, err := net.DialTimeout("tcp", d.address, 10*time.Second)
-		if err != nil {
-			conn = nil
-		}
-		d.done <- conn
+		go func(d dial) {
+			runtime.LockOSThread()
+			if err := unix.Setns(namespace, unix.CLONE_NEWNET); err != nil {
+				log.Fatalf("setns: %v", err)
+			}
+			conn, err := net.DialTimeout("tcp", d.address, timeout)
+			if err != nil {
+				conn = nil
+			}
+			d.done <- conn
+		}(d)
 	}
 }
 
