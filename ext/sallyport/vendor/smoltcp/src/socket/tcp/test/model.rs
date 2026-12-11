@@ -15,16 +15,20 @@
 //! with a handshake on that path. They must then be the sockets of the
 //! model when the handshake is over. Elsewhere the test makes them in that
 //! state. From each state that it brings them to, it tries each event that
-//! the path allows. So it is of the states that the ends bring each other
-//! to. Those are fewer than the states of the model, which allows a socket
-//! more than the code does. The second part takes each step of the file,
-//! makes a socket that is in the state of the step, and has the event of
-//! the step happen to it. Where the model has a step for the socket
-//! afterwards, the test then dispatches it once more, which shows what the
-//! event left in it that the model does not name. So the second part is of
-//! each state that the model reaches, but the socket was made by hand: what
-//! the model does not say of a socket is as it is in a new one, but for the
-//! place where a buffer begins in its storage.
+//! the path allows. The file has a step for a timer, for the end of the
+//! second after a challenge ACK and for a timeout also where the path lets
+//! none of them come. The test has each happen there too, once for each
+//! socket that the search tells apart, and does not go on from what it
+//! leads to. So it is of the states that the ends bring each other to.
+//! Those are fewer than the states of the model, which allows a socket more
+//! than the code does. The second part takes each step of the file, makes a
+//! socket that is in the state of the step, and has the event of the step
+//! happen to it. Where the model has a step for the socket afterwards, the
+//! test then dispatches it once more, which shows what the event left in it
+//! that the model does not name. So the second part is of each state that
+//! the model reaches, but the socket was made by hand: what the model does
+//! not say of a socket is as it is in a new one, but for the place where a
+//! buffer begins in its storage.
 //!
 //! The model leaves free some choices that the code makes. It has no
 //! congestion window, so a socket may send fewer octets than the window of
@@ -1142,28 +1146,36 @@ impl<'a> World<'a> {
     /// the search can miss a state that they alone lead to.
     fn state(&self) -> String {
         let ends = [0, 1].map(|e| {
-            let Some(End { socket: s, .. }) = &self.ends[e] else {
+            if self.ends[e].is_none() {
                 return String::from("any TCP");
-            };
-            let data = size(self.c, "data", e) as usize;
-            let rest = (
-                s.local_rx_dup_acks.min(4),
-                s.pending_fast_retransmit,
-                s.local_rx_last_ack.map(|at| Self::number(e, at)),
-                s.congestion_controller.inner().window().min(data),
-            );
+            }
             let way = self.way[e]
                 .iter()
                 .map(|sent| (self.segment(e, sent), sent.control));
-            format!("{} {rest:?} {:?}", self.socket(e), way.collect::<Vec<_>>())
+            format!("{} {:?}", self.kept(e), way.collect::<Vec<_>>())
         });
         format!("{ends:?} {} {}", self.lost, self.swapped)
     }
 
-    /// The events that can come next. An end that is any TCP sends each
-    /// segment that the file has for the socket, and has no event of its
-    /// own.
-    fn events(&self) -> Result<Vec<Event<'a>>, String> {
+    /// What `state` has of the socket of the end `e`.
+    fn kept(&self, e: usize) -> String {
+        let s = &self.at(e).socket;
+        let data = size(self.c, "data", e) as usize;
+        let rest = (
+            s.local_rx_dup_acks.min(4),
+            s.pending_fast_retransmit,
+            s.local_rx_last_ack.map(|at| Self::number(e, at)),
+            s.congestion_controller.inner().window().min(data),
+        );
+        format!("{} {rest:?}", self.socket(e))
+    }
+
+    /// The events that can come next, and the events that the file has a
+    /// step for but the path does not let come: a timer, the end of the
+    /// second after a challenge ACK, and a timeout. An end that is any TCP
+    /// sends each segment that the file has for the socket, and has no event
+    /// of its own.
+    fn events(&self) -> Result<(Vec<Event<'a>>, Vec<Event<'a>>), String> {
         let way = Value::rec([0, 1].map(|e| (ENDS[e], Value::Int(self.way[e].len() as i64))));
         let mut when = vec![("way", way.clone()), ("lost", Value::Int(self.lost))];
         if self.steps.swapped {
@@ -1187,7 +1199,8 @@ impl<'a> World<'a> {
                     self.lost, self.swapped
                 )
             })?;
-        let mut events = Vec::new();
+        let expires = path.bool("expires");
+        let (mut events, mut leaves) = (Vec::new(), Vec::new());
         for e in 0..2 {
             let Some(End { socket: s, now }) = &self.ends[e] else {
                 continue;
@@ -1198,18 +1211,17 @@ impl<'a> World<'a> {
             // model has no tick or read for it.
             let ended = self.steps.gone && s.tuple.is_none();
             let timer = self.expiry(e).is_some()
-                && path.bool("expires")
                 && (s.state != State::TimeWait
                     || self.steps.find(self.c, "timer", &self.when(e)).is_some());
+            let tick = *now < s.challenge_ack_timer && !ended;
             // The oldest segment on the path may arrive, and any other while
             // the path may carry more past an older one.
             let swaps = self.steps.swapped && path.bool("swaps");
-            // The model lets a timeout expire where the path says, and the
-            // file says which socket has one.
-            let timeout = self.steps.silent
-                && path.bool("expires")
-                && path.set("silent").contains(&Value::str(ENDS[e]))
-                && self.steps.find(self.c, "timeout", &self.when(e)).is_some();
+            // The file says which socket has a timeout, and the model lets
+            // it expire where the path says.
+            let timeout =
+                self.steps.silent && self.steps.find(self.c, "timeout", &self.when(e)).is_some();
+            let silent = self.steps.silent && path.set("silent").contains(&Value::str(ENDS[e]));
             let arriving: Vec<(usize, Option<&'a Value>)> = match &self.ends[1 - e] {
                 Some(_) if swaps => (0..self.way[1 - e].len()).map(|at| (at, None)).collect(),
                 Some(_) if self.way[1 - e].is_empty() => Vec::new(),
@@ -1240,12 +1252,12 @@ impl<'a> World<'a> {
                 for &cap in &caps.dispatch {
                     events.push(event(Kind::Dispatch, lose, None, cap, false));
                 }
-                if timer {
+                if timer && expires {
                     for &cap in &caps.timer {
                         events.push(event(Kind::Timer, lose, None, cap, false));
                     }
                 }
-                if timeout {
+                if timeout && expires && silent {
                     events.push(event(Kind::Timeout, lose, None, None, false));
                 }
                 for &(at, g) in &arriving {
@@ -1261,8 +1273,22 @@ impl<'a> World<'a> {
                     }
                 }
             }
-            if *now < s.challenge_ack_timer && path.bool("expires") && !ended {
+            if tick && expires {
                 events.push(event(Kind::Tick, false, None, None, false));
+            }
+            // What the socket does at these rests on the socket alone, and
+            // what the path does with a segment that it sends does not
+            // matter.
+            if timer && !expires {
+                for &cap in &caps.timer {
+                    leaves.push(event(Kind::Timer, false, None, cap, false));
+                }
+            }
+            if tick && !expires {
+                leaves.push(event(Kind::Tick, false, None, None, false));
+            }
+            if timeout && !(expires && silent) {
+                leaves.push(event(Kind::Timeout, false, None, None, false));
             }
             if self.c.set("reads").contains(&Value::str(ENDS[e]))
                 && !s.rx_buffer.is_empty()
@@ -1280,7 +1306,7 @@ impl<'a> World<'a> {
                 events.push(event(Kind::Abort, false, None, None, false));
             }
         }
-        Ok(events)
+        Ok((events, leaves))
     }
 
     /// The model has no congestion window, and lets a socket send fewer
@@ -1764,7 +1790,10 @@ fn each(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
 /// that `state` tells apart. They have more of a socket than the model has,
 /// so the count can be more than the count of TLC. A socket cannot be
 /// copied, so the events that lead to a state happen again for each event
-/// that is tried from it.
+/// that is tried from it. Where the path does not let a timer, a tick or a
+/// timeout come, the search has each that the file has a step for happen
+/// all the same, once for each socket that it tells apart, and does not go
+/// on from there.
 fn explore(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
     let new = new(steps, c);
     let first = World::new(steps, c, new, cx);
@@ -1777,6 +1806,9 @@ fn explore(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
     // there. The first state has none.
     let mut states: Vec<Option<(usize, Event)>> = vec![None];
     let mut seen = HashSet::from([first.state()]);
+    // The ends whose socket has had the events that the path did not let
+    // come, by what the search tells apart of the socket.
+    let mut tried = HashSet::new();
     let mut at = 0;
     while at < states.len() {
         let mut events = Vec::new();
@@ -1803,7 +1835,9 @@ fn explore(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
             }
             panic!("{text}  {why}")
         };
-        let next = again(cx).events().unwrap_or_else(|why| differs(None, why));
+        let world = again(cx);
+        let (next, leaves) = world.events().unwrap_or_else(|why| differs(None, why));
+        let fresh = [0, 1].map(|e| world.ends[e].is_some() && tried.insert((e, world.kept(e))));
         for event in next {
             let mut world = again(cx);
             match world.step(cx, event) {
@@ -1814,6 +1848,15 @@ fn explore(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
                         states.push(Some((at, event)));
                     }
                 }
+            }
+        }
+        for event in leaves.into_iter().filter(|event| fresh[event.e]) {
+            let mut world = again(cx);
+            if let Err(why) = world.step(cx, event) {
+                differs(
+                    Some(event),
+                    format!("{why}\n  where the path does not let it come"),
+                );
             }
         }
         at += 1;
