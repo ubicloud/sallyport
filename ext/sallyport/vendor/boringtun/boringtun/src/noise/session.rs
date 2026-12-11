@@ -31,6 +31,11 @@ const DATA_OFFSET: usize = 16;
 /// The overhead of the AEAD
 const AEAD_SIZE: usize = 16;
 
+/// A session neither sends nor takes a message whose counter is this or more, as the
+/// WireGuard paper asks. It is REJECT_AFTER_MESSAGES of the paper, `2^64 - 2^13 - 1`. The
+/// counter is the nonce, so no counter may come twice under a key.
+pub(super) const REJECT_AFTER_MESSAGES: u64 = u64::MAX - (1 << 13);
+
 // Receiving buffer constants
 const WORD_SIZE: u64 = 64;
 const N_WORDS: u64 = 16; // Suffice to reorder 64*16 = 1024 packets; can be increased at will
@@ -199,13 +204,28 @@ impl Session {
 
     /// src - an IP packet from the interface
     /// dst - pre-allocated space to hold the encapsulating UDP packet to send over the network
-    /// returns the size of the formatted packet
-    pub(super) fn format_packet_data<'a>(&self, src: &[u8], dst: &'a mut [u8]) -> &'a mut [u8] {
+    /// returns the formatted packet, or None if the session has sent REJECT_AFTER_MESSAGES
+    /// messages and must not send any more
+    pub(super) fn format_packet_data<'a>(
+        &self,
+        src: &[u8],
+        dst: &'a mut [u8],
+    ) -> Option<&'a mut [u8]> {
         if dst.len() < src.len() + super::DATA_OVERHEAD_SZ {
             panic!("The destination buffer is too small");
         }
 
-        let sending_key_counter = self.sending_key_counter.fetch_add(1, Ordering::Relaxed) as u64;
+        // The counter stops at REJECT_AFTER_MESSAGES, so that it never wraps
+        let sending_key_counter = self
+            .sending_key_counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |counter| {
+                if counter < REJECT_AFTER_MESSAGES {
+                    Some(counter + 1)
+                } else {
+                    None
+                }
+            })
+            .ok()?;
 
         let (message_type, rest) = dst.split_at_mut(4);
         let (receiver_index, rest) = rest.split_at_mut(4);
@@ -233,7 +253,7 @@ impl Session {
                 .unwrap()
         };
 
-        &mut dst[..DATA_OFFSET + n]
+        Some(&mut dst[..DATA_OFFSET + n])
     }
 
     /// packet - a data packet we received from the network
@@ -252,6 +272,11 @@ impl Session {
         }
         if packet.receiver_idx != self.receiving_index {
             return Err(WireGuardError::WrongIndex);
+        }
+        // The window against replays never sees such a counter, so it cannot count past
+        // u64::MAX
+        if packet.counter >= REJECT_AFTER_MESSAGES {
+            return Err(WireGuardError::InvalidCounter);
         }
         // Don't reuse counters, in case this is a replay attack we want to quickly check the counter without running expensive decryption
         self.receiving_counter_quick_check(packet.counter)?;
@@ -334,9 +359,6 @@ mod tests {
         assert!(c.mark_did_receive(N_BITS * 3 + 72).is_err());
     }
 
-    /// REJECT_AFTER_MESSAGES of the WireGuard paper, `2^64 - 2^13 - 1`
-    const REJECT_AFTER_MESSAGES: u64 = u64::MAX - (1 << 13);
-
     /// The keys of the two sessions below. Each sends with the key that the other opens
     /// with, as the two ends of a handshake do.
     const KEYS: [[u8; 32]; 2] = [[1u8; 32], [2u8; 32]];
@@ -384,66 +406,62 @@ mod tests {
             .map(|data| data.to_vec())
     }
 
-    /// The counter of the next message that `sender` sends
-    fn next_counter(sender: &Session) -> u64 {
+    /// The counter of the next message that `sender` sends, if it sends one
+    fn next_counter(sender: &Session) -> Option<u64> {
         let mut dst = [0u8; super::super::DATA_OVERHEAD_SZ];
-        let message = sender.format_packet_data(&[], &mut dst);
+        let message = sender.format_packet_data(&[], &mut dst)?;
         match crate::noise::Tunn::parse_incoming_packet(message) {
-            Ok(crate::noise::Packet::PacketData(packet)) => packet.counter,
+            Ok(crate::noise::Packet::PacketData(packet)) => Some(packet.counter),
             _ => panic!("not a data message"),
         }
     }
 
-    // This is a fault. WireGuard refuses a message whose counter is REJECT_AFTER_MESSAGES
-    // or more, and a session takes it.
     #[test]
-    fn counter_from_reject_after_messages_is_taken() {
+    fn counter_from_reject_after_messages_is_refused() {
         let receiver = receiver();
+        let last = message(REJECT_AFTER_MESSAGES - 1, b"last");
+        assert_eq!(open(&receiver, &last).unwrap(), b"last");
         let over = message(REJECT_AFTER_MESSAGES, b"over");
-        assert_eq!(open(&receiver, &over).unwrap(), b"over");
+        assert!(matches!(
+            open(&receiver, &over),
+            Err(WireGuardError::InvalidCounter)
+        ));
     }
 
-    // This is a fault. A counter of 2^64 - 1 has the window against replays count past
-    // u64::MAX. Where overflow is checked, as in the tests of this crate, that panics.
-    // Where it is not, as in a release build, a sum of the window that passes u64::MAX
-    // starts again from 0. While the counters that the session took are all below 1023,
-    // as here, the next counter that the window waits for wraps to zero, and the session
-    // takes again each message that it took.
+    // A counter of 2^64 - 1 would have the window against replays count past u64::MAX.
+    // The session here has taken only counters below 1023. Where overflow is not checked,
+    // its window would then wait for counter 0, and it would take again each message that
+    // it took.
     #[test]
-    fn counter_of_u64_max_wraps_the_replay_window() {
+    fn counter_of_u64_max_leaves_the_replay_window_as_it_was() {
         let receiver = receiver();
         let first = message(0, b"first");
         assert_eq!(open(&receiver, &first).unwrap(), b"first");
         let last = message(u64::MAX, b"last");
-        let opened =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(&receiver, &last)));
-        match opened {
-            Err(panic) => {
-                let text = panic
-                    .downcast_ref::<&str>()
-                    .map(|text| text.to_string())
-                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                    .unwrap_or_default();
-                assert!(text.contains("overflow"), "the window panics: {}", text);
-            }
-            Ok(opened) => {
-                assert_eq!(opened.unwrap(), b"last");
-                assert_eq!(open(&receiver, &first).unwrap(), b"first");
-            }
-        }
+        assert!(matches!(
+            open(&receiver, &last),
+            Err(WireGuardError::InvalidCounter)
+        ));
+        assert!(matches!(
+            open(&receiver, &first),
+            Err(WireGuardError::DuplicateCounter)
+        ));
+        assert_eq!(open(&receiver, &message(1, b"next")).unwrap(), b"next");
     }
 
-    // This is a fault. A session sends with any counter, and its counter wraps from
-    // 2^64 - 1 to zero. The message after that has the nonce of the first message of
-    // the session.
+    // Were the counter to wrap from 2^64 - 1 to zero, the message after that would have
+    // the nonce of the first message of the session.
     #[test]
-    fn sending_counter_wraps_to_zero() {
+    fn sending_counter_stops_at_reject_after_messages() {
         let sender = sender();
-        assert_eq!(next_counter(&sender), 0);
-        sender.set_sending_key_counter(REJECT_AFTER_MESSAGES);
-        assert_eq!(next_counter(&sender), REJECT_AFTER_MESSAGES);
-        sender.set_sending_key_counter(u64::MAX);
-        assert_eq!(next_counter(&sender), u64::MAX);
-        assert_eq!(next_counter(&sender), 0);
+        assert_eq!(next_counter(&sender), Some(0));
+        sender.set_sending_key_counter(REJECT_AFTER_MESSAGES - 1);
+        assert_eq!(next_counter(&sender), Some(REJECT_AFTER_MESSAGES - 1));
+        assert_eq!(next_counter(&sender), None);
+        assert_eq!(next_counter(&sender), None);
+        assert_eq!(
+            sender.sending_key_counter.load(Ordering::Relaxed),
+            REJECT_AFTER_MESSAGES
+        );
     }
 }

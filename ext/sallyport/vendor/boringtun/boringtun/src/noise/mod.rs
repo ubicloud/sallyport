@@ -249,19 +249,24 @@ impl Tunn {
     /// Panics if dst buffer is too small.
     /// Size of dst should be at least src.len() + 32, and no less than 148 bytes.
     pub fn encapsulate<'a>(&mut self, src: &[u8], dst: &'a mut [u8]) -> TunnResult<'a> {
-        if let Some(session) = self.current_session() {
-            // Send the packet using an established session
-            let packet = session.format_packet_data(src, dst);
+        // Send the packet using an established session. Only the length of the packet is
+        // kept, so that dst can take a handshake initiation below if the session has sent
+        // REJECT_AFTER_MESSAGES messages.
+        let written = self
+            .current_session()
+            .and_then(|session| session.format_packet_data(src, dst))
+            .map(|packet| packet.len());
+        if let Some(written) = written {
             self.timer_tick(TimerName::TimeLastPacketSent);
             // Exclude Keepalive packets from timer update.
             if !src.is_empty() {
                 self.timer_tick(TimerName::TimeLastDataPacketSent);
             }
             self.tx_bytes += src.len();
-            return TunnResult::WriteToNetwork(packet);
+            return TunnResult::WriteToNetwork(&mut dst[..written]);
         }
 
-        // If there is no session, queue the packet for future retry
+        // If there is no session, or it may send no more, queue the packet for future retry
         self.queue_packet(src);
         // Initiate a new handshake if none is in progress
         self.format_handshake_initiation(dst, false)
@@ -354,7 +359,10 @@ impl Tunn {
 
         let session = self.handshake.receive_handshake_response(p)?;
 
-        let keepalive_packet = session.format_packet_data(&[], dst);
+        // A new session has sent nothing, so it can send the keepalive
+        let keepalive_packet = session
+            .format_packet_data(&[], dst)
+            .expect("a new session sends");
         // Store new session in ring buffer
         let l_idx = session.local_index();
         let index = l_idx % N_SESSIONS;
@@ -907,27 +915,37 @@ mod tests {
         encapsulate_results_in_handshake(&mut their_tun);
     }
 
-    // This is a fault. A tunnel sends in a session whose counter has come to
-    // REJECT_AFTER_MESSAGES, `2^64 - 2^13 - 1`, and the peer takes what it sends.
-    // WireGuard sends no such counter, and begins a handshake for a new session.
+    // A session whose counter has come to REJECT_AFTER_MESSAGES sends no more. The packet
+    // waits for a new session, as it would without one.
     #[test]
-    fn data_is_sent_with_counter_from_reject_after_messages() {
-        const REJECT_AFTER_MESSAGES: u64 = u64::MAX - (1 << 13);
+    fn spent_session_results_in_handshake() {
         let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
         my_tun
             .current_session()
             .unwrap()
-            .set_sending_key_counter(REJECT_AFTER_MESSAGES);
+            .set_sending_key_counter(session::REJECT_AFTER_MESSAGES);
+        // A responder takes a handshake initiation only if its timestamp is later than
+        // that of the one before.
+        #[cfg(feature = "mock-instant")]
+        mock_instant::MockClock::advance(Duration::from_millis(1));
         let mut my_dst = [0u8; 1024];
         let mut their_dst = [0u8; 1024];
-        let data = match my_tun.encapsulate(&create_ipv4_udp_packet(), &mut my_dst) {
+        let init = match my_tun.encapsulate(&create_ipv4_udp_packet(), &mut my_dst) {
+            TunnResult::WriteToNetwork(init) => init.to_vec(),
+            other => panic!("expected a handshake initiation, got {:?}", other),
+        };
+        assert!(matches!(
+            Tunn::parse_incoming_packet(&init),
+            Ok(Packet::HandshakeInit(_))
+        ));
+        let resp = create_handshake_response(&mut their_tun, &init);
+        let keepalive = parse_handshake_resp(&mut my_tun, &resp);
+        parse_keepalive(&mut their_tun, &keepalive);
+        // The packet goes in the new session.
+        let data = match my_tun.decapsulate(None, &[], &mut my_dst) {
             TunnResult::WriteToNetwork(data) => data,
             other => panic!("expected a data packet, got {:?}", other),
         };
-        match Tunn::parse_incoming_packet(data) {
-            Ok(Packet::PacketData(p)) => assert_eq!(p.counter, REJECT_AFTER_MESSAGES),
-            other => panic!("expected a data packet, got {:?}", other),
-        }
         assert!(matches!(
             their_tun.decapsulate(None, data, &mut their_dst),
             TunnResult::WriteToTunnelV4(..)
