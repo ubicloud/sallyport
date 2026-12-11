@@ -251,8 +251,9 @@ pub unsafe extern "C" fn sp_connect(h: *mut c_void, addr: *const c_char, port: c
 /// each connection arrives as a message "ADDRESS PORT", which names the
 /// peer and carries the connection's descriptor (SCM_RIGHTS). The caller
 /// answers each with a message of one byte, and at most `backlog`
-/// connections wait for their answers. Closing the descriptor stops the
-/// listening.
+/// connections wait for their answers. A backlog of less than 1 is taken
+/// as 1, and one of more than 128 as 128. Closing the descriptor stops
+/// the listening.
 ///
 /// Returns -1 and sets errno if nothing was begun: EINVAL if `port` is
 /// not a port, and otherwise as sp_connect does.

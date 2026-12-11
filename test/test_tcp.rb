@@ -135,13 +135,15 @@ class TestTCP < Minitest::Test
   end
 
   # The library takes the backlog as a C int, and holds it to the range
-  # from 1 to 128. Fiddle refuses an Integer past the range of an int with
-  # RangeError, before the library has it. This is the fault: a backlog of
-  # 2**31 or more, or of less than -2**31, raises where any other is taken.
-  def test_a_backlog_past_the_range_of_a_c_int_raises_range_error
+  # from 1 to 128. Tunnel#listen brings an Integer past the range of an
+  # int to the end of that range on the same side, so every Integer is
+  # taken.
+  def test_a_listener_takes_any_backlog
     a, = pair
-    [2**31 - 1, -2**31, 0, 129].each_with_index { |backlog, i| a.listen(7 + i, backlog: backlog).close }
-    [2**31, -2**31 - 1, 2**64].each { |backlog| assert_raises(RangeError) { a.listen(20, backlog: backlog) } }
+    [2**31 - 1, 2**31, 2**64, -2**31, -2**31 - 1, -2**64, 0, 129].each_with_index do |backlog, i|
+      a.listen(7 + i, backlog: backlog).close
+    end
+    assert_equal [2**31 - 1, -2**31, 32], [2**64, -2**64, 32].map { |backlog| Sallyport::Tunnel.backlog(backlog) }
   end
 
   # A limit on descriptors holds for a whole process, so the accept runs

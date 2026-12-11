@@ -191,13 +191,13 @@ module Sallyport
 
     # Listens on a TCP port of the tunnel's addresses, and returns the
     # Listener. At most +backlog+ connections, and no more than 128, wait
-    # to be accepted. One that would be one more gets no answer, and its
-    # peer tries again.
+    # to be accepted, and a backlog of less than 1 is taken as 1. One that
+    # would be one more gets no answer, and its peer tries again.
     #
     # Raises Errno::EADDRINUSE if the tunnel listens on the port already.
     def listen(port, backlog: 32)
       port = self.class.port(port)
-      backlog = Integer(backlog)
+      backlog = self.class.backlog(backlog)
       # The wait for the lock can be interrupted. From the call until the
       # descriptor is held here, an exception from another thread waits.
       # It is raised as the masked block ends, and the descriptor is
@@ -309,6 +309,16 @@ module Sallyport
       raise ArgumentError, "#{port.inspect} is not a TCP port" unless port.is_a?(Integer) && port.between?(1, 65_535)
 
       port
+    end
+
+    # Returns a backlog as the library takes it, as a C int. The library
+    # holds a backlog to a range that lies inside that of an int. So an
+    # Integer past the range of an int is taken as the end of that range
+    # on its side, and the library makes of it what it would of the
+    # Integer.
+    def self.backlog(backlog) # :nodoc:
+      bits = 8 * Fiddle::SIZEOF_INT - 1
+      Integer(backlog).clamp(-2**bits, 2**bits - 1)
     end
 
     # Writes one address or network. An IPAddr keeps its prefix apart from
