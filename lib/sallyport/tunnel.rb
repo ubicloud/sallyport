@@ -113,9 +113,11 @@ module Sallyport
     #
     # TLA-wake> \* Each call that asks something of the tunnel's thread is made
     # TLA-wake> \* under the tunnel's lock, and only while the tunnel has its handle.
-    # TLA-wake> CEnter(c) == /\ s.cpc[c] = "idle" /\ s.mon = "none" /\ s.held
-    # TLA-wake>              /\ s' = [s EXCEPT !.mon = c, !.cpc[c] = "push"]
-    # TLA-wake> CReturn(c) == /\ s.cpc[c] = "return" /\ s' = [s EXCEPT !.mon = "none", !.cpc[c] = "done"]
+    # TLA-wake> CEnterTo(r, c) == When(r.cpc[c] = "idle" /\ r.mon = "none" /\ r.held,
+    # TLA-wake>                        [r EXCEPT !.mon = c, !.cpc[c] = "push"])
+    # TLA-wake> CEnter(c) == s' \in CEnterTo(s, c)
+    # TLA-wake> CReturnTo(r, c) == When(r.cpc[c] = "return", [r EXCEPT !.mon = "none", !.cpc[c] = "done"])
+    # TLA-wake> CReturn(c) == s' \in CReturnTo(s, c)
 
     # Connects to a TCP port of an IP address through the tunnel, and
     # returns the connection's Socket.
@@ -210,10 +212,12 @@ module Sallyport
     # TLA-wake> \* begins afterwards. The finalizer takes no lock, and the model
     # TLA-wake> \* leaves it out: it runs when nothing can reach the Tunnel, or when
     # TLA-wake> \* every other thread has ended.
-    # TLA-wake> KEnter == /\ s.kpc = "idle" /\ (s.mon = "none" \/ Fault = "no lock")
-    # TLA-wake>           /\ s' = [s EXCEPT !.mon = IF Fault = "no lock" THEN @ ELSE "closer", !.kpc = "pop"]
-    # TLA-wake> KReturn == /\ s.kpc = "return"
-    # TLA-wake>            /\ s' = [s EXCEPT !.mon = IF Fault = "no lock" THEN @ ELSE "none", !.kpc = "done"]
+    # TLA-wake> KEnterTo(r) == When(r.kpc = "idle" /\ (r.mon = "none" \/ Fault = "no lock"),
+    # TLA-wake>                     [r EXCEPT !.mon = IF Fault = "no lock" THEN @ ELSE "closer", !.kpc = "pop"])
+    # TLA-wake> KEnter == s' \in KEnterTo(s)
+    # TLA-wake> KReturnTo(r) == When(r.kpc = "return",
+    # TLA-wake>                      [r EXCEPT !.mon = IF Fault = "no lock" THEN @ ELSE "none", !.kpc = "done"])
+    # TLA-wake> KReturn == s' \in KReturnTo(s)
 
     # Stops the tunnel. Its listeners stop at once. Each connection is
     # ended as if its Socket had been closed: what was written to it is
@@ -306,9 +310,10 @@ module Sallyport
     # TLA-wake> \* The handle is taken out of the holder before the library is
     # TLA-wake> \* called, and nothing between the two can raise. A tunnel that is
     # TLA-wake> \* closed already has no handle to take.
-    # TLA-wake> KPop == /\ s.kpc = "pop"
-    # TLA-wake>         /\ s' = [s EXCEPT !.held = FALSE,
-    # TLA-wake>                           !.kpc = IF s.held /\ Fault # "lost handle" THEN "stop" ELSE "return"]
+    # TLA-wake> KPopTo(r) == When(r.kpc = "pop",
+    # TLA-wake>                   [r EXCEPT !.held = FALSE,
+    # TLA-wake>                             !.kpc = IF r.held /\ Fault # "lost handle" THEN "stop" ELSE "return"])
+    # TLA-wake> KPop == s' \in KPopTo(s)
 
     # Returns a linger in milliseconds, and no more of them than the
     # library takes.

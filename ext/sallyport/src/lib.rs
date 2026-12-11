@@ -39,12 +39,14 @@ pub struct Handle {
 
 // TLA-wake> \* Handle::pair. The lock makes the test of `dead` and the push one step.
 // TLA-wake> \* A caller that is refused drops both ends of its pair.
-// TLA-wake> CPush(c) == /\ s.cpc[c] = "push"
-// TLA-wake>             /\ s' = IF s.dead THEN [s EXCEPT !.fd[c] = "closed", !.cpc[c] = "return"]
-// TLA-wake>                               ELSE [s EXCEPT !.cmds = @ \cup {c}, !.fd[c] = "queued", !.cpc[c] = "wake"]
+// TLA-wake> CPushTo(r, c) == When(r.cpc[c] = "push",
+// TLA-wake>                       IF r.dead THEN [r EXCEPT !.fd[c] = "closed", !.cpc[c] = "return"]
+// TLA-wake>                       ELSE [r EXCEPT !.cmds = @ \cup {c}, !.fd[c] = "queued", !.cpc[c] = "wake"])
+// TLA-wake> CPush(c) == s' \in CPushTo(s, c)
 // TLA-wake> \* The wake comes after the lock is let go. The thread may have taken the
 // TLA-wake> \* command by then, and may even have ended.
-// TLA-wake> CWake(c) == /\ s.cpc[c] = "wake" /\ s' = Woke([s EXCEPT !.cpc[c] = "return"])
+// TLA-wake> CWakeTo(r, c) == When(r.cpc[c] = "wake", Woke([r EXCEPT !.cpc[c] = "return"]))
+// TLA-wake> CWake(c) == s' \in CWakeTo(s, c)
 impl Handle {
     /// Makes a socket pair, queues the command that carries our end of
     /// it for the tunnel's thread, and returns Ruby's end. An error is an
@@ -148,13 +150,16 @@ pub unsafe extern "C" fn sp_open(
 }
 
 // TLA-wake> \* sp_close tells the thread to stop, wakes it and waits for it to end.
-// TLA-wake> KStop == /\ s.kpc = "stop" /\ s' = [s EXCEPT !.stop = TRUE, !.kpc = "wake"]
-// TLA-wake> KWake == /\ s.kpc = "wake" /\ s' = Woke([s EXCEPT !.kpc = "join"])
-// TLA-wake> KJoin == /\ s.kpc = "join" /\ s.epc = "done" /\ s' = [s EXCEPT !.kpc = "free"]
+// TLA-wake> KStopTo(r) == When(r.kpc = "stop", [r EXCEPT !.stop = TRUE, !.kpc = "wake"])
+// TLA-wake> KStop == s' \in KStopTo(s)
+// TLA-wake> KWakeTo(r) == When(r.kpc = "wake", Woke([r EXCEPT !.kpc = "join"]))
+// TLA-wake> KWake == s' \in KWakeTo(s)
+// TLA-wake> KJoinTo(r) == When(r.kpc = "join" /\ r.epc = "done", [r EXCEPT !.kpc = "free"])
+// TLA-wake> KJoin == s' \in KJoinTo(s)
 // TLA-wake> \* The handle is then dropped, and the eventfd is closed with it. Only
 // TLA-wake> \* this thread knows that nothing is left to use the eventfd.
-// TLA-wake> KFree == /\ s.kpc = "free"
-// TLA-wake>          /\ s' = [s EXCEPT !.open = FALSE, !.freed = TRUE, !.kpc = "return"]
+// TLA-wake> KFreeTo(r) == When(r.kpc = "free", [r EXCEPT !.open = FALSE, !.freed = TRUE, !.kpc = "return"])
+// TLA-wake> KFree == s' \in KFreeTo(s)
 /// Stops a tunnel. Its listeners stop at once. Each connection is ended
 /// as if its descriptor had been closed: what was written to it is sent,
 /// and then the end of the stream, and a write to it fails from then on.

@@ -457,7 +457,8 @@ line describes:
 ```rust
 // TLA-wake> \* The wake comes after the lock is let go. The thread may have taken the
 // TLA-wake> \* command by then, and may even have ended.
-// TLA-wake> CWake(c) == /\ s.cpc[c] = "wake" /\ s' = Woke([s EXCEPT !.cpc[c] = "return"])
+// TLA-wake> CWakeTo(r, c) == When(r.cpc[c] = "wake", Woke([r EXCEPT !.cpc[c] = "return"]))
+// TLA-wake> CWake(c) == s' \in CWakeTo(s, c)
 ```
 
 `tools/tla` gathers the lines of each model into a module and runs TLC on

@@ -94,6 +94,9 @@ pub struct Shared {
 
 // TLA-wake@0> \* Shared::wake adds to the count of the eventfd, and does not wait.
 // TLA-wake@0> Woke(t) == [t EXCEPT !.woken = TRUE]
+// TLA-wake@0> \* Each step is written as the set of the states that it may lead to, so
+// TLA-wake@0> \* that a test can ask the model what may follow a state.
+// TLA-wake@0> When(cond, x) == IF cond THEN {x} ELSE {}
 impl Shared {
     pub fn wake(&self) {
         sys::signal(self.eventfd.as_raw_fd());
@@ -211,16 +214,18 @@ impl Engine {
     }
 
     // TLA-wake> \* The thread takes every queued command at once, under the lock.
-    // TLA-wake> ETake == /\ s.epc = "take"
-    // TLA-wake>          /\ s' = [s EXCEPT !.fd = [c \in Callers |-> IF c \in s.cmds THEN "taken" ELSE s.fd[c]],
-    // TLA-wake>                            !.cmds = {}, !.epc = "handle"]
+    // TLA-wake> ETakeTo(r) == When(r.epc = "take",
+    // TLA-wake>                    [r EXCEPT !.fd = [c \in Callers |-> IF c \in r.cmds THEN "taken" ELSE r.fd[c]],
+    // TLA-wake>                              !.cmds = {}, !.epc = "handle"])
+    // TLA-wake> ETake == s' \in ETakeTo(s)
     // TLA-wake> \* It then does each. The thread keeps the descriptor of a command that
     // TLA-wake> \* is done, for as long as it has more to send on it, or closes it.
-    // TLA-wake> EHandle == /\ s.epc = "handle"
-    // TLA-wake>            /\ IF \E c \in Callers : s.fd[c] = "taken"
-    // TLA-wake>                 THEN \E c \in Callers, to \in {"engine", "closed"} :
-    // TLA-wake>                        s.fd[c] = "taken" /\ s' = [s EXCEPT !.fd[c] = to]
-    // TLA-wake>                 ELSE s' = [s EXCEPT !.epc = "turn"]
+    // TLA-wake> EHandleTo(r) ==
+    // TLA-wake>   LET taken == {c \in Callers : r.fd[c] = "taken"}
+    // TLA-wake>   IN IF r.epc # "handle" THEN {}
+    // TLA-wake>      ELSE IF taken # {} THEN {[r EXCEPT !.fd[c] = to] : c \in taken, to \in {"engine", "closed"}}
+    // TLA-wake>      ELSE {[r EXCEPT !.epc = "turn"]}
+    // TLA-wake> EHandle == s' \in EHandleTo(s)
     /// Takes the commands that have been queued, and does each.
     fn commands(&mut self) {
         let cmds = std::mem::take(&mut *self.shared.cmds.lock().unwrap_or_else(|e| e.into_inner()));
@@ -296,8 +301,8 @@ impl Engine {
     }
 
     // TLA-wake> \* The loop turns until the thread is told to stop.
-    // TLA-wake> ETop == /\ s.epc = "top"
-    // TLA-wake>         /\ s' = [s EXCEPT !.epc = IF s.stop THEN "refuse" ELSE "take"]
+    // TLA-wake> ETopTo(r) == When(r.epc = "top", [r EXCEPT !.epc = IF r.stop THEN "refuse" ELSE "take"])
+    // TLA-wake> ETop == s' \in ETopTo(s)
     pub fn run(mut self) {
         let (udp, v6) = (&self.udp, self.udp_v6);
         self.peers.start(&mut |d, to| sys::udp_send(udp, v6, d, to));
@@ -311,15 +316,18 @@ impl Engine {
 
     // TLA-wake> \* A turn does the thread's work, which the model leaves out, and then
     // TLA-wake> \* waits in poll.
-    // TLA-wake> ETurn == s.epc = "turn" /\ s' = [s EXCEPT !.epc = IF Fault = "late drain" THEN "drain" ELSE "poll"]
+    // TLA-wake> ETurnTo(r) == When(r.epc = "turn", [r EXCEPT !.epc = IF Fault = "late drain" THEN "drain" ELSE "poll"])
+    // TLA-wake> ETurn == s' \in ETurnTo(s)
     // TLA-wake> \* poll returns when the count of the eventfd is not 0, and the count is
     // TLA-wake> \* set to 0 only then. That comes before the commands are next taken. So
     // TLA-wake> \* a wake that it clears never stood for a command that is still to be
     // TLA-wake> \* seen.
-    // TLA-wake> EPoll == /\ s.epc = "poll" /\ (s.woken \/ Ticks)
-    // TLA-wake>          /\ s' = [s EXCEPT !.epc = IF s.woken /\ Fault # "late drain" THEN "drain" ELSE "top"]
-    // TLA-wake> EDrain == /\ s.epc = "drain"
-    // TLA-wake>           /\ s' = [s EXCEPT !.woken = FALSE, !.epc = IF Fault = "late drain" THEN "poll" ELSE "top"]
+    // TLA-wake> EPollTo(r) == When(r.epc = "poll" /\ (r.woken \/ Ticks),
+    // TLA-wake>                    [r EXCEPT !.epc = IF r.woken /\ Fault # "late drain" THEN "drain" ELSE "top"])
+    // TLA-wake> EPoll == s' \in EPollTo(s)
+    // TLA-wake> EDrainTo(r) == When(r.epc = "drain",
+    // TLA-wake>                     [r EXCEPT !.woken = FALSE, !.epc = IF Fault = "late drain" THEN "poll" ELSE "top"])
+    // TLA-wake> EDrain == s' \in EDrainTo(s)
     /// Makes one turn of the loop. It takes what has arrived, moves the
     /// connections, sends what they have to send, and then waits until
     /// there is more to do, or for `most` at the longest.
@@ -447,8 +455,10 @@ impl Engine {
 
     // TLA-wake> \* A tunnel that is told to stop takes no more commands. It then serves
     // TLA-wake> \* its connections until they have ended, or for as long as it may.
-    // TLA-wake> ERefuse == /\ s.epc = "refuse" /\ s' = [Refused(s) EXCEPT !.epc = "linger"]
-    // TLA-wake> ELinger == /\ s.epc = "linger" /\ s' = [s EXCEPT !.epc = "unwind"]
+    // TLA-wake> ERefuseTo(r) == When(r.epc = "refuse", [Refused(r) EXCEPT !.epc = "linger"])
+    // TLA-wake> ERefuse == s' \in ERefuseTo(s)
+    // TLA-wake> ELingerTo(r) == When(r.epc = "linger", [r EXCEPT !.epc = "unwind"])
+    // TLA-wake> ELinger == s' \in ELingerTo(s)
     /// Ends the connections in order, when Ruby has closed the tunnel.
     /// Each is treated as if Ruby had closed its end: what was written to
     /// it is sent, and then a FIN. The thread gives that as long as the
@@ -485,23 +495,30 @@ impl Engine {
 // TLA-wake> \* A panic unwinds from any point of the loop, and the return from run
 // TLA-wake> \* does what a panic does. The commands that were taken and not yet done
 // TLA-wake> \* are dropped first, and each closes its descriptor.
-// TLA-wake> EPanic == /\ MayPanic /\ s.epc \in {"top", "take", "handle", "turn", "poll", "drain", "refuse", "linger"}
-// TLA-wake>           /\ s' = [s EXCEPT !.epc = "unwind"]
-// TLA-wake> EUnwind == /\ s.epc = "unwind"
-// TLA-wake>            /\ s' = [s EXCEPT !.fd = [c \in Callers |-> IF s.fd[c] = "taken" /\ Fault # "closed by hand"
-// TLA-wake>                                                         THEN "closed" ELSE s.fd[c]],
-// TLA-wake>                              !.epc = "drop"]
+// TLA-wake> EPanicTo(r) ==
+// TLA-wake>   When(MayPanic /\ r.epc \in {"top", "take", "handle", "turn", "poll", "drain", "refuse", "linger"},
+// TLA-wake>        [r EXCEPT !.epc = "unwind"])
+// TLA-wake> EPanic == s' \in EPanicTo(s)
+// TLA-wake> EUnwindTo(r) ==
+// TLA-wake>   When(r.epc = "unwind",
+// TLA-wake>        [r EXCEPT !.fd = [c \in Callers |-> IF r.fd[c] = "taken" /\ Fault # "closed by hand"
+// TLA-wake>                                            THEN "closed" ELSE r.fd[c]],
+// TLA-wake>                  !.epc = "drop"])
+// TLA-wake> EUnwind == s' \in EUnwindTo(s)
 // TLA-wake> \* Drop for Engine refuses commands, whatever ended the thread.
-// TLA-wake> EDrop == /\ s.epc = "drop" /\ s' = [Refused(s) EXCEPT !.epc = "fields"]
+// TLA-wake> EDropTo(r) == When(r.epc = "drop", [Refused(r) EXCEPT !.epc = "fields"])
+// TLA-wake> EDrop == s' \in EDropTo(s)
 // TLA-wake> \* The engine's fields are dropped last, and the descriptors that the
 // TLA-wake> \* thread keeps with them. The eventfd is not among them: the handle is
 // TLA-wake> \* the last to hold it. Suppose that the thread closed the eventfd here. A
 // TLA-wake> \* caller may have queued a command and not yet woken the thread. It
 // TLA-wake> \* would then write to a descriptor that is closed, or that is another's
 // TLA-wake> \* by then.
-// TLA-wake> EFields == /\ s.epc = "fields"
-// TLA-wake>            /\ s' = [s EXCEPT !.fd = [c \in Callers |-> IF s.fd[c] = "engine" THEN "closed" ELSE s.fd[c]],
-// TLA-wake>                              !.open = @ /\ Fault # "thread closes", !.epc = "done"]
+// TLA-wake> EFieldsTo(r) ==
+// TLA-wake>   When(r.epc = "fields",
+// TLA-wake>        [r EXCEPT !.fd = [c \in Callers |-> IF r.fd[c] = "engine" THEN "closed" ELSE r.fd[c]],
+// TLA-wake>                  !.open = @ /\ Fault # "thread closes", !.epc = "done"])
+// TLA-wake> EFields == s' \in EFieldsTo(s)
 /// The thread ends when run returns, or with a panic. Either way the
 /// engine is dropped, and every descriptor that the thread holds is
 /// closed with it. Ruby's ends then reach end of file, so a tunnel that
@@ -548,7 +565,7 @@ impl Drop for Engine {
 // it, and with a panic possible at any point.
 //
 // TLA-wake.cfg> SPECIFICATION Spec
-// TLA-wake.cfg> CONSTANTS Callers = {c1, c2}
+// TLA-wake.cfg> CONSTANTS Callers = {"c1", "c2"}
 // TLA-wake.cfg>   MayPanic = TRUE
 // TLA-wake.cfg>   Ticks = FALSE
 // TLA-wake.cfg>   Fault = "none"
@@ -559,7 +576,7 @@ impl Drop for Engine {
 // It is checked with the timer too, and with a third caller.
 //
 // TLA-wake.cfg/ticking> Ticks = TRUE
-// TLA-wake.cfg/three> Callers = {c1, c2, c3}
+// TLA-wake.cfg/three> Callers = {"c1", "c2", "c3"}
 //
 // Each of these variants has a fault that the code avoids, and the model
 // finds each. The thread closes the eventfd as it ends:
