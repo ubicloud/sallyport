@@ -199,7 +199,10 @@ impl TimeStamper {
 
     /// Take time reading and generate a 12 byte timestamp
     pub fn stamp(&self) -> [u8; 12] {
-        const TAI64_BASE: u64 = (1u64 << 62) + 37;
+        // WireGuard in the kernel uses this base, in tai64n_now (noise.c), and so does
+        // wireguard-go, in stamp (tai64n/tai64n.go). A key can then move between them and
+        // this library, and its stamps still go forward.
+        const TAI64_BASE: u64 = (1u64 << 62) + 10;
         let mut ext_stamp = [0u8; 12];
         let stamp = Instant::now().duration_since(self.instant_at_start) + self.duration_at_start;
         ext_stamp[0..8].copy_from_slice(&(stamp.as_secs() + TAI64_BASE).to_be_bytes());
@@ -891,18 +894,17 @@ mod tests {
             .as_secs()
     }
 
-    // This is a fault. The kernel's WireGuard stamps an initiation with the TAI64N label
-    // `2^62 + 10 + t` for the Unix time t, in tai64n_now (noise.c), and so does
-    // wireguard-go, in stamp (tai64n/tai64n.go). The stamp here adds `2^62 + 37`, so it
-    // runs 27 s ahead of theirs.
+    // The kernel's WireGuard stamps an initiation with the TAI64N label `2^62 + 10 + t`
+    // for the Unix time t, in tai64n_now (noise.c), and so does wireguard-go, in stamp
+    // (tai64n/tai64n.go). The stamp here is the same.
     #[test]
-    fn timestamp_runs_27_s_ahead_of_wireguard() {
+    fn timestamp_is_that_of_wireguard() {
         let before = unix_secs();
         let stamp = TimeStamper::new().stamp();
         let after = unix_secs();
         let label = u64::from_be_bytes(stamp[..8].try_into().unwrap());
-        assert!((1u64 << 62) + 37 + before <= label);
-        assert!(label <= (1u64 << 62) + 37 + after);
+        assert!((1u64 << 62) + 10 + before <= label);
+        assert!(label <= (1u64 << 62) + 10 + after);
     }
 
     #[test]
