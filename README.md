@@ -955,6 +955,32 @@ named:
   begins one at once. The kernel's `wg_packet_send_handshake_initiation`
   (send.c) and wireguard-go's `SendHandshakeInitiation` (device/send.go)
   send at most one initiation per REKEY_TIMEOUT.
+- Its timers stamp each event with the time of the last call of
+  `update_timers`, which sallyport makes every 250 ms. They owed a
+  keepalive only for a data message whose stamp was later than that of
+  their last send. So a message that came after a send, and before the
+  next call, had no answer, and its sender began a handshake 15 seconds
+  later. They also sent the keepalive 10 seconds after their last send,
+  however soon after the data. The kernel's `wg_timers_data_received`
+  (timers.c) and wireguard-go's `timersDataReceived` (device/timers.go)
+  count those seconds from the data. The deviation `passive-keepalive`
+  mends both
+  (`data_after_the_last_send_in_one_tick_is_answered_with_a_keepalive`,
+  `a_keepalive_comes_keepalive_timeout_after_the_data`).
+- It begins a handshake when data that it sent has had no answer for 15
+  seconds. It counted those seconds from the last packet that it
+  received, so after a quiet spell of 15 seconds the first packet that it
+  sent brought a handshake at once. The deviation `unanswered-send`
+  counts them from the first data message that has no answer
+  (`a_packet_after_a_quiet_spell_has_time_to_be_answered`).
+- It dropped a session only in `update_timers`, and only once the
+  session was older than 180 seconds, so the session sent and received
+  until the next call after that. The kernel's WireGuard uses no key
+  pair of that age, in `wg_packet_send_staged_packets` (send.c) and
+  `decrypt_packet` (receive.c). The deviation `reject-after-time` drops
+  a session of that age before each data message that is sent or
+  received too
+  (`a_session_is_not_used_once_it_is_reject_after_time_old`).
 - It stamps a handshake initiation 27 seconds ahead of the kernel's
   WireGuard and of wireguard-go. It adds `2^62 + 37` to the Unix time,
   and they add `2^62 + 10`, in `tai64n_now` (noise.c) and in `stamp`
