@@ -112,8 +112,8 @@ pub enum Hangup {
 
 /// carry and step make these calls on a pair, and no others. Pair has
 /// them for the kernel's socket pair. A test in conn.rs has them for a pair
-/// that is the record of the module "pair", and so holds carry to the
-/// model.
+/// that is the record of the module "pair", and so holds carry and greet
+/// to the model.
 pub trait PairCalls {
     fn say(&self, status: u8) -> bool;
     fn read(&mut self, buf: &mut [u8]) -> Took;

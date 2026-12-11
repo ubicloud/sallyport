@@ -287,6 +287,65 @@ fn shake(left: bool, opening: Opening, old: bool) -> Shake {
 // TLA-conn>        [] Shake(t) = "timedout" -> Abort(told("timedout"))
 // TLA-conn>        [] Shake(t) = "abandoned" -> Abort(t)
 // TLA-conn>        [] OTHER -> Rest(t)
+/// What step does with a connection whose handshake is not over.
+enum Begun {
+    /// The connection waits as it is.
+    Waits,
+    /// The connection is open, and Ruby has been told of it.
+    Opens,
+    /// The connection is over for Ruby, and the pass ends so.
+    Ends(Fate),
+}
+
+/// Says what becomes of a connection that Ruby makes, whose handshake is
+/// not over, and tells Ruby when the attempt is over. `old` is whether
+/// the handshake has had SYN_WAIT.
+fn greet(pair: &impl PairCalls, opening: Opening, old: bool) -> Begun {
+    // Ruby has left if it gave up waiting, and closed its end. A tunnel
+    // that is closing has shut the pair down, which is the same to our
+    // end.
+    match shake(pair.hangup() != Hangup::No, opening, old) {
+        Shake::Wait => Begun::Waits,
+        // Ruby reads the status, or the end of the pair if the status
+        // could not be sent. So a connection that Ruby cannot be told of
+        // is not kept.
+        Shake::Done if pair.say(status::OK) => Begun::Opens,
+        Shake::Done => Begun::Ends(Fate::Abort),
+        Shake::Refused => {
+            pair.say(status::REFUSED);
+            Begun::Ends(Fate::Close)
+        }
+        Shake::TimedOut => {
+            pair.say(status::TIMED_OUT);
+            Begun::Ends(Fate::Abort)
+        }
+        Shake::Abandoned => Begun::Ends(Fate::Abort),
+    }
+}
+
+/// Says what becomes of a connection that a peer makes, whose handshake
+/// is not over, from what shake says of it. `send` hands the connection
+/// to Ruby on the pair of its listener, and says what became of it.
+fn admit(shook: Shake, send: impl FnOnce() -> Sent) -> Begun {
+    match shook {
+        Shake::Wait => Begun::Waits,
+        Shake::Done => match send() {
+            Sent::Ok => Begun::Opens,
+            // The listener's pair has no room. The connection waits as it
+            // is, and is offered again at a later turn with a pair that is
+            // made then. Ruby makes room when it takes a connection, and
+            // poll reports the answer that it then sends.
+            Sent::Full => Begun::Waits,
+            // Ruby closed the listener a moment ago.
+            Sent::Gone => Begun::Ends(Fate::Abort),
+        },
+        // The peer finished the handshake, and reset the connection at
+        // once.
+        Shake::Refused => Begun::Ends(Fate::Close),
+        Shake::TimedOut | Shake::Abandoned => Begun::Ends(Fate::Abort),
+    }
+}
+
 /// Moves one connection as far as it will go, through each phase that it
 /// can leave now, and returns the phase that it is then in. `ctl` is the
 /// pair of the listener that a connection in Phase::Listening waits for,
@@ -296,54 +355,27 @@ pub fn step(mut phase: Phase, s: &mut Socket, mut ctl: Option<&mut Ctl>, now: Du
         phase = match phase {
             // sweep removes it.
             Phase::Dead => return phase,
-            Phase::Connecting { pair, since } => {
-                // Ruby has left if it gave up waiting, and closed its
-                // end. A tunnel that is closing has shut the pair down,
-                // which is the same to our end.
-                let left = pair.hangup() != Hangup::No;
-                match shake(left, Sock::opening(s), now - since >= SYN_WAIT) {
-                    Shake::Wait => return Phase::Connecting { pair, since },
-                    // Ruby reads the status, or the end of the pair if
-                    // the status could not be sent. So a connection
-                    // that Ruby cannot be told of is not kept.
-                    Shake::Done if pair.say(status::OK) => Phase::open(pair),
-                    Shake::Done => break Fate::Abort,
-                    Shake::Refused => {
-                        pair.say(status::REFUSED);
-                        break Fate::Close;
-                    }
-                    Shake::TimedOut => {
-                        pair.say(status::TIMED_OUT);
-                        break Fate::Abort;
-                    }
-                    Shake::Abandoned => break Fate::Abort,
-                }
-            }
+            Phase::Connecting { pair, since } => match greet(&pair, Sock::opening(s), now - since >= SYN_WAIT) {
+                Begun::Waits => return Phase::Connecting { pair, since },
+                Begun::Opens => Phase::open(pair),
+                Begun::Ends(fate) => break fate,
+            },
             Phase::Listening { since, .. } => {
-                let old = now - since >= SYN_WAIT;
-                match (shake(ctl.is_none(), Sock::opening(s), old), ctl.as_deref_mut()) {
-                    (Shake::Wait, _) => return phase,
-                    (Shake::Done, Some(ctl)) => {
-                        // The system may have no descriptors to spare.
-                        let Ok((ours, theirs)) = sys::socketpair(libc::SOCK_STREAM) else { break Fate::Abort };
-                        let Some(from) = Sock::peer(s) else { break Fate::Abort };
-                        match ctl.send(&format!("{} {}", from.addr, from.port), &theirs) {
-                            Sent::Ok => Phase::open(Pair::new(ours)),
-                            // The listener's pair has no room. The
-                            // connection waits as it is, and is offered
-                            // again at a later turn with a pair that is
-                            // made then. Ruby makes room when it takes a
-                            // connection, and poll reports the answer
-                            // that it then sends.
-                            Sent::Full => return phase,
-                            // Ruby closed the listener a moment ago.
-                            Sent::Gone => break Fate::Abort,
-                        }
-                    }
-                    // The peer finished the handshake, and reset the
-                    // connection at once.
-                    (Shake::Refused, _) => break Fate::Close,
-                    _ => break Fate::Abort,
+                let shook = shake(ctl.is_none(), Sock::opening(s), now - since >= SYN_WAIT);
+                let mut ours = None;
+                let send = || {
+                    // The system may have no descriptors to spare. Such a
+                    // connection is not kept, as one whose listener Ruby
+                    // closed is not.
+                    let Ok((mine, theirs)) = sys::socketpair(libc::SOCK_STREAM) else { return Sent::Gone };
+                    let (Some(from), Some(ctl)) = (Sock::peer(s), ctl.as_deref_mut()) else { return Sent::Gone };
+                    ours = Some(mine);
+                    ctl.send(&format!("{} {}", from.addr, from.port), &theirs)
+                };
+                match admit(shook, send) {
+                    Begun::Waits => return phase,
+                    Begun::Opens => Phase::open(Pair::new(ours.expect("a connection that Ruby is sent has a pair"))),
+                    Begun::Ends(fate) => break fate,
                 }
             }
             Phase::Open(mut open) => {
@@ -823,6 +855,7 @@ mod tests {
     use super::*;
     use crate::sock::Moved;
     use crate::tlc::fields;
+    use std::cell::Cell;
     use std::collections::HashMap;
 
     // The model says what carry does, and this test holds carry to it. For
@@ -832,7 +865,8 @@ mod tests {
     // it reaches. The test then gives carry, or the step, a pair and a
     // socket that are the records of the modules "pair" and "sock", in
     // each of those states. For a connection whose handshake is not over,
-    // the model gives what shake says, and the test asks shake.
+    // the model gives what shake says and what step then does, and the
+    // test asks shake, and then greet or admit.
     //
     // TLA-conn@95> \* tools/tla writes the elements of Passes for a test in conn.rs, which
     // TLA-conn@95> \* holds carry, its four steps and asks to them. Sight is what those can
@@ -847,7 +881,8 @@ mod tests {
     // TLA-conn@95> \* For an open connection at rest, Passes has the state after a whole
     // TLA-conn@95> \* pass. For one that is at a step, it has the state after that step,
     // TLA-conn@95> \* which Ruby may have come to by acting between two steps. For a
-    // TLA-conn@95> \* connection whose handshake is not over, it has what shake says.
+    // TLA-conn@95> \* connection whose handshake is not over, it has what shake says, and the
+    // TLA-conn@95> \* state after Begin.
     // TLA-conn@95> Passes == CASE s.phase = "open" ->
     // TLA-conn@95>                  {[at |-> s.at, from |-> Sight(s),
     // TLA-conn@95>                    to |-> Sight(IF s.at = "idle" THEN Pass(s) ELSE Whole(s)),
@@ -855,7 +890,8 @@ mod tests {
     // TLA-conn@95>                    caps |-> [pair |-> PairCap, tx |-> TxCap, rx |-> RxCap]]}
     // TLA-conn@95>             [] s.phase \in Early ->
     // TLA-conn@95>                  {[at |-> "shake", from |-> Sight(s), listens |-> s.listens, old |-> s.old,
-    // TLA-conn@95>                    opening |-> K!Opening(s.k), shake |-> Shake(s),
+    // TLA-conn@95>                    opening |-> K!Opening(s.k), shake |-> Shake(s), room |-> s.room,
+    // TLA-conn@95>                    to |-> Sight(Begin(s)), said |-> Begin(s).said,
     // TLA-conn@95>                    caps |-> [pair |-> PairCap, tx |-> TxCap, rx |-> RxCap]]}
     // TLA-conn@95>             [] OTHER -> {}
 
@@ -884,6 +920,9 @@ mod tests {
     /// peer's stream, which is at `for_ruby`.
     #[derive(Debug, PartialEq)]
     struct ModelPair {
+        /// say keeps here the status that Ruby is told. The module has no
+        /// such field.
+        said: Cell<Option<u8>>,
         wrote: usize,
         from_ruby: usize,
         for_ruby: usize,
@@ -899,8 +938,12 @@ mod tests {
 
     impl PairCalls for ModelPair {
         /// The pair takes the status where it would take a write.
-        fn say(&self, _: u8) -> bool {
-            !self.for_shut && self.gone == "no" && self.for_ruby < self.cap
+        fn say(&self, status: u8) -> bool {
+            let says = !self.for_shut && self.gone == "no" && self.for_ruby < self.cap;
+            if says {
+                self.said.set(Some(status));
+            }
+            says
         }
 
         fn read(&mut self, buf: &mut [u8]) -> Took {
@@ -1071,6 +1114,7 @@ mod tests {
         let flag = |name: &str| text(name) == "TRUE";
         let count = |name: &str| text(name).parse::<usize>().unwrap();
         let pair = ModelPair {
+            said: Cell::new(None),
             wrote: count("sock.tx") + count("pair.fromRuby"),
             from_ruby: count("pair.fromRuby"),
             for_ruby: count("pair.forRuby"),
@@ -1137,15 +1181,53 @@ mod tests {
         for line in passes.lines() {
             let f = fields(line);
             if f["at"] == "shake" {
-                let (pair, _, _, _, phase) = sight(&f, "from", (0, 0));
-                let left = if phase == "connecting" { pair.hangup() != Hangup::No } else { f["listens"] == "FALSE" };
+                let (pair, mut sock, left, wait, phase) = sight(&f, "from", (0, 0));
+                let gone = if phase == "connecting" { pair.hangup() != Hangup::No } else { f["listens"] == "FALSE" };
                 let opening = match f["opening"].as_str() {
                     "pending" => Opening::Pending,
                     "done" => Opening::Done,
                     _ => Opening::Failed,
                 };
-                let said = format!("{:?}", shake(left, opening, f["old"] == "TRUE")).to_lowercase();
+                let old = f["old"] == "TRUE";
+                let said = format!("{:?}", shake(gone, opening, old)).to_lowercase();
                 assert_eq!(said, f["shake"], "shake says otherwise in {line}");
+                // step goes on as Begin says. The listener's pair takes the
+                // connection if it has room, and the model then has Ruby
+                // told "ok".
+                let begun = if phase == "connecting" {
+                    greet(&pair, opening, old)
+                } else {
+                    let room = f["room"] == "TRUE";
+                    admit(shake(gone, opening, old), || {
+                        pair.said.set(room.then_some(status::OK));
+                        if room {
+                            Sent::Ok
+                        } else {
+                            Sent::Full
+                        }
+                    })
+                };
+                // step resets the socket of a connection that it aborts.
+                let phase = match begun {
+                    Begun::Waits => phase,
+                    Begun::Opens => "open".into(),
+                    Begun::Ends(fate) => {
+                        if let Fate::Abort = fate {
+                            sock.abort();
+                        }
+                        "dead".into()
+                    }
+                };
+                let told = match pair.said.take() {
+                    None => "none",
+                    Some(status::OK) => "ok",
+                    Some(status::REFUSED) => "refused",
+                    Some(status::TIMED_OUT) => "timedout",
+                    Some(other) => panic!("the model has no status {other}"),
+                };
+                let after = counts((pair, sock, left, wait, phase));
+                let want = (counts(sight(&f, "to", (0, 0))), f["said"].as_str());
+                assert_eq!((after, told), want, "step begins otherwise from {line}");
                 continue;
             }
             // Each ring of the socket may begin at any place in its

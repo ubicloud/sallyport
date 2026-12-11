@@ -191,7 +191,7 @@ socket.
 | `rake vpp`, then `sudo env "PATH=$PATH" ruby -Ilib -Itest test/test_vpp.rb` | The tests against VPP, which the task fetches as packages for Ubuntu 24.04. | root, ethtool |
 | `rake tla` | TLC on the TLA+ models. The task fetches TLC. | Java |
 | `rake tla:large` | TLC on the large variants of the models, which takes about a quarter of an hour on thirty cores. | Java |
-| `rake conform` | The code that moves the bytes of a connection, in every state that TLC reaches of the model of it. Then the sockets of the copy of smoltcp, which may do only what TLC says that the model `ack` allows. | Java, Cargo |
+| `rake conform` | The code that begins a connection and moves its bytes, in every state that TLC reaches of the model of it. Then the sockets of the copy of smoltcp, which may do only what TLC says that the model `ack` allows. | Java, Cargo |
 | `rake vendored` | The tests that smoltcp and boringtun have of their own, on the copies in `ext/sallyport/vendor`. First `rake deviations` checks that each change of a copy is of a deviation that has a class, and that the copies are laid out as rustfmt lays them out. | Cargo, the whole history |
 
 The tests against another implementation put it in a ring. A test writes
@@ -304,7 +304,10 @@ the storage where the two rings can begin. In the model Ruby acts
 between two steps, so each step is run in the states that Ruby can bring
 about before it. A change that makes `carry` do otherwise than the model
 says fails that test. The test holds `shake` to the model in the same
-way, which is the function that decides what has become of a handshake.
+way, which is the function that decides what has become of a handshake,
+and then `greet` and `admit`, which decide what `step` does with the
+handshake: whether the connection opens, what Ruby is told, and whether
+the socket is reset.
 
 The copy of smoltcp is held to `ack` by a test of its own, which `rake
 conform` runs too. TLC writes each step that the model allows a socket,
