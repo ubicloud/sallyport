@@ -94,6 +94,10 @@ thread's answer from it.
   the tunnel waits for the close as well.
 - `connect` takes an IP address, because a tunnel has no resolver. The
   host name of a peer's endpoint is resolved once, when the tunnel starts.
+- On a system that has no IPv6, the tunnel's UDP socket is an IPv4 one,
+  and a peer at an IPv6 endpoint is not reached. Nothing says so: the
+  tunnel starts and lists the endpoint, no handshake comes, and a
+  connection to the peer times out.
 - A `Sallyport::Socket` is a `UNIXSocket`. Its `remote_address` is the
   peer's address and port. Its `local_address` is not an address of the
   tunnel, and a TCP option that is set on it has no effect.
