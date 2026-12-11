@@ -60,15 +60,16 @@ class TestTCP < Minitest::Test
     assert_equal 22, Sallyport::Tunnel.port("022")
   end
 
-  # IPAddr and getaddrinfo(3) take a link-local IPv6 address with a zone,
-  # which names an interface of the system. The library refuses it with
-  # EINVAL, as it refuses what is not an IP address, so connect raises
-  # Errno::EINVAL. This is the fault: connect raises SocketError for a host
-  # that is not an IP address, and a tunnel has no interfaces.
-  def test_an_address_with_a_zone_raises_einval
+  # A zone names an interface of the system, such as the one that a
+  # link-local IPv6 address is on. A tunnel has no interfaces, so connect
+  # takes no address with a zone, whether or not the system has the
+  # interface.
+  def test_an_address_with_a_zone_raises_socket_error
     a, = pair
-    e = assert_raises(Errno::EINVAL) { a.connect("fe80::2%lo", 7) }
-    assert_equal "Invalid argument - fe80::2%lo port 7", e.message
+    ["fe80::2%lo", "fe80::2%nosuch", "fd09::2%lo", "::ffff:10.9.0.2%lo"].each do |host|
+      e = assert_raises(SocketError) { a.connect(host, 7) }
+      assert_equal "#{host.inspect} has a zone, and an address in a tunnel has none", e.message
+    end
   end
 
   def test_closing_a_tunnel_ends_an_attempt

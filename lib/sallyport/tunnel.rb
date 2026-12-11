@@ -139,7 +139,8 @@ module Sallyport
     # seconds, or in two minutes if that is less. No peer can have an
     # address of the tunnel, or a loopback, multicast, broadcast or
     # unspecified address. Raises SocketError if +host+ is not an IP
-    # address, and Errno::ENETDOWN if the tunnel has failed.
+    # address or has a zone, as "fe80::1%eth0" has, and Errno::ENETDOWN
+    # if the tunnel has failed.
     def connect(host, port, timeout: 30)
       port = self.class.port(port)
       # An address is asked for, and never a name: a tunnel has no
@@ -147,9 +148,13 @@ module Sallyport
       # "010.9.0.2" is 8.9.0.2, "10.9.2" is 10.9.0.2 and "" is 0.0.0.0.
       # IPAddr takes none of these.
       begin
-        IPAddr.new(host.to_s)
+        address = IPAddr.new(host.to_s)
       rescue IPAddr::Error
         raise SocketError, "#{host.inspect} is not an IP address"
+      end
+      # A zone names an interface of the system, and a tunnel has none.
+      if address.ipv6? && address.zone_id
+        raise SocketError, "#{host.inspect} has a zone, and an address in a tunnel has none"
       end
       remote = Addrinfo.getaddrinfo(host.to_s, port, nil, :STREAM, nil, ::Socket::AI_NUMERICHOST).first
       # ::ffff:10.9.0.1 is the IPv4 address 10.9.0.1 in IPv6's writing.
