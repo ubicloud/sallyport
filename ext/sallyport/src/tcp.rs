@@ -167,6 +167,8 @@ struct Listener {
     /// Ruby has answered on the pair or closed it, or it is time to
     /// look.
     cause: bool,
+    /// The epoll set holds the pair.
+    watched: bool,
 }
 
 pub struct Stack {
@@ -318,8 +320,8 @@ impl Stack {
             self.listened += 1;
             // The pair is watched for Ruby accepting a connection and for
             // Ruby closing the listener.
-            sys::watch(self.set.as_raw_fd(), ctl.raw(), libc::POLLIN, LISTENER | self.listened, false);
-            self.listeners.push(Listener { id: self.listened, port, ctl, backlog, cause: false });
+            let watched = sys::watch(self.set.as_raw_fd(), ctl.raw(), libc::POLLIN, LISTENER | self.listened, false);
+            self.listeners.push(Listener { id: self.listened, port, ctl, backlog, cause: false, watched });
         }
     }
 
@@ -663,14 +665,16 @@ impl Stack {
     /// connection that waits for a listener is stepped after the listener.
     fn pump(&mut self) {
         self.stir();
+        let set = self.set.as_raw_fd();
         let mut stirred = Vec::new();
         for l in self.listeners.iter_mut().filter(|l| l.cause) {
             l.cause = false;
+            // The set is asked again for a pair that it refused.
+            l.watched = l.watched || sys::watch(set, l.ctl.raw(), libc::POLLIN, LISTENER | l.id, false);
             l.ctl.credit();
             stirred.push(l.id);
         }
         self.listeners.retain(|l| !(stirred.contains(&l.id) && l.ctl.ended()));
-        let set = self.set.as_raw_fd();
         for c in self.conns.iter_mut().filter(|c| c.cause) {
             c.cause = false;
             let s = self.sockets.get_mut::<Socket>(c.handle);
@@ -687,15 +691,22 @@ impl Stack {
             };
             c.phase = step(phase, s, ctl, self.clock, self.closing);
             // The set is told what to watch the pair for from now on. A
-            // pair that is closed has left the set by itself.
+            // pair that is closed has left the set by itself. A pair that
+            // the set refused is not recorded, so the next pass asks the
+            // set to add it again.
             let watch = c.phase.watch(|tail| Sock::asks(s, tail)).map(|p| (p.fd, p.events));
-            match (c.watched, watch) {
-                (was, now) if was == now => {}
-                (was, Some((fd, events))) => sys::watch(set, fd, events, c.id, was.is_some_and(|(old, _)| old == fd)),
-                (Some((fd, _)), None) if !matches!(c.phase, Phase::Dead) => sys::unwatch(set, fd),
-                _ => {}
-            }
-            c.watched = watch;
+            c.watched = match (c.watched, watch) {
+                (was, now) if was == now => now,
+                (was, Some((fd, events))) => {
+                    let change = was.is_some_and(|(old, _)| old == fd);
+                    sys::watch(set, fd, events, c.id, change).then_some((fd, events))
+                }
+                (Some((fd, _)), None) if !matches!(c.phase, Phase::Dead) => {
+                    sys::unwatch(set, fd);
+                    None
+                }
+                _ => None,
+            };
         }
     }
 
@@ -2585,48 +2596,45 @@ mod tests {
         (a.conns.iter().map(|c| c.cause).collect(), a.listeners.iter().map(|l| l.cause).collect())
     }
 
-    // The set refuses to watch the pair of A's connection. The stack goes
-    // on as if the set held the pair, and asks it only to change what it
-    // watches for. That fails too. So what Ruby writes waits for the pass
-    // over every connection, four times a second, for the life of the
-    // connection. This is the fault: the stack should ask the set again.
+    // The set refuses to watch the pair of A's connection. The stack
+    // records no watch, and asks the set again on the connection's next
+    // pass, which the handshake gives it. From then on the set reports
+    // what Ruby writes, and the bytes do not wait for the pass over every
+    // connection.
     #[test]
-    fn a_pair_that_the_epoll_set_refused_is_never_watched() {
+    fn a_pair_that_the_epoll_set_refused_is_watched_from_the_next_pass() {
         let (mut a, mut b) = (stack(A), stack(B));
         let listener = listen(&mut b, 7, 4);
         assert_eq!(message(&listener), Some(vec![status::OK]));
         refuse_the_next_watch();
         let mut client = connect(&mut a, B, 7);
+        a.turn();
+        assert_eq!(a.conns[0].watched, None, "the set refused the pair");
         settle(&mut a, &mut b);
         assert_eq!(read(&mut client), (vec![status::OK], false));
         let mut server = accept(&listener);
         settle(&mut a, &mut b);
-        for _ in 0..2 {
-            client.write_all(b"from Ruby").unwrap();
-            assert_eq!(heard(&mut a), (vec![false], vec![]));
-            age(&mut a, CHECK);
-            settle(&mut a, &mut b);
-            assert_eq!(read(&mut server), (b"from Ruby".to_vec(), false));
-        }
-        assert!(a.conns[0].watched.is_some(), "the stack takes the pair for one that the set holds");
+        client.write_all(b"from Ruby").unwrap();
+        assert_eq!(heard(&mut a), (vec![true], vec![]));
+        settle(&mut a, &mut b);
+        assert_eq!(read(&mut server), (b"from Ruby".to_vec(), false));
     }
 
-    // The set refuses to watch the pair of a listener. Ruby closes the
-    // listener, and the stack finds it closed only on the pass over every
-    // connection. That pass does not ask the set again either. This is
-    // the fault: what Ruby does on the pair of a listener that the set
-    // refused waits for that pass, for the life of the listener.
+    // The set refuses to watch the pair of a listener. The listener's
+    // next pass asks the set again, and the set then reports that Ruby
+    // closed the listener.
     #[test]
-    fn a_listener_that_the_epoll_set_refused_is_never_watched() {
+    fn a_listener_that_the_epoll_set_refused_is_watched_from_its_next_pass() {
         let mut a = stack(A);
         let first = listen(&mut a, 7, 4);
         refuse_the_next_watch();
         let refused = listen(&mut a, 8, 4);
         assert_eq!([message(&first), message(&refused)], [Some(vec![status::OK]), Some(vec![status::OK])]);
+        assert_eq!(a.listeners.iter().map(|l| l.watched).collect::<Vec<_>>(), [true, false]);
         age(&mut a, CHECK);
         a.turn();
         drop((first, refused));
-        assert_eq!(heard(&mut a), (vec![], vec![true, false]));
+        assert_eq!(heard(&mut a), (vec![], vec![true, true]));
     }
 
     #[test]

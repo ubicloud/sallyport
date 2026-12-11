@@ -113,15 +113,17 @@ thread_local! {
 /// Puts a descriptor into an epoll set, or changes what is watched for
 /// on one that is in the set. The set reports a hangup and an error
 /// whatever it is asked, as poll does. A descriptor leaves the set when
-/// it is closed.
-pub fn watch(set: RawFd, fd: RawFd, events: libc::c_short, name: u64, change: bool) {
+/// it is closed. Returns whether the set did as it was asked. It refuses
+/// to add a descriptor when the user watches as many as the system lets
+/// a user watch, or when the kernel has no memory for it.
+pub fn watch(set: RawFd, fd: RawFd, events: libc::c_short, name: u64, change: bool) -> bool {
     #[cfg(test)]
     if REFUSED_WATCHES.with(|left| left.replace(left.get().saturating_sub(1))) > 0 {
-        return;
+        return false;
     }
     let mut event = libc::epoll_event { events: events as u32, u64: name };
     let how = if change { libc::EPOLL_CTL_MOD } else { libc::EPOLL_CTL_ADD };
-    unsafe { libc::epoll_ctl(set, how, fd, &raw mut event) };
+    unsafe { libc::epoll_ctl(set, how, fd, &raw mut event) == 0 }
 }
 
 /// Takes a descriptor out of an epoll set.
