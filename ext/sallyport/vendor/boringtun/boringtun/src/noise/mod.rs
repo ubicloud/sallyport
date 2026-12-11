@@ -1203,6 +1203,25 @@ mod tests {
         assert!(is_keepalive(&keepalives[0]));
     }
 
+    // This is a fault. We have received nothing for longer than KEEPALIVE_TIMEOUT +
+    // REKEY_TIMEOUT, and send a packet. We begin a handshake at the next call of
+    // update_timers, as if the packet had had no answer for that long. WireGuard counts
+    // the time from the packet.
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn a_packet_after_a_quiet_spell_brings_a_handshake_at_once() {
+        let (mut my_tun, _their_tun) = create_two_tuns_and_handshake();
+        let mut my_dst = [0u8; 2048];
+        assert!(tick_for(&mut my_tun, 20).is_empty());
+        let data = sent(my_tun.encapsulate(&create_ipv4_udp_packet(), &mut my_dst));
+        assert!(matches!(
+            Tunn::parse_incoming_packet(&data),
+            Ok(Packet::PacketData(_))
+        ));
+        mock_instant::MockClock::advance(Duration::from_millis(250));
+        update_timer_results_in_handshake(&mut my_tun);
+    }
+
     #[test]
     fn one_ip_packet() {
         let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
