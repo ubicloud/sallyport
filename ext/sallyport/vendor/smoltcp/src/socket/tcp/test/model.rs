@@ -35,12 +35,19 @@
 //! its remote has room for. It says of the duplicate ACKs that a socket has
 //! had only whether they are three. So in each part a socket sends with no
 //! cap on its congestion window, and with each cap that leaves room for
-//! fewer octets. A segment that has no data and is no reset arrives also
-//! as the third duplicate ACK, with a FIN or without. In the second part,
-//! the transmit buffer of a socket that sends begins at each place in its
-//! storage, since a segment ends where the storage does. So the second part
-//! goes both ways: each outcome that the model allows at a step must be one
-//! that a socket made for the step comes to.
+//! fewer octets. The first part searches twice. In one search its sockets
+//! have no congestion controller, so that the caps give them each window
+//! that one could. In the other they have Cubic, as the sockets of the
+//! library do, and the caps narrow its window, so that a window that Cubic
+//! leaves too narrow for a step of the file fails the test. The sockets of
+//! the second part have Cubic too. Its window begins wider than the octets
+//! that a socket of the file has in flight and may send. A segment that has
+//! no data and is no reset arrives also as the third duplicate ACK, with a
+//! FIN or without. In the second part, the transmit buffer of a socket that
+//! sends begins at each place in its storage, since a segment ends where
+//! the storage does. So the second part goes both ways: each outcome that
+//! the model allows at a step must be one that a socket made for the step
+//! comes to.
 //!
 //! A line of the file is a record, as TLC prints one. Its field `c` is the
 //! constants of a configuration of the model, and its field `act` names
@@ -874,17 +881,26 @@ impl<'a> World<'a> {
     /// The sockets when the handshake is over. A handshake makes them where
     /// it can, and the test makes them elsewhere, by what the model says of
     /// them. The end that took the connection has then sent its SYN-ACK
-    /// alone, and a socket remembers no edge of a window for a SYN.
+    /// alone, and a socket remembers no edge of a window for a SYN. The
+    /// sockets have the congestion controller of a new socket where
+    /// `controlled` says so, which is Cubic in the library, and else none.
+    /// The window of a socket that has none changes only what
+    /// `cwnd_remaining` gives, and the caps give each.
     fn new(
         steps: &'a Steps,
         c: &'a Value,
         new: [Option<&'a Value>; 2],
+        controlled: bool,
         cx: &mut Context,
     ) -> World<'a> {
-        Self::shaken(steps, c, new, cx).unwrap_or_else(|| {
+        let mut world = Self::shaken(steps, c, new, cx).unwrap_or_else(|| {
             let ends = [0, 1].map(|e| new[e].map(|k| Self::end(c, e, k, e == 0, 0, 1)));
             Self::of(steps, c, new, ends)
-        })
+        });
+        for end in world.ends.iter_mut().flatten().filter(|_| !controlled) {
+            end.socket.set_congestion_control(CongestionControl::None);
+        }
+        world
     }
 
     /// Two sockets that a handshake on the path joins, each with the octets
@@ -1140,10 +1156,11 @@ impl<'a> World<'a> {
     /// duplicate ACKs, the ACK number that they repeat, whether a fast
     /// retransmission is pending, and the congestion window. A window of as
     /// many octets as an end has to send limits nothing, and counts as any
-    /// wider one. The state leaves out the clock, the estimate of the
-    /// round-trip time and the rest of the congestion controller. Those
-    /// change the time of a timer and how the congestion window grows, so
-    /// the search can miss a state that they alone lead to.
+    /// wider one, as that of a socket that has no congestion controller
+    /// does. The state leaves out the clock, the estimate of the round-trip
+    /// time and the rest of the controller. Those change the time of a timer
+    /// and how the window grows, so the search can miss a state that they
+    /// alone lead to.
     fn state(&self) -> String {
         let ends = [0, 1].map(|e| {
             if self.ends[e].is_none() {
@@ -1315,7 +1332,12 @@ impl<'a> World<'a> {
     /// with no cap on its congestion window, and with each cap that leaves
     /// room for fewer octets than a segment and the stream of the end have.
     /// A socket that has no octet in flight has room for one at the least.
-    /// After a retransmission timeout, the socket has none in flight.
+    /// After a retransmission timeout, the socket has none in flight. With
+    /// no cap, a socket sends what it sends with any window that has room
+    /// for a segment and the stream, and with the cap of the octets in
+    /// flight what it sends with a window that has no room. So a socket
+    /// that has no congestion controller sends with the caps what it sends
+    /// with any window.
     fn caps(&self, e: usize) -> Caps {
         let s = &self.at(e).socket;
         let most = size(self.c, "mss", e).min(size(self.c, "data", e)) as usize;
@@ -1793,10 +1815,11 @@ fn each(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
 /// that is tried from it. Where the path does not let a timer, a tick or a
 /// timeout come, the search has each that the file has a step for happen
 /// all the same, once for each socket that it tells apart, and does not go
-/// on from there.
-fn explore(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
+/// on from there. The sockets have the congestion controller of a new
+/// socket where `controlled` says so, and else none.
+fn explore(steps: &Steps, c: &Value, controlled: bool, cx: &mut Context) -> usize {
     let new = new(steps, c);
-    let first = World::new(steps, c, new, cx);
+    let first = World::new(steps, c, new, controlled, cx);
     for (e, new) in new.iter().enumerate() {
         if let Some(new) = new {
             assert_eq!(first.socket(e), **new, "the new socket of {}", ENDS[e]);
@@ -1819,7 +1842,7 @@ fn explore(steps: &Steps, c: &Value, cx: &mut Context) -> usize {
         }
         events.reverse();
         let again = |cx: &mut Context| {
-            let mut world = World::new(steps, c, new, cx);
+            let mut world = World::new(steps, c, new, controlled, cx);
             for event in &events {
                 let (sent, _) = world.happen(cx, *event).expect("an event that passed");
                 world.carry(*event, sent);
@@ -1943,6 +1966,10 @@ fn does_only_what_the_model_allows() {
     // Of the configurations that have two sockets, the steps that the
     // searches came to, and all their steps.
     let searched = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    // The second search has the congestion controller that a new socket
+    // has, which the features of the library make Cubic.
+    let buffer = || SocketBuffer::new(Vec::new());
+    let control = Socket::new(buffer(), buffer()).congestion_control();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     std::thread::scope(|scope| {
         for _ in 0..threads.min(configurations.len()) {
@@ -1965,15 +1992,21 @@ fn does_only_what_the_model_allows() {
                         break;
                     };
                     let c = &configurations[at];
-                    let states = explore(&steps, c, &mut cx);
+                    let states = explore(&steps, c, false, &mut cx);
+                    let controlled = (control != CongestionControl::None)
+                        .then(|| explore(&steps, c, true, &mut cx));
                     if has_socket(c, 0) && has_socket(c, 1) {
                         let counts = steps.counts(c);
                         for (n, count) in searched.iter().zip(counts) {
                             n.fetch_add(count, Ordering::Relaxed);
                         }
                     }
+                    let with = controlled.map_or(String::new(), |n| {
+                        format!(" and to {n} with {control:?}")
+                    });
                     let mut text = format!(
-                        "{c}\n  the search came to {states} states, and to these of the steps: {}\n",
+                        "{c}\n  the searches came to {states} states with no congestion controller{with}, \
+                         and to these of the steps: {}\n",
                         steps.met(c)
                     );
                     if World::shaken(&steps, c, new(&steps, c), &mut cx).is_some() {
