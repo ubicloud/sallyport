@@ -193,7 +193,7 @@ socket.
 | `rake vpp`, then `sudo env "PATH=$PATH" ruby -Ilib -Itest test/test_vpp.rb` | The tests against VPP, which the task fetches as packages for Ubuntu 24.04. | root, ethtool |
 | `rake tla` | TLC on the TLA+ models. The task fetches TLC. | Java |
 | `rake tla:large` | TLC on the large variants of the models, which takes about a quarter of an hour on thirty cores. | Java |
-| `rake conform` | A socket pair of the kernel, in each state of the module `pair` that a test can bring about, and a listener's socket pair, in each state of the module `ctl` that the model `ctls` reaches. Then the code that begins a connection and moves its bytes, in every state that TLC reaches of the model of it, and the code that decides what the loop does to a connection outside a pass. Then the stack with sockets of smoltcp, in each state in which the loop sends what a socket owes, removes a connection or resets it. Then the listener of the stack, in each state of the model `listen` that a test can bring about. Then the threads of a tunnel, in each step of the model `wake` that a test can bring about, and Ruby's part of those steps. Then the sockets of the copy of smoltcp, which may do only what TLC says that the model `ack` allows. | Java, Cargo |
+| `rake conform` | A socket pair of the kernel, in each state of the module `pair` that a test can bring about, and a listener's socket pair, in each state of the module `ctl` that the model `ctls` reaches. Then the code that begins a connection and moves its bytes, in every state that TLC reaches of the model of it, and the code that decides what the loop does to a connection outside a pass. Then the stack with sockets of smoltcp, in each state in which the loop sends what a socket owes, removes a connection or resets it, and in each in which something wakes a connection that sleeps. Then the listener of the stack, in each state of the model `listen` that a test can bring about. Then the threads of a tunnel, in each step of the model `wake` that a test can bring about, and Ruby's part of those steps. Then the sockets of the copy of smoltcp, which may do only what TLC says that the model `ack` allows. | Java, Cargo |
 | `rake vendored` | The tests that smoltcp and boringtun have of their own, on the copies in `ext/sallyport/vendor`. First `rake deviations` checks that each change of a copy is of a deviation that has a class, and that the copies are laid out as rustfmt lays them out. | Cargo, the whole history |
 
 The tests against another implementation put it in a ring. A test writes
@@ -373,6 +373,24 @@ has a reset to send, which the stack must send, and the sweep must not
 wait for it. The sweep must remove the dead connection. Where the two
 ends may have ended their streams in either order, the test brings the
 socket to the state of smoltcp that each order leaves.
+
+Another test of real sockets holds what gives a connection cause for a
+pass. TLC writes, for each state in which a connection sleeps, each step
+that would wake it: Ruby writes, reads, shuts or closes its end, a
+packet comes, a time comes, the listener closes or Ruby takes a
+connection from it, or the tunnel closes. A line has the phase of the
+connection. Of an open connection, it also has what poll is asked of
+the pair, whether Ruby has left, whether the connection waits for the
+peer's FIN alone, and whether Ruby has ended its stream. For each line,
+the test brings a connection to rest in that state, and the stack must
+have the connection so. Nothing that the stack takes in or that poll
+reports may give the connection cause then. The test then has the step
+happen. For a time, the stack's clock goes on, and the socket times out
+where the peer is silent. The loop finds that a time has come when it
+looks at every connection, as it does every quarter of a second, and in
+the test it looks only after a time. Once the stack has taken in the
+packets and looked at what poll reported, the connection must have
+cause for a pass, or be gone where the model removes it.
 
 The listener of the stack is held to `listen` by a test of real sockets.
 `rake conform` has TLC write each step that the model has from each

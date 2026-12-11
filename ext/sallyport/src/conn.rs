@@ -67,7 +67,7 @@ pub struct Open<P = Pair> {
     pub left: Option<Duration>,
     /// Since when the connection has waited for nothing but the peer's
     /// FIN: Ruby has left, and the peer has acknowledged our FIN.
-    wait: Option<Duration>,
+    pub wait: Option<Duration>,
     /// The tail holds what the peer sent last and Ruby has yet to be
     /// given, once that is taken out of the socket's buffer.
     pub tail: VecDeque<u8>,
@@ -945,9 +945,38 @@ mod tests {
     // TLA-conn@95> \* in conn.rs holds forsake, finish and swept to the lines of orphan,
     // TLA-conn@95> \* finish and sweep. One in tcp.rs holds the stack to the lines of
     // TLA-conn@95> \* dispatch, finish and sweep: the poll of a turn, with the sweep after
-    // TLA-conn@95> \* it, abort, with the poll after it, and the sweep.
+    // TLA-conn@95> \* it, abort, with the poll after it, and the sweep. Another holds what
+    // TLA-conn@95> \* gives a connection cause for a pass to the lines of wake.
     // TLA-conn@95> PairSight(p) == [f \in DOMAIN p \ {"quota"} |-> p[f]]
     // TLA-conn@95> SockSight(k) == [f \in DOMAIN k \ {"quota"} |-> k[f]]
+    // TLA-conn@95> \* Comes holds what may come to a connection that is asleep. Each is
+    // TLA-conn@95> \* named by its step, of the model or of the module "pair" or "sock",
+    // TLA-conn@95> \* which Ruby and the peer take. The lines of wake are those of the
+    // TLA-conn@95> \* steps that wake the connection.
+    // TLA-conn@95> ByRuby(by, S) == {[by |-> by, to |-> [s EXCEPT !.p = p]] : p \in S}
+    // TLA-conn@95> ByPeer(by, S) == {[by |-> by, to |-> Arrives(k)] : k \in S}
+    // TLA-conn@95> Kicked == {"TimesOut", "Ages", "Late", "ListenerCloses", "RubyAccepts", "Orphan"}
+    // TLA-conn@95> Comes ==
+    // TLA-conn@95>        (IF s.phase = "open"
+    // TLA-conn@95>         THEN ByRuby("Writes", P!Writes(s.p)) \cup ByRuby("Reads", P!Reads(s.p)) \cup ByRuby("Shuts", P!Shuts(s.p))
+    // TLA-conn@95>         ELSE {})
+    // TLA-conn@95>   \cup (IF s.phase \in {"connecting", "open"} THEN ByRuby("Closes", P!Closes(s.p)) ELSE {})
+    // TLA-conn@95>   \cup ByPeer("PeerAnswers", K!PeerAnswers(s.k)) \cup ByPeer("PeerRefuses", K!PeerRefuses(s.k))
+    // TLA-conn@95>   \cup ByPeer("PeerSends", K!PeerSends(s.k)) \cup ByPeer("PeerAcks", K!PeerAcks(s.k))
+    // TLA-conn@95>   \cup ByPeer("PeerAcksFin", K!PeerAcksFin(s.k)) \cup ByPeer("PeerFins", K!PeerFins(s.k))
+    // TLA-conn@95>   \cup ByPeer("PeerResets", K!PeerResets(s.k))
+    // TLA-conn@95>   \cup {[by |-> by, to |-> [s EXCEPT !.kick = TRUE]] :
+    // TLA-conn@95>         by \in {by \in Kicked : CASE by = "TimesOut" -> ENABLED TimesOut
+    // TLA-conn@95>                                    [] by = "Ages" -> ENABLED Ages
+    // TLA-conn@95>                                    [] by = "Late" -> ENABLED Late
+    // TLA-conn@95>                                    [] by = "ListenerCloses" -> ENABLED ListenerCloses
+    // TLA-conn@95>                                    [] by = "RubyAccepts" -> ENABLED RubyAccepts
+    // TLA-conn@95>                                    [] by = "Orphan" -> ENABLED Orphan}}
+    // TLA-conn@95> \* Polled is what poll is asked of a connection's pair, and whether poll
+    // TLA-conn@95> \* watches the pair. A connection that Ruby makes is watched for Ruby
+    // TLA-conn@95> \* giving it up, and one that waits for its listener has no pair.
+    // TLA-conn@95> Polled(t) == IF t.phase = "open" THEN [read |-> AskIn(t), write |-> AskOut(t), watched |-> Watched(t)]
+    // TLA-conn@95>              ELSE [read |-> FALSE, write |-> FALSE, watched |-> t.phase = "connecting"]
     // TLA-conn@95> Stack ==
     // TLA-conn@95>        (IF s.at = "idle" /\ ~s.closing /\ s.phase # "removed"
     // TLA-conn@95>         THEN {[act |-> "orphan", phase |-> s.phase, from |-> PairSight(s.p), to |-> PairSight(Forsaken(s))]}
@@ -961,6 +990,11 @@ mod tests {
     // TLA-conn@95>   \cup (IF s.at = "idle" /\ s.phase # "removed" /\ K!Owes(s.k)
     // TLA-conn@95>         THEN {[act |-> "dispatch", phase |-> s.phase, from |-> SockSight(s.k),
     // TLA-conn@95>                to |-> SockSight(K!Sent(s.k)), swept |-> Swept([s EXCEPT !.k = K!Sent(@)])]}
+    // TLA-conn@95>         ELSE {})
+    // TLA-conn@95>   \cup (IF Asleep(s)
+    // TLA-conn@95>         THEN {[act |-> "wake", phase |-> s.phase, asks |-> Polled(s), left |-> s.left, wait |-> s.wait,
+    // TLA-conn@95>                done |-> s.p.done, by |-> e.by, removed |-> e.to.phase = "removed"] :
+    // TLA-conn@95>               e \in {e \in Comes : e.to.kick \/ FdReady(e.to)}}
     // TLA-conn@95>         ELSE {})
 
     /// Returns the byte at a place in a stream that the test moves. The
@@ -1426,7 +1460,7 @@ mod tests {
             held += 1;
             match f["act"].as_str() {
                 // A test in tcp.rs holds the stack to these.
-                "dispatch" => held -= 1,
+                "dispatch" | "wake" => held -= 1,
                 "orphan" => {
                     // A phase that has no pair leaves the pair of the
                     // model as it was.

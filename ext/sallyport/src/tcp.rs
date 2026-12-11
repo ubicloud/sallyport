@@ -631,8 +631,9 @@ impl Stack {
     }
 
     /// Marks what has cause for a pass, beyond what the packets gave.
-    /// That is each pair that the epoll set reports, and everything when
-    /// it is time to look at everything.
+    /// That is each pair that the epoll set reports, everything when it is
+    /// time to look at everything, and each connection that waits for a
+    /// listener that has cause.
     fn stir(&mut self) {
         sys::ready(self.set.as_raw_fd(), &mut self.names, self.conns.len() + self.listeners.len());
         for name in &self.names {
@@ -649,27 +650,26 @@ impl Stack {
             self.listeners.iter_mut().for_each(|l| l.cause = true);
             self.conns.iter_mut().for_each(|c| c.cause = true);
         }
+        // Ruby may have accepted connections, or closed a listener. A
+        // connection that waits for such a listener has cause too: there
+        // may be room for it now, or nobody to take it.
+        let stirred: Vec<u64> = self.listeners.iter().filter(|l| l.cause).map(|l| l.id).collect();
+        for c in &mut self.conns {
+            c.cause |= matches!(c.phase, Phase::Listening { listener, .. } if stirred.contains(&listener));
+        }
     }
 
-    /// Moves each connection that has cause as far as it will go.
+    /// Moves each connection that has cause as far as it will go. A
+    /// connection that waits for a listener is stepped after the listener.
     fn pump(&mut self) {
         self.stir();
-        // Ruby may have accepted connections, or closed a listener. A
-        // connection that waits for that listener is stepped after it,
-        // and has cause: there may be room for it now, or nobody to take
-        // it.
         let mut stirred = Vec::new();
         for l in self.listeners.iter_mut().filter(|l| l.cause) {
             l.cause = false;
             l.ctl.credit();
             stirred.push(l.id);
         }
-        if !stirred.is_empty() {
-            self.listeners.retain(|l| !(stirred.contains(&l.id) && l.ctl.ended()));
-            for c in &mut self.conns {
-                c.cause |= matches!(c.phase, Phase::Listening { listener, .. } if stirred.contains(&listener));
-            }
-        }
+        self.listeners.retain(|l| !(stirred.contains(&l.id) && l.ctl.ended()));
         let set = self.set.as_raw_fd();
         for c in self.conns.iter_mut().filter(|c| c.cause) {
             c.cause = false;
@@ -3404,6 +3404,265 @@ mod tests {
     fn is_ack(packet: &[u8]) -> bool {
         let header = 20 + 4 * usize::from(packet[32] >> 4);
         packet[33] & 0x10 != 0 && packet[33] & 0x06 == 0 && packet.len() == header
+    }
+
+    /// Gives one stack what the other has sent.
+    fn deliver(from: &mut Stack, to: &mut Stack) {
+        while let Some(packet) = from.transmit() {
+            to.receive(packet);
+        }
+    }
+
+    /// Has a stack turn, and returns what it sent, which the test keeps
+    /// from the peer.
+    fn kept(stack: &mut Stack) -> Vec<Vec<u8>> {
+        stack.turn();
+        std::iter::from_fn(|| stack.transmit()).collect()
+    }
+
+    /// Returns what poll is asked of a connection's pair: whether it is to
+    /// report that the pair can be read, and that it can be written, and
+    /// whether it watches the pair at all.
+    fn polled(c: &Conn) -> (bool, bool, bool) {
+        let events = c.watched.map(|(_, events)| events);
+        let asks = |event| events.is_some_and(|events| events & event != 0);
+        (asks(libc::POLLIN), asks(libc::POLLOUT), events.is_some())
+    }
+
+    /// Brings a connection of A to rest in the state that a line of wake
+    /// has, has the line's step come to it, and says whether the
+    /// connection then has cause for a pass. It is none if the stack has
+    /// removed the connection. The steps of the peer are packets of a
+    /// stack B. A connection that waits for its listener and has made its
+    /// handshake waits for room in the listener's pair, which the test
+    /// fills. Of an open connection, the line has what poll is asked of
+    /// the pair, whether Ruby has left, whether the connection waits for
+    /// the peer's FIN alone, and whether Ruby has ended its stream. The
+    /// stack must have the connection so before the step.
+    fn wakes(f: &HashMap<String, String>) -> Option<bool> {
+        let (phase, by) = (f["phase"].as_str(), f["by"].as_str());
+        let flag = |name: &str| f[name] == "TRUE";
+        let (reads, writes) = (flag("asks.read"), flag("asks.write"));
+        let (left, wait, done) = (f["left"] == "yes", f["wait"] == "yes", flag("done"));
+        let (mut a, mut b) = (stack(A), stack(B));
+        // Ruby holds an end of the connection of A, an end of the
+        // connection of B and a listener, and it holds the connections
+        // that fill the pair of the listener.
+        let (mut ours, mut theirs, mut listener, mut others) = (None, None, None, Vec::new());
+        // The test keeps from B what A sends: bytes, and A's FIN.
+        let (mut bytes, mut fin) = (Vec::new(), Vec::new());
+        let early = ["PeerAnswers", "PeerRefuses", "Ages"].contains(&by);
+        match phase {
+            "open" => {
+                let (client, server) = connected(&mut a, &mut b);
+                let (ruby, peer) = (ours.insert(client), theirs.insert(server));
+                if writes {
+                    // The peer sends until our end of the pair is full, and
+                    // the socket holds the rest.
+                    let fd = a.conns[0].watched.unwrap().0;
+                    let small: libc::c_int = 4096;
+                    unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, (&raw const small).cast(), 4) };
+                    let mut at = 0;
+                    while !polled(&a.conns[0]).1 {
+                        assert!(at < 1 << 20, "the pair takes all that the peer sends");
+                        at = write_from(peer, at, at + 4096);
+                        settle(&mut a, &mut b);
+                    }
+                }
+                // Poll is not asked to read a pair whose stream has ended,
+                // or one whose socket has no room. The socket has none
+                // once Ruby has written more than it holds, and the peer
+                // has been given none of it.
+                let full = !reads && !done;
+                if full {
+                    let mut at = 0;
+                    while polled(&a.conns[0]).0 {
+                        assert!(at < 1 << 24, "the socket takes all that Ruby writes");
+                        at = write_from(ruby, at, at + 65536);
+                        bytes.extend(kept(&mut a));
+                    }
+                } else if by == "PeerAcks" {
+                    ruby.write_all(b"acknowledged").unwrap();
+                    bytes = kept(&mut a);
+                }
+                if done {
+                    // Ruby ends its stream, and A sends its FIN. The peer
+                    // acknowledges it where the connection waits for the
+                    // peer's FIN alone.
+                    ruby.shutdown(Shutdown::Write).unwrap();
+                    fin = kept(&mut a);
+                    if wait {
+                        fin.drain(..).for_each(|packet| b.receive(packet));
+                        settle(&mut a, &mut b);
+                    }
+                }
+                if by == "Shuts" && full {
+                    // Ruby ends its stream, which our end of the pair does
+                    // not read. The step shuts down Ruby's reading.
+                    ruby.shutdown(Shutdown::Write).unwrap();
+                    a.turn();
+                }
+                if left {
+                    drop(ours.take());
+                    a.turn();
+                }
+            }
+            "connecting" => {
+                if by == "PeerAnswers" {
+                    let l = listen(&mut b, 7, 4);
+                    assert_eq!(message(&l), Some(vec![status::OK]));
+                    listener = Some(l);
+                }
+                ours = Some(connect(&mut a, B, 7));
+                a.turn();
+            }
+            "listening" if early => {
+                let l = listen(&mut a, 7, 4);
+                assert_eq!(message(&l), Some(vec![status::OK]));
+                listener = Some(l);
+                theirs = Some(connect(&mut b, A, 7));
+                b.turn();
+                deliver(&mut b, &mut a);
+                a.turn();
+            }
+            "listening" => {
+                // A connection waits once the pair has no room for it.
+                let (pair, ruby) = sys::socketpair(libc::SOCK_SEQPACKET).unwrap();
+                let small: libc::c_int = 4096;
+                unsafe {
+                    libc::setsockopt(pair.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, (&raw const small).cast(), 4)
+                };
+                a.listen(pair, 7, 32);
+                let l = UnixDatagram::from(ruby);
+                l.set_nonblocking(true).unwrap();
+                assert_eq!(message(&l), Some(vec![status::OK]));
+                listener = Some(l);
+                let waits = |a: &Stack| a.conns.iter().any(|c| matches!(c.phase, Phase::Listening { .. }));
+                while !waits(&a) {
+                    assert!(others.len() < 64, "the listener's pair takes every connection");
+                    others.push(connect(&mut b, A, 7));
+                    settle(&mut a, &mut b);
+                }
+                theirs = others.pop();
+            }
+            other => panic!("the model has no phase {other} that sleeps"),
+        }
+        let id = a.conns.last().unwrap().id;
+        let conn = |a: &Stack| a.conns.iter().find(|c| c.id == id).map(|c| (c.cause, c.handle));
+        let c = a.conns.last().unwrap();
+        assert_eq!(polled(c), (reads, writes, flag("asks.watched")), "poll is asked otherwise in {phase}, for {by}");
+        if let Phase::Open(open) = &c.phase {
+            let shape = (open.left.is_some(), open.wait.is_some(), open.pair.done());
+            assert_eq!(shape, (left, wait, done), "the test leaves the connection otherwise, for {by}");
+        }
+        // The connection is at rest. The loop does not look at every
+        // connection while the test runs, as it last looked an hour from
+        // now. So nothing that the stack takes in or that poll reports
+        // gives the connection cause.
+        let looked = a.clock + Duration::from_secs(3600);
+        a.checked = looked;
+        a.ingress();
+        a.stir();
+        assert!(!conn(&a).unwrap().0, "the stack gives a connection {phase} cause unasked, for {by}");
+        let peer = |b: &mut Stack| b.conns.last().unwrap().handle;
+        match by {
+            "Writes" => ours.as_mut().unwrap().write_all(b"from Ruby").unwrap(),
+            "Shuts" => ours.as_mut().unwrap().shutdown(if reads { Shutdown::Write } else { Shutdown::Read }).unwrap(),
+            "Closes" => drop(ours.take()),
+            "Reads" => drop(read(ours.as_mut().unwrap())),
+            "PeerSends" | "PeerFins" => {
+                let ruby = theirs.as_mut().unwrap();
+                if by == "PeerSends" {
+                    ruby.write_all(b"from the peer").unwrap();
+                } else {
+                    ruby.shutdown(Shutdown::Write).unwrap();
+                }
+                b.turn();
+            }
+            "PeerResets" => {
+                let handle = peer(&mut b);
+                Sock::abort(b.sockets.get_mut::<Socket>(handle));
+                b.poll();
+            }
+            // B takes what A sent, and acknowledges it.
+            "PeerAcks" | "PeerAcksFin" => {
+                if by == "PeerAcksFin" {
+                    bytes.append(&mut fin);
+                }
+                assert!(!bytes.is_empty(), "A has sent nothing for B to acknowledge, for {by}");
+                bytes.drain(..).for_each(|packet| b.receive(packet));
+                b.turn();
+            }
+            // B answers what A sent: the SYN of A, which B takes or
+            // refuses, or A's answer to the SYN of B. Or B resets the
+            // handshake that A answered.
+            "PeerAnswers" | "PeerRefuses" => {
+                deliver(&mut a, &mut b);
+                if by == "PeerRefuses" && phase == "listening" {
+                    b.ingress();
+                    let handle = peer(&mut b);
+                    Sock::abort(b.sockets.get_mut::<Socket>(handle));
+                    b.poll();
+                } else {
+                    b.turn();
+                }
+            }
+            // The time comes, and the loop finds that it has when it next
+            // looks at every connection.
+            "Ages" => {
+                a.checked = a.clock;
+                age(&mut a, SYN_WAIT);
+            }
+            "Late" => {
+                a.checked = a.clock;
+                age(&mut a, if wait { FIN_WAIT } else { TCP_TIMEOUT });
+            }
+            "TimesOut" => {
+                // The peer hears nothing of A, and answers nothing, until
+                // the socket times out.
+                a.checked = a.clock;
+                for _ in 0..TCP_TIMEOUT.as_secs() / 30 + 2 {
+                    age(&mut a, Duration::from_secs(30));
+                    a.poll();
+                    while a.transmit().is_some() {}
+                }
+                let s = a.sockets.get::<Socket>(conn(&a).unwrap().1);
+                assert_eq!(s.state(), tcp::State::Closed, "the socket does not time out in {phase}");
+            }
+            "ListenerCloses" => drop(listener.take()),
+            "RubyAccepts" => others.push(accept(listener.as_ref().unwrap())),
+            "Orphan" => {
+                a.orphan();
+                assert!(a.closing && a.listeners.is_empty(), "orphan leaves a listener");
+            }
+            other => panic!("the test has no step {other}"),
+        }
+        deliver(&mut b, &mut a);
+        a.ingress();
+        a.stir();
+        let time = ["Ages", "Late", "TimesOut"].contains(&by);
+        assert_eq!(a.checked == looked, !time, "the loop looks at every connection otherwise, for {by}");
+        conn(&a).map(|(cause, _)| cause)
+    }
+
+    #[test]
+    fn the_stack_wakes_a_connection_as_the_model_says_in_every_state_that_tlc_reaches() {
+        // `rake conform` names the file that TLC wrote.
+        let Some(path) = std::env::var_os("SALLYPORT_STACK") else { return };
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+        let mut held = 0;
+        for line in text.lines().filter(|line| line.contains(r#"act |-> "wake""#)) {
+            let f = fields(line);
+            let woke = wakes(&f);
+            if f["removed"] == "TRUE" {
+                assert_eq!(woke, None, "the stack keeps a connection that the model removes, in {line}");
+            } else {
+                assert_eq!(woke, Some(true), "the connection has no cause for a pass, in {line}");
+            }
+            held += 1;
+        }
+        assert!(held > 80, "TLC reaches more states than {path:?} has");
+        println!("{held} lines of wake, held to {}", std::path::Path::new(&path).display());
     }
 
     #[test]

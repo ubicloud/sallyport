@@ -151,6 +151,10 @@ task conform: %w[tla:tools compile] do
   # A unit test brings a socket of smoltcp to each state in which the
   # loop sends what the socket owes, sweeps the connection or resets it,
   # and holds the stack to what the model says that it does then.
+  # Another brings a connection to rest in each state in which it may
+  # sleep, where the stack must give it no cause. It has each step that
+  # wakes it in the model happen, and holds that the stack then gives it
+  # cause for a pass.
   conform({"SALLYPORT_STACK" => "tmp/tla/conn.Stack"},
           "cargo", "test", "--release", "--locked", "--manifest-path", "ext/sallyport/Cargo.toml",
           "tcp::tests::the_stack_", "--", "--show-output")
