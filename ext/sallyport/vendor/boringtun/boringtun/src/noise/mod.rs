@@ -1269,6 +1269,35 @@ mod tests {
         assert!(tick_for(&mut my_tun, 20).is_empty());
     }
 
+    // This is a fault. A session that is REJECT_AFTER_TIME old is to be used neither to
+    // send nor to receive, but each tunnel uses it until a call of update_timers finds it
+    // older than that.
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn a_session_is_used_once_it_is_reject_after_time_old() {
+        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
+        let mut dst = [0u8; 2048];
+        assert!(tick_for(&mut my_tun, 179).is_empty());
+        assert!(matches!(
+            their_tun.update_timers(&mut dst),
+            TunnResult::Done
+        ));
+        mock_instant::MockClock::advance(Duration::from_millis(900));
+        let in_time = sent(my_tun.encapsulate(&create_ipv4_udp_packet(), &mut dst));
+        // The session is REJECT_AFTER_TIME old now, and neither tunnel has called
+        // update_timers since it was 179 seconds old.
+        mock_instant::MockClock::advance(Duration::from_millis(100));
+        let late = sent(my_tun.encapsulate(&create_ipv4_udp_packet(), &mut dst));
+        assert!(matches!(
+            Tunn::parse_incoming_packet(&late),
+            Ok(Packet::PacketData(_))
+        ));
+        assert!(matches!(
+            their_tun.decapsulate(None, &in_time, &mut dst),
+            TunnResult::WriteToTunnelV4(..)
+        ));
+    }
+
     #[test]
     fn one_ip_packet() {
         let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
