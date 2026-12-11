@@ -143,6 +143,8 @@ enum Welcome {
 // TLA-listen@0>   made       |-> [p \in Peers |-> 0],      \* its connections that Ruby has yet to be sent
 // TLA-listen@0>   given      |-> [p \in Peers |-> 0],      \* those that Ruby was sent
 // TLA-listen@0>   refused    |-> [p \in Peers |-> FALSE]]  \* a SYN of the peer was reset
+// TLA-listen@0> \* Each step is written as the set of the states that it may lead to, so
+// TLA-listen@0> \* that a test can ask the model what may follow a state.
 // TLA-listen@0> When(cond, x) == IF cond THEN {x} ELSE {}
 // TLA-listen@0> RECURSIVE Sum(_, _)
 // TLA-listen@0> Sum(f, S) == IF S = {} THEN 0 ELSE LET p == CHOOSE p \in S : TRUE IN f[p] + Sum(f, S \ {p})
@@ -375,22 +377,24 @@ impl Stack {
     // TLA-listen> \* which makes a socket for it or has it dropped. smoltcp gives a good SYN
     // TLA-listen> \* to a socket, and gives one that is for no address of the tunnel to
     // TLA-listen> \* none. ingress then removes each socket that still listens.
-    // TLA-listen> Syn(p, good) ==
-    // TLA-listen>   LET fresh == ~Has(s, p) \/ Fault = "takes twice"
-    // TLA-listen>       w == IF fresh THEN Welcome(s) ELSE "none"
-    // TLA-listen>       t == IF fresh /\ s.c.open THEN Credit(s) ELSE s
+    // TLA-listen> SynTo(r, p, good) ==
+    // TLA-listen>   LET fresh == ~Has(r, p) \/ Fault = "takes twice"
+    // TLA-listen>       w == IF fresh THEN Welcome(r) ELSE "none"
+    // TLA-listen>       t == IF fresh /\ r.c.open THEN Credit(r) ELSE r
     // TLA-listen>       u == IF w = "socket" THEN [t EXCEPT !.listening = @ + 1] ELSE t
-    // TLA-listen>   IN IF w = "full" /\ Fault # "resets when full" THEN s' = t
-    // TLA-listen>      ELSE \E v \in (IF good THEN Smoltcp(u, p) ELSE {u}) :
-    // TLA-listen>             s' = IF w = "socket" /\ Fault # "keeps its socket" THEN Unlisten(v) ELSE v
+    // TLA-listen>   IN IF w = "full" /\ Fault # "resets when full" THEN {t}
+    // TLA-listen>      ELSE {IF w = "socket" /\ Fault # "keeps its socket" THEN Unlisten(v) ELSE v :
+    // TLA-listen>            v \in (IF good THEN Smoltcp(u, p) ELSE {u})}
+    // TLA-listen> Syn(p, good) == s' \in SynTo(s, p, good)
     // TLA-listen> \* A reset arrives. smoltcp does not close a socket that had answered the
     // TLA-listen> \* peer's SYN: it has the socket listen again, and ingress removes it. An
     // TLA-listen> \* established connection that Ruby was not sent is closed, and step
     // TLA-listen> \* removes it.
-    // TLA-listen> Rst(p) == \E v \in When(s.shaking[p] > 0, [s EXCEPT !.shaking[p] = @ - 1, !.listening = @ + 1])
-    // TLA-listen>                    \cup When(s.made[p] > 0, [s EXCEPT !.made[p] = @ - 1])
-    // TLA-listen>                    \cup When(s.given[p] > 0 \/ ~Has(s, p), s) :
-    // TLA-listen>             s' = IF Fault = "keeps listeners" THEN v ELSE Unlisten(v)
+    // TLA-listen> RstTo(r, p) == {IF Fault = "keeps listeners" THEN v ELSE Unlisten(v) :
+    // TLA-listen>                   v \in When(r.shaking[p] > 0, [r EXCEPT !.shaking[p] = @ - 1, !.listening = @ + 1])
+    // TLA-listen>                         \cup When(r.made[p] > 0, [r EXCEPT !.made[p] = @ - 1])
+    // TLA-listen>                         \cup When(r.given[p] > 0 \/ ~Has(r, p), r)}
+    // TLA-listen> Rst(p) == s' \in RstTo(s, p)
     /// Gives the stack the packets that arrived. They go in one at a
     /// time, so that each SYN of a burst finds a socket of its own
     /// listening.
@@ -455,23 +459,31 @@ impl Stack {
 
     // TLA-listen@60> \* The peer finishes the handshake, or step gives the handshake up when
     // TLA-listen@60> \* it is SYN_WAIT old.
-    // TLA-listen@60> Ack(p) == s.shaking[p] > 0 /\ s' = [s EXCEPT !.shaking[p] = @ - 1, !.made[p] = @ + 1]
-    // TLA-listen@60> GivesUp(p) == s.shaking[p] > 0 /\ s' = [s EXCEPT !.shaking[p] = @ - 1]
+    // TLA-listen@60> AckTo(r, p) == When(r.shaking[p] > 0, [r EXCEPT !.shaking[p] = @ - 1, !.made[p] = @ + 1])
+    // TLA-listen@60> GivesUpTo(r, p) == When(r.shaking[p] > 0, [r EXCEPT !.shaking[p] = @ - 1])
+    // TLA-listen@60> Ack(p) == s' \in AckTo(s, p)
+    // TLA-listen@60> GivesUp(p) == s' \in GivesUpTo(s, p)
     // TLA-listen@60> \* step sends Ruby a connection that is established, and counts it. A
     // TLA-listen@60> \* connection that finds the pair full waits for a later turn. step
     // TLA-listen@60> \* resets what waits for a listener that Ruby has closed.
-    // TLA-listen@60> Hand(p) == \/ /\ s.c.open /\ s.made[p] > 0 /\ ~C!Full(s.c)
-    // TLA-listen@60>               /\ s' = [s EXCEPT !.made[p] = @ - 1, !.given[p] = @ + 1, !.c = C!Sent(@)]
-    // TLA-listen@60>            \/ ~s.c.open /\ s.made[p] > 0 /\ s' = [s EXCEPT !.made[p] = @ - 1]
-    // TLA-listen@60>            \/ ~s.c.open /\ s.shaking[p] > 0 /\ s' = [s EXCEPT !.shaking[p] = @ - 1]
+    // TLA-listen@60> HandTo(r, p) ==
+    // TLA-listen@60>        When(r.c.open /\ r.made[p] > 0 /\ ~C!Full(r.c),
+    // TLA-listen@60>             [r EXCEPT !.made[p] = @ - 1, !.given[p] = @ + 1, !.c = C!Sent(@)])
+    // TLA-listen@60>   \cup When(~r.c.open /\ r.made[p] > 0, [r EXCEPT !.made[p] = @ - 1])
+    // TLA-listen@60>   \cup When(~r.c.open /\ r.shaking[p] > 0, [r EXCEPT !.shaking[p] = @ - 1])
+    // TLA-listen@60> Hand(p) == s' \in HandTo(s, p)
     // TLA-listen@60> \* A connection that Ruby was sent ends, and its socket goes.
-    // TLA-listen@60> Ends(p) == s.given[p] > 0 /\ s' = [s EXCEPT !.given[p] = @ - 1]
+    // TLA-listen@60> EndsTo(r, p) == When(r.given[p] > 0, [r EXCEPT !.given[p] = @ - 1])
+    // TLA-listen@60> Ends(p) == s' \in EndsTo(s, p)
     // TLA-listen@60> \* pump counts Ruby's answers at each turn.
-    // TLA-listen@60> Counts == s.c.open /\ s.c.answers > 0 /\ Credit(s) # s /\ s' = Credit(s)
+    // TLA-listen@60> CountsTo(r) == When(r.c.open /\ r.c.answers > 0 /\ Credit(r) # r, Credit(r))
+    // TLA-listen@60> Counts == s' \in CountsTo(s)
     // TLA-listen@60> \* Ruby accepts a connection when it likes, and may close the listener at
     // TLA-listen@60> \* any time.
-    // TLA-listen@60> Accept == \E c \in C!Accepts(s.c) : s' = [s EXCEPT !.c = c]
-    // TLA-listen@60> Close == \E c \in C!Closes(s.c) : s' = [s EXCEPT !.c = c]
+    // TLA-listen@60> AcceptTo(r) == {[r EXCEPT !.c = c] : c \in C!Accepts(r.c)}
+    // TLA-listen@60> CloseTo(r) == {[r EXCEPT !.c = c] : c \in C!Closes(r.c)}
+    // TLA-listen@60> Accept == s' \in AcceptTo(s)
+    // TLA-listen@60> Close == s' \in CloseTo(s)
 
     /// Returns how many connections there are: those that the stack is
     /// making, and those that are made and have not ended.
@@ -745,7 +757,7 @@ impl Stack {
 // TLA-listen@90> Counted == s.c.answers > 0 ~> s.c.answers = 0 \/ ~s.c.open
 //
 // TLA-listen.cfg> SPECIFICATION Spec
-// TLA-listen.cfg> CONSTANTS Peers = {p1, p2}
+// TLA-listen.cfg> CONSTANTS Peers = {"p1", "p2"}
 // TLA-listen.cfg>   Backlog = 1
 // TLA-listen.cfg>   Holds = 2
 // TLA-listen.cfg>   Fault = "none"
@@ -756,7 +768,7 @@ impl Stack {
 // It is checked with room for two connections too, and with a third peer.
 //
 // TLA-listen.cfg/two> Backlog = 2
-// TLA-listen.cfg/three> Peers = {p1, p2, p3}
+// TLA-listen.cfg/three> Peers = {"p1", "p2", "p3"}
 // TLA-listen.cfg/three> Backlog = 2
 //
 // A pair may hold fewer connections than the backlog, as it does where the
