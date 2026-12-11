@@ -952,6 +952,41 @@ mod tests {
         ));
     }
 
+    // This is a fault. The peer's handshake initiations cross ours, and we answer two of
+    // them. The second answer takes away what our handshake holds, and we refuse the
+    // peer's response to ours.
+    #[test]
+    fn response_is_refused_after_the_peer_sent_two_initiations() {
+        let (mut my_tun, mut their_tun) = create_two_tuns();
+        let init = create_handshake_init(&mut my_tun);
+        handshake_without_confirmation(&mut their_tun, &mut my_tun);
+        handshake_without_confirmation(&mut their_tun, &mut my_tun);
+        let resp = create_handshake_response(&mut their_tun, &init);
+        let mut dst = vec![0u8; 2048];
+        assert!(matches!(
+            my_tun.decapsulate(None, &resp, &mut dst),
+            TunnResult::Err(WireGuardError::UnexpectedPacket)
+        ));
+    }
+
+    // This is a fault. Our handshake initiation is lost, and we answer one of the peer's
+    // that crosses it. We then stop retrying ours, though the peer has not confirmed the
+    // session that we answered, and nothing more is sent for the packet that waits for
+    // our handshake. WireGuard retries an initiation until a handshake completes.
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn initiation_is_not_retried_after_answering_the_peer() {
+        let (mut my_tun, mut their_tun) = create_two_tuns();
+        encapsulate_results_in_handshake(&mut my_tun);
+        handshake_without_confirmation(&mut their_tun, &mut my_tun);
+        let mut dst = vec![0u8; 2048];
+        // A tunnel tries a handshake for 90 s, REKEY_ATTEMPT_TIME.
+        for _ in 0..90 {
+            mock_instant::MockClock::advance(Duration::from_secs(1));
+            assert!(matches!(my_tun.update_timers(&mut dst), TunnResult::Done));
+        }
+    }
+
     #[test]
     fn one_ip_packet() {
         let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();

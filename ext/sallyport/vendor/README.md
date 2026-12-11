@@ -57,6 +57,7 @@ table of classes follows it.
 | `boringtun` | `confirmed-session` | `fix` | A tunnel sends in the session that the peer has shown it holds the keys of, and counts the time since a handshake from that one. It took whatever session was in that place of its ring. |
 | `boringtun` | `contributory-dh` | `fix` | A handshake stops at a key exchange with the peer's ephemeral key that gives zeros, as one with a point of small order does. It went on with the zeros, and the keys of the session could then be worked out from the static key of that peer. |
 | `boringtun` | `reject-after-messages` | `fix` | A session refuses a data message whose counter is REJECT_AFTER_MESSAGES, 2^64 - 2^13 - 1, or more, before its window against replays sees the counter. It sends no such counter, and a tunnel begins a handshake instead. It took and sent any counter: one of 2^64 - 1 had the window count past u64::MAX, and the counter of a session that sent wrapped to 0. The deviation calls `current_session`, which `confirmed-session` adds, so it rests on that one. |
+| `boringtun` | `crossed-initiations` | `fix` | Tests show that a tunnel that answers a handshake initiation of the peer, which crosses its own, stops retrying its own, and that after it answers two such, it refuses the response to its own. The tests call `handshake_without_confirmation`, which `confirmed-session` adds, so they rest on that deviation. |
 
 | Class | What a deviation of the class is |
 | --- | --- |
