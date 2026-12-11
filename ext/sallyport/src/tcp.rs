@@ -2533,6 +2533,34 @@ mod tests {
         assert!(is_reset(&a.transmit().unwrap()));
     }
 
+    /// Returns the sequence number of a TCP segment in an IPv4 packet.
+    fn seq(packet: &[u8]) -> u32 {
+        u32::from_be_bytes(packet[24..28].try_into().unwrap())
+    }
+
+    // B loses the last bytes that A sends, and A's tunnel closes with no
+    // linger. A resets the connection once, at SND.NXT, past those bytes.
+    // smoltcp takes any reset in its window, but Linux takes one only at
+    // the number that it expects next (RFC 5961), which is SND.UNA here.
+    // It answers any other with a challenge ACK, which nothing answers
+    // once the tunnel has stopped. This is the fault: Linux keeps its end.
+    #[test]
+    fn a_close_resets_once_past_bytes_that_the_peer_lost() {
+        let (mut a, mut b) = (stack(A), stack(B));
+        let (mut client, _server) = connected(&mut a, &mut b);
+        client.write_all(b"lost").unwrap();
+        a.turn();
+        let lost = a.transmit().expect("the bytes");
+        assert!(a.transmit().is_none());
+        a.orphan();
+        a.abort();
+        a.poll();
+        let sent: Vec<Vec<u8>> = std::iter::from_fn(|| a.transmit()).collect();
+        assert_eq!(sent.len(), 1);
+        assert!(is_reset(&sent[0]));
+        assert_eq!(seq(&sent[0]), seq(&lost) + 4, "the reset is numbered past the bytes");
+    }
+
     #[test]
     fn a_connection_that_ends_sends_its_last_ack_in_the_same_turn() {
         let (mut a, mut b) = (stack(A), stack(B));

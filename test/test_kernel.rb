@@ -34,7 +34,7 @@ class TestKernel < Minitest::Test
     log = Tempfile.new(["kernelpeer", ".log"])
     @closers << -> { log.close! }
     said, says = IO.pipe
-    spawn_fixture(KERNELPEER, their_key, public, "127.0.0.1:#{t.listen_port}", out: says, err: log.path)
+    @fixture = spawn_fixture(KERNELPEER, their_key, public, "127.0.0.1:#{t.listen_port}", out: says, err: log.path)
     says.close
     ready = said.gets if said.wait_readable(10)
     flunk "the fixture did not come up, and said:\n#{File.read(log.path)}" unless ready&.start_with?("ready")
@@ -45,6 +45,30 @@ class TestKernel < Minitest::Test
     assert_equal theirs, server.remote_address.ip_address
     @closers << -> { [client, server, listener].each(&:close) }
     [t, client, server, theirs]
+  end
+
+  # Runs a command in the fixture's network namespace, and returns what
+  # it printed. The fixture is the child of the shell that holds it, and
+  # one of its threads made the namespace and is in it.
+  def inside(*command)
+    mine = File.readlink("/proc/self/ns/net")
+    child = Dir.glob("/proc/[0-9]*/status").find do |path|
+      File.read(path)[/^PPid:\s+(\d+)$/, 1] == @fixture.to_s
+    rescue SystemCallError
+      false
+    end
+    net = child && Dir.glob(File.join(File.dirname(child), "task/[0-9]*/ns/net")).find do |path|
+      File.readlink(path) != mine
+    end
+    flunk "the fixture has no namespace of its own" unless net
+    out = IO.popen(["nsenter", "--net=#{net}", *command], err: [:child, :out], &:read)
+    flunk "#{command.join(" ")} failed:\n#{out}" unless $?.success?
+    out
+  end
+
+  # Returns the kernel's sockets of port 7000 that are not listening.
+  def kernel_sockets
+    inside("ss", "-Htn", "( sport = :7000 )").lines
   end
 
   def test_bytes_go_round_the_ring
@@ -85,5 +109,47 @@ class TestKernel < Minitest::Test
     _, client, server = around(debug: "drop=1500:30")
     data = Random.new(10).bytes(6 << 20)
     assert_equal Digest::SHA256.hexdigest(data), Digest::SHA256.hexdigest(transfer(server, client, data))
+  end
+
+  # The kernel loses the last bytes that the tunnel sends it: a rule of
+  # the namespace's firewall drops each segment to port 7000 that is no
+  # reset. The tunnel then closes. The reset of the close is numbered past
+  # those bytes, as SND.NXT is. The kernel takes a reset only at the
+  # number that it expects next (RFC 5961), which is where those bytes
+  # begin. It answers the reset with a challenge ACK that nothing answers,
+  # and keeps its end of the connection.
+  def test_the_kernel_keeps_a_connection_whose_tail_it_lost_past_a_close
+    t, client, server, theirs = around
+    client.write("seen")
+    assert_equal "seen", server.readpartial(16)
+    tables = theirs.include?(":") ? "ip6tables" : "iptables"
+    inside(tables, "-I", "INPUT", "-p", "tcp", "--dport", "7000", "--tcp-flags", "RST", "NONE", "-j", "DROP")
+    client.write("lost")
+    eventually { inside(tables, "-nvxL", "INPUT", "1").split.first.to_i.positive? }
+    t.close(linger: 0)
+    sleep 1
+    refute_empty kernel_sockets
+  end
+
+  # The kernel takes some bytes, and its ACK of them is lost: a rule of
+  # its firewall drops each segment from port 7000 that is no reset. Then
+  # it loses the bytes after them, as the test above has it. The number
+  # that it expects next is between SND.UNA and SND.NXT. It answers the
+  # reset of the close with a challenge ACK, which reaches the tunnel once
+  # the rule is gone. The tunnel has stopped by then, and does not answer.
+  def test_the_kernel_keeps_a_connection_whose_ack_it_lost_past_a_close
+    t, client, server, theirs = around
+    tables = theirs.include?(":") ? "ip6tables" : "iptables"
+    inside(tables, "-I", "OUTPUT", "-p", "tcp", "--sport", "7000", "--tcp-flags", "RST", "NONE", "-j", "DROP")
+    client.write("taken")
+    assert_equal "taken", server.readpartial(16)
+    eventually { inside(tables, "-nvxL", "OUTPUT", "1").split.first.to_i.positive? }
+    inside(tables, "-I", "INPUT", "-p", "tcp", "--dport", "7000", "--tcp-flags", "RST", "NONE", "-j", "DROP")
+    client.write("lost")
+    eventually { inside(tables, "-nvxL", "INPUT", "1").split.first.to_i.positive? }
+    inside(tables, "-D", "OUTPUT", "1")
+    t.close(linger: 0)
+    sleep 1
+    refute_empty kernel_sockets
   end
 end
