@@ -110,10 +110,12 @@ pub enum Hangup {
     Unread,
 }
 
-/// carry makes these calls on a pair, and no others. Pair has them for the
-/// kernel's socket pair. A test in conn.rs has them for a pair that is the
-/// record of the module "pair", and so holds carry to the model.
+/// carry and step make these calls on a pair, and no others. Pair has
+/// them for the kernel's socket pair. A test in conn.rs has them for a pair
+/// that is the record of the module "pair", and so holds carry to the
+/// model.
 pub trait PairCalls {
+    fn say(&self, status: u8) -> bool;
     fn read(&mut self, buf: &mut [u8]) -> Took;
     fn done(&self) -> bool;
     fn stop(&mut self);
@@ -133,6 +135,14 @@ pub struct Pair {
 }
 
 impl PairCalls for Pair {
+    /// Sends the status that is the first byte of a connection that Ruby
+    /// makes, and says whether the pair took it. A pair that has nothing
+    /// in it takes a byte, unless Ruby has shut down its reading or the
+    /// system has no memory for it.
+    fn say(&self, status: u8) -> bool {
+        sys::send(self.fd.as_raw_fd(), &[status]) == 1
+    }
+
     // TLA-pair> \* Pair::read says one of these. It tells once of bytes that Ruby left
     // TLA-pair> \* unread. Took is the pair after a read that took n bytes.
     // TLA-pair> Read(p) == IF p.fromRuby > 0 THEN "bytes" ELSE IF p.err THEN "reset"
@@ -248,14 +258,6 @@ impl Pair {
     /// by Ruby fails (`a_pair_that_we_shut_down_is_as_one_that_ruby_closed`).
     pub fn shut(&self) {
         sys::shutdown(self.fd.as_raw_fd(), libc::SHUT_RDWR);
-    }
-
-    /// Sends the status that is the first byte of a connection that Ruby
-    /// makes, and says whether the pair took it. A pair that has nothing
-    /// in it takes a byte, unless Ruby has shut down its reading or the
-    /// system has no memory for it.
-    pub fn say(&self, status: u8) -> bool {
-        sys::send(self.fd.as_raw_fd(), &[status]) == 1
     }
 
     // TLA-pair> \* poll reports that there is something to read when a read would not say

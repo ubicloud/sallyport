@@ -893,6 +893,11 @@ mod tests {
     }
 
     impl PairCalls for ModelPair {
+        /// The pair takes the status where it would take a write.
+        fn say(&self, _: u8) -> bool {
+            !self.for_shut && self.gone == "no" && self.for_ruby < self.cap
+        }
+
         fn read(&mut self, buf: &mut [u8]) -> Took {
             if self.from_ruby > 0 {
                 let n = self.from_ruby.min(buf.len());
