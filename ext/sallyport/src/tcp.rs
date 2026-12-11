@@ -345,11 +345,13 @@ impl Stack {
     /// one connection.
     fn welcome(&mut self, port: u16) -> Welcome {
         let Some(l) = self.listeners.iter_mut().find(|l| l.port == port) else { return Welcome::Nobody };
-        // Ruby may have closed the listener a moment ago.
+        // Ruby may have closed the listener a moment ago. A listener that
+        // is still open after the credit was open while credit read it, so
+        // the count holds.
+        l.ctl.credit();
         if l.ctl.ended() {
             return Welcome::Nobody;
         }
-        l.ctl.credit();
         let waits = |c: &&Conn| matches!(c.phase, Phase::Listening { listener, .. } if listener == l.id);
         let pending = l.ctl.unaccepted() + self.conns.iter().filter(waits).count();
         if pending >= l.backlog {

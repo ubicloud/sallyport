@@ -94,11 +94,16 @@ impl Ctl {
         }
     }
 
-    // TLA-ctl> \* Ctl::credit
+    // TLA-ctl> \* Ctl::credit, on a pair that Ruby has not closed.
     // TLA-ctl> Credited(c) == [c EXCEPT !.unaccepted = @ - c.answers, !.answers = 0]
     /// Reads the answers that Ruby has sent, and takes them from the
     /// count. Each answer is a message of its own, however many wait
-    /// (`each_answer_is_a_message_of_its_own`).
+    /// (`each_answer_is_a_message_of_its_own`). The count is of a pair
+    /// that Ruby has not closed. If Ruby closes the listener before it
+    /// has taken each connection, the next read gives a reset, and credit
+    /// then counts none of the answers. welcome and pump credit a
+    /// listener before they look whether Ruby has closed it, and use no
+    /// count of one that Ruby has closed.
     pub fn credit(&mut self) {
         while sys::read(self.fd.as_raw_fd(), &mut [0; 16]) > 0 {
             self.unaccepted = self.unaccepted.saturating_sub(1);
