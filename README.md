@@ -191,7 +191,7 @@ socket.
 | `rake vpp`, then `sudo env "PATH=$PATH" ruby -Ilib -Itest test/test_vpp.rb` | The tests against VPP, which the task fetches as packages for Ubuntu 24.04. | root, ethtool |
 | `rake tla` | TLC on the TLA+ models. The task fetches TLC. | Java |
 | `rake tla:large` | TLC on the large variants of the models, which takes about a quarter of an hour on thirty cores. | Java |
-| `rake conform` | A socket pair of the kernel, in each state of the module `pair` that a test can bring about. Then the code that begins a connection and moves its bytes, in every state that TLC reaches of the model of it. Then the listener of the stack, in each state of the model `listen` that a test can bring about. Then the sockets of the copy of smoltcp, which may do only what TLC says that the model `ack` allows. | Java, Cargo |
+| `rake conform` | A socket pair of the kernel, in each state of the module `pair` that a test can bring about, and a listener's socket pair, in each state of the module `ctl` that the model `ctls` reaches. Then the code that begins a connection and moves its bytes, in every state that TLC reaches of the model of it. Then the listener of the stack, in each state of the model `listen` that a test can bring about. Then the sockets of the copy of smoltcp, which may do only what TLC says that the model `ack` allows. | Java, Cargo |
 | `rake vendored` | The tests that smoltcp and boringtun have of their own, on the copies in `ext/sallyport/vendor`. First `rake deviations` checks that each change of a copy is of a deviation that has a class, and that the copies are laid out as rustfmt lays them out. | Cargo, the whole history |
 
 The tests against another implementation put it in a ring. A test writes
@@ -229,8 +229,9 @@ pair, and `sock` is what it takes for granted of smoltcp's socket. Tests
 hold the kernel and smoltcp to those two. TLC checks that `conn` then
 keeps the promise, whatever Ruby and the peer do, and with Ruby free to
 act between any two system calls that the library makes on the pair.
-`listen` stands in the same way on `ctl`, which is what the library takes
-for granted of a listener's socket pair.
+`listen` stands in the same way on `ctl`, which is what the library
+takes for granted of a listener's socket pair. A test holds the kernel
+to `ctl` too.
 
 A fourth model, `ack`, is of smoltcp and not of this library. `sock`
 takes for granted that a peer which is there acknowledges what it is
@@ -304,6 +305,20 @@ shows nothing of the states between those two steps, where a write is
 refused and poll does not yet report the hangup. `conn` reaches such
 states of its pair. A test checks that it reaches no other that `pairs`
 does not, until our end of the pair is closed.
+
+The kernel is held to `ctl` in the same way. The model `ctls` lets Ruby
+and the stack make each move and call that `ctl` has, with a pair that
+holds one connection for Ruby and with one that holds two. A connection
+of the model is one of the kernel, or as many as fill the pair where the
+pair of the model is full. What each call says must be what TLC wrote,
+and so must `Ctl::ended` and the counts of the pair and of `Ctl`
+afterwards. A connection that waits for Ruby must hang up once Ruby
+closes the listener, and not before. `ctl` sets no bound to the answers
+that wait for credit, so in `ctls` the stack sends no more than four
+connections that the pair takes. The test gives our end of its pair the
+least buffer that Linux allows, so that the pair holds the answers to
+all of them. `ctl` says nothing of credit on a pair that Ruby has
+closed, and `ctls` has no such step.
 
 The code is held to `conn` in the same way, state by state. `carry` is
 the function that moves the bytes of an open connection and decides how

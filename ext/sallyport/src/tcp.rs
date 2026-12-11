@@ -477,9 +477,9 @@ impl Stack {
     // TLA-listen@60> \* connection that finds the pair full waits for a later turn. step
     // TLA-listen@60> \* resets what waits for a listener that Ruby has closed.
     // TLA-listen@60> HandTo(r, p) ==
-    // TLA-listen@60>        When(r.c.open /\ r.made[p] > 0 /\ ~C!Full(r.c),
+    // TLA-listen@60>        When(C!Sends(r.c) = "ok" /\ r.made[p] > 0,
     // TLA-listen@60>             [r EXCEPT !.made[p] = @ - 1, !.given[p] = @ + 1, !.c = C!Sent(@)])
-    // TLA-listen@60>   \cup When(~r.c.open /\ r.made[p] > 0, [r EXCEPT !.made[p] = @ - 1])
+    // TLA-listen@60>   \cup When(C!Sends(r.c) = "gone" /\ r.made[p] > 0, [r EXCEPT !.made[p] = @ - 1])
     // TLA-listen@60>   \cup When(~r.c.open /\ r.shaking[p] > 0, [r EXCEPT !.shaking[p] = @ - 1])
     // TLA-listen@60> Hand(p) == s' \in HandTo(s, p)
     // TLA-listen@60> \* step removes a connection that the peer reset.

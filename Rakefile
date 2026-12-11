@@ -118,7 +118,7 @@ desc "Check the TLA+ models with TLC (needs Java)"
 task tla: "tla:tools" do
   # The models are named, so that one that the tool no longer finds is
   # missed.
-  sh "tools/tla", "check", "wake", "pairs", "conn", "listen", "ack"
+  sh "tools/tla", "check", "wake", "pairs", "ctls", "conn", "listen", "ack"
 end
 
 desc "Hold the kernel and the code to what TLC writes of the models (needs Java)"
@@ -130,6 +130,12 @@ task conform: "tla:tools" do
   pairs = {"SALLYPORT_PAIR_STEPS" => "tmp/tla/pairs.Steps"}
   conform(pairs, "cargo", "test", "--release", "--locked", "--manifest-path", "ext/sallyport/Cargo.toml",
           "pair::tests", "--", "--show-output")
+  # The same, of the module `ctl` in the states that the model `ctls`
+  # reaches, on a listener's socket pair of the kernel.
+  sh "tools/tla", "values", "ctls", "Steps"
+  conform({"SALLYPORT_CTL_STEPS" => "tmp/tla/ctls.Steps"},
+          "cargo", "test", "--release", "--locked", "--manifest-path", "ext/sallyport/Cargo.toml", "ctl::tests",
+          "--", "--show-output")
   # TLC writes what the model makes of each state that it reaches, and a
   # unit test gives the code each of those states. Another test takes
   # each state of the pair that the model reaches before our end of the
