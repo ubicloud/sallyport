@@ -141,6 +141,7 @@ enum Welcome {
 // TLA-listen@0>   listening  |-> 0,      \* the sockets that listen, and have no connection yet
 // TLA-listen@0>   shaking    |-> [p \in Peers |-> 0],      \* the sockets that have answered a SYN of the peer
 // TLA-listen@0>   made       |-> [p \in Peers |-> 0],      \* its connections that Ruby has yet to be sent
+// TLA-listen@0>   reset      |-> 0,      \* those that the peer then reset, which step has yet to remove
 // TLA-listen@0>   given      |-> [p \in Peers |-> 0],      \* those that Ruby was sent
 // TLA-listen@0>   refused    |-> [p \in Peers |-> FALSE]]  \* a SYN of the peer was reset
 // TLA-listen@0> \* Each step is written as the set of the states that it may lead to, so
@@ -149,7 +150,9 @@ enum Welcome {
 // TLA-listen@0> RECURSIVE Sum(_, _)
 // TLA-listen@0> Sum(f, S) == IF S = {} THEN 0 ELSE LET p == CHOOSE p \in S : TRUE IN f[p] + Sum(f, S \ {p})
 // TLA-listen@0> \* The connections that wait for the listener are those of Phase::Listening.
-// TLA-listen@0> Waiting(t) == t.listening + Sum(t.shaking, Peers) + Sum(t.made, Peers)
+// TLA-listen@0> \* One that the peer reset waits until step removes it. So a burst of
+// TLA-listen@0> \* handshakes that are reset at once has no more sockets than the backlog.
+// TLA-listen@0> Waiting(t) == t.listening + Sum(t.shaking, Peers) + Sum(t.made, Peers) + t.reset
 
 struct Listener {
     /// A connection that waits for its listener names it by this, so that
@@ -374,11 +377,12 @@ impl Stack {
     // TLA-listen>           \cup When(u.listening > 0, [u EXCEPT !.listening = @ - 1, !.shaking[p] = @ + 1])
     // TLA-listen> Smoltcp(u, p) == IF Takes(u, p) = {} THEN {[u EXCEPT !.refused[p] = TRUE]} ELSE Takes(u, p)
     // TLA-listen> \* A SYN arrives. If no socket has its connection, ingress asks welcome,
-    // TLA-listen> \* which makes a socket for it or has it dropped. smoltcp gives a good SYN
-    // TLA-listen> \* to a socket, and gives one that is for no address of the tunnel to
-    // TLA-listen> \* none. ingress then removes each socket that still listens.
+    // TLA-listen> \* which makes a socket for it or has it dropped. No socket has the
+    // TLA-listen> \* connection of a SYN that is for no address of the tunnel. smoltcp gives
+    // TLA-listen> \* a good SYN to a socket, and gives one that is for no address of the
+    // TLA-listen> \* tunnel to none. ingress then removes each socket that still listens.
     // TLA-listen> SynTo(r, p, good) ==
-    // TLA-listen>   LET fresh == ~Has(r, p) \/ Fault = "takes twice"
+    // TLA-listen>   LET fresh == ~good \/ ~Has(r, p) \/ Fault = "takes twice"
     // TLA-listen>       w == IF fresh THEN Welcome(r) ELSE "none"
     // TLA-listen>       t == IF fresh /\ r.c.open THEN Credit(r) ELSE r
     // TLA-listen>       u == IF w = "socket" THEN [t EXCEPT !.listening = @ + 1] ELSE t
@@ -388,12 +392,15 @@ impl Stack {
     // TLA-listen> Syn(p, good) == s' \in SynTo(s, p, good)
     // TLA-listen> \* A reset arrives. smoltcp does not close a socket that had answered the
     // TLA-listen> \* peer's SYN: it has the socket listen again, and ingress removes it. An
-    // TLA-listen> \* established connection that Ruby was not sent is closed, and step
-    // TLA-listen> \* removes it.
+    // TLA-listen> \* established connection that Ruby was not sent is closed. It has the
+    // TLA-listen> \* peer's connection no more, and it holds its place until step removes it.
+    // TLA-listen> \* One that Ruby was sent is closed too, and the listener has no more to do
+    // TLA-listen> \* with it.
     // TLA-listen> RstTo(r, p) == {IF Fault = "keeps listeners" THEN v ELSE Unlisten(v) :
     // TLA-listen>                   v \in When(r.shaking[p] > 0, [r EXCEPT !.shaking[p] = @ - 1, !.listening = @ + 1])
-    // TLA-listen>                         \cup When(r.made[p] > 0, [r EXCEPT !.made[p] = @ - 1])
-    // TLA-listen>                         \cup When(r.given[p] > 0 \/ ~Has(r, p), r)}
+    // TLA-listen>                         \cup When(r.made[p] > 0, [r EXCEPT !.made[p] = @ - 1, !.reset = @ + 1])
+    // TLA-listen>                         \cup When(r.given[p] > 0, [r EXCEPT !.given[p] = @ - 1])
+    // TLA-listen>                         \cup When(~Has(r, p), r)}
     // TLA-listen> Rst(p) == s' \in RstTo(s, p)
     /// Gives the stack the packets that arrived. They go in one at a
     /// time, so that each SYN of a burst finds a socket of its own
@@ -472,6 +479,9 @@ impl Stack {
     // TLA-listen@60>   \cup When(~r.c.open /\ r.made[p] > 0, [r EXCEPT !.made[p] = @ - 1])
     // TLA-listen@60>   \cup When(~r.c.open /\ r.shaking[p] > 0, [r EXCEPT !.shaking[p] = @ - 1])
     // TLA-listen@60> Hand(p) == s' \in HandTo(s, p)
+    // TLA-listen@60> \* step removes a connection that the peer reset.
+    // TLA-listen@60> ClearsTo(r) == When(r.reset > 0, [r EXCEPT !.reset = @ - 1])
+    // TLA-listen@60> Clears == s' \in ClearsTo(s)
     // TLA-listen@60> \* A connection that Ruby was sent ends, and its socket goes.
     // TLA-listen@60> EndsTo(r, p) == When(r.given[p] > 0, [r EXCEPT !.given[p] = @ - 1])
     // TLA-listen@60> Ends(p) == s' \in EndsTo(s, p)
@@ -726,10 +736,10 @@ impl Stack {
 //
 // TLA-listen@90> Next == \/ \E p \in Peers : Syn(p, TRUE) \/ Syn(p, FALSE) \/ Rst(p) \/ Ack(p) \/ GivesUp(p)
 // TLA-listen@90>         \/ \E p \in Peers : Hand(p) \/ Ends(p)
-// TLA-listen@90>         \/ Accept \/ Counts \/ Close
+// TLA-listen@90>         \/ Accept \/ Counts \/ Clears \/ Close
 // TLA-listen@90> \* The stack counts and steps when it can, and gives up each handshake
 // TLA-listen@90> \* that its peer leaves. The peers and Ruby owe nothing.
-// TLA-listen@90> Spec == Init /\ [][Next]_s /\ WF_s(Counts) /\ \A p \in Peers : WF_s(Hand(p)) /\ WF_s(GivesUp(p))
+// TLA-listen@90> Spec == Init /\ [][Next]_s /\ WF_s(Counts) /\ WF_s(Clears) /\ \A p \in Peers : WF_s(Hand(p)) /\ WF_s(GivesUp(p))
 // TLA-listen@90>
 // TLA-listen@90> \* No more than the backlog are pending: the connections that Ruby has not
 // TLA-listen@90> \* accepted, and those that wait for the listener.
