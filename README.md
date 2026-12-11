@@ -895,7 +895,53 @@ named:
   zeros with every private key, and a session with such a peer would have
   keys that anyone can make. The tunnel refuses a configuration that has
   one as a peer's key
-  (`a_peer_may_not_have_a_key_that_makes_no_secret`).
+  (`a_peer_may_not_have_a_key_that_makes_no_secret`). A handshake message
+  can carry such a key as its ephemeral key, and the keys of the session
+  could then be worked out later from the static key of its sender. The
+  deviation `contributory-dh` stops the handshake there
+  (`handshake_initiation_rejects_non_contributory_peer_ephemeral_key`,
+  `handshake_response_rejects_non_contributory_peer_ephemeral_key`).
+  `Tunnel#dump` counts such an initiation among the datagrams from no
+  peer, since the handshake stops before it reads the static key that
+  names the sender. It counts such a response among those refused.
+- It takes and sends a data message with any counter. WireGuard has a
+  session refuse a counter of REJECT_AFTER_MESSAGES, `2^64 - 2^13 - 1`,
+  or more, and send no such counter, so that no nonce comes twice under
+  one key. Only a peer that holds the keys can send such a counter. Near
+  u64::MAX the window against replays counts past it, and the counter of
+  a session that sends wraps to 0. The deviation `reject-after-messages`
+  mends this, and a tunnel whose session has sent that many messages
+  begins a handshake for the next packet
+  (`counter_from_reject_after_messages_is_refused`,
+  `spent_session_results_in_handshake`).
+- Once it answers a handshake initiation of the peer that crosses its
+  own, it stops retrying its own, though the peer has not confirmed the
+  session that it answered. A packet that waits for that handshake then
+  waits until the peer sends or the tunnel sends again. Once it has
+  answered two such initiations, it refuses the response to its own. The
+  deviation `crossed-initiations` mends both
+  (`initiation_is_retried_after_answering_the_peer`,
+  `response_is_taken_after_the_peer_sent_two_initiations`). The copy
+  then retries its initiation until a response comes or the peer
+  confirms the session that the peer began
+  (`initiation_stops_once_the_peer_confirms_its_own_session`). The
+  kernel's WireGuard ends its handshake at that confirmation too, in
+  `wg_packet_consume_data_done` (receive.c), and so does wireguard-go,
+  in `RoutineSequentialReceiver` (device/receive.go). Nothing spaces the
+  next initiation from the one that stopped. If the confirmed session
+  leaves, pushed out of the eight places or too old, the next packet
+  begins one at once. The kernel's `wg_packet_send_handshake_initiation`
+  (send.c) and wireguard-go's `SendHandshakeInitiation` (device/send.go)
+  send at most one initiation per REKEY_TIMEOUT.
+- It stamps a handshake initiation 27 seconds ahead of the kernel's
+  WireGuard and of wireguard-go. It adds `2^62 + 37` to the Unix time,
+  and they add `2^62 + 10`, in `tai64n_now` (noise.c) and in `stamp`
+  (tai64n/tai64n.go). A responder that took a stamp of boringtun
+  refuses the initiations of the kernel or of wireguard-go with the same
+  key as replays until their stamps catch up. The deviation
+  `tai64n-epoch` mends this (`timestamp_is_that_of_wireguard`). That has
+  a cost: a peer that saw the old timestamps refuses our initiations as
+  replays for up to 27 s after the library is updated, once.
 
 ## License
 
