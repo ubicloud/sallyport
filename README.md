@@ -116,7 +116,7 @@ thread's answer from it.
 - A reset from the peer reads as the end of the stream, where a TCP socket
   of the kernel raises `Errno::ECONNRESET`. It reads as `ECONNRESET` here
   only if the socket still held bytes that the tunnel had not taken. A
-  write after a reset raises `Errno::EPIPE`.
+  write after a reset raises `Errno::EPIPE` or `Errno::ECONNRESET`.
 - A socket that has shut down its reading, with `close_read`, goes on
   writing. What the peer sends to it from then on stays in the tunnel,
   256 KiB of it at the most, and the peer is held after that. If the
