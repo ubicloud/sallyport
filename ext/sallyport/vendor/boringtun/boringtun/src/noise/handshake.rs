@@ -883,6 +883,28 @@ impl Handshake {
 mod tests {
     use super::*;
 
+    /// Seconds since the Unix epoch, as the system clock gives them
+    fn unix_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    // This is a fault. The kernel's WireGuard stamps an initiation with the TAI64N label
+    // `2^62 + 10 + t` for the Unix time t, in tai64n_now (noise.c), and so does
+    // wireguard-go, in stamp (tai64n/tai64n.go). The stamp here adds `2^62 + 37`, so it
+    // runs 27 s ahead of theirs.
+    #[test]
+    fn timestamp_runs_27_s_ahead_of_wireguard() {
+        let before = unix_secs();
+        let stamp = TimeStamper::new().stamp();
+        let after = unix_secs();
+        let label = u64::from_be_bytes(stamp[..8].try_into().unwrap());
+        assert!((1u64 << 62) + 37 + before <= label);
+        assert!(label <= (1u64 << 62) + 37 + after);
+    }
+
     #[test]
     fn chacha20_seal_rfc7530_test_vector() {
         let plaintext = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
