@@ -396,12 +396,16 @@ the model has a step for the socket afterwards, the test then dispatches
 it once more. That shows what the event left in a field that the model
 does not name. In both parts the segment that the socket sends, and the
 socket afterwards, must be an outcome that TLC wrote for the step. The
-test has two rules of its own. The model has the numbers of the octets
-and not the octets, so the octets that a socket sends, takes, holds and
-gives to a program must be those of the stream. The model has no clock,
-so no timer of a socket may be due after an event. A change that makes a
-socket do what the model does not allow in one of those states fails the
-test.
+streams begin at one of three pairs of numbers. In two of them, the
+numbers of one stream pass 2^31, where the signed number that smoltcp
+keeps changes its sign, and those of the other pass 2^32, where they go
+back to 0. The first part takes a pair for each configuration in turn,
+and the second part takes each pair. The test has two rules of its own.
+The model has the numbers of the octets and not the octets, so the
+octets that a socket sends, takes, holds and gives to a program must be
+those of the stream. The model has no clock, so no timer of a socket may
+be due after an event. A change that makes a socket do what the model
+does not allow in one of those states fails the test.
 
 That test shows less than the test of `conn` does. The model allows a
 socket more than the code does, as it leaves free some choices that the
