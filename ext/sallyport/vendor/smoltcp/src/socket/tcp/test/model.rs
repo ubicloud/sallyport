@@ -66,17 +66,23 @@
 //!   only the oldest. Where the file has `silent`, the ends whose timeout
 //!   may expire, the path has `gone` too, the ends whose connection has
 //!   ended.
-//! - `dispatch`, `timer`, `tick`, `read`, `close`, `abort` and `timeout`
-//!   have `e`, `k` and `outs`. An element of `outs` is the socket
+//! - `dispatch`, `timer`, `tick`, `read`, `close`, `abort`, `reset` and
+//!   `timeout` have `e`, `k` and `outs`. An element of `outs` is the socket
 //!   afterwards and the segments that it sent. A tick is the end of the
 //!   second in which a socket sends no other challenge ACK. A read is the
 //!   program of an end in `c.reads`, which reads all that the socket has
 //!   for it. A close is the program of an end that closes its stream. An
 //!   abort is the program of an end in `c.aborts`, which aborts the
-//!   connection. A timeout is that of the socket of an end in
-//!   `c.timeouts`. It expires where the path says that a timer may expire
-//!   and that the end is silent, and the clock of the socket then goes on
-//!   to the end of the timeout.
+//!   connection. A reset is the program of such an end too, which aborts
+//!   the connection with `abort_with_resets`, as the library does at the
+//!   close of its tunnel. The socket then sends each reset twice, and waits
+//!   between two of them: its timer is then `gap`, and `rsts` is the
+//!   numbers of the resets that it has yet to send, in order. The program
+//!   has the first reset leave at once, or wait as long as a gap, and the
+//!   test tries both. A timeout is
+//!   that of the socket of an end in `c.timeouts`. It expires where the
+//!   path says that a timer may expire and that the end is silent, and the
+//!   clock of the socket then goes on to the end of the timeout.
 //! - `deliver` has `e`, `k`, `g`, the segment that arrives, and `outs`.
 //!
 //! A step that has no `e` is of either end. The test makes the socket of
@@ -545,6 +551,12 @@ const KEEP_ALIVE: Duration = Duration::from_secs(75);
 /// that of a socket of the library does. A new socket waits a second.
 const MIN_RTO: Duration = Duration::from_millis(200);
 
+/// A socket that resets its connection at the close of the library's tunnel
+/// sends each of its resets this many times, and waits this long between two
+/// of them, as the library has it do.
+const RESET_COPIES: u8 = 2;
+const RESET_GAP: Duration = Duration::from_millis(10);
+
 /// Whether the socket of the end `e` has a timeout.
 fn times_out(c: &Value, e: usize) -> bool {
     c.names().contains("timeouts") && c.set("timeouts").contains(&Value::str(ENDS[e]))
@@ -642,6 +654,8 @@ enum Kind {
     Read,
     Close,
     Abort,
+    Reset,
+    ResetLater,
     Timeout,
 }
 
@@ -656,6 +670,7 @@ impl Kind {
             Kind::Read => "read",
             Kind::Close => "close",
             Kind::Abort => "abort",
+            Kind::Reset | Kind::ResetLater => "reset",
             Kind::Timeout => "timeout",
         }
     }
@@ -878,8 +893,41 @@ impl<'a> World<'a> {
             "close" => Timer::Close {
                 expires_at: now + CLOSE_DELAY,
             },
+            // The socket waits to send its next reset, and no other timer
+            // counts in CLOSED.
+            "gap" => {
+                s.reset_at = Some(now + RESET_GAP);
+                Timer::Idle {
+                    keep_alive_at: None,
+                }
+            }
             timer => panic!("the test knows no timer {timer}"),
         };
+        // The resets that the socket has yet to send take turns between at
+        // most two numbers, and the last of them is the second.
+        if k.has("rsts") {
+            let Value::Seq(rsts) = k.field("rsts") else {
+                panic!("rsts is no sequence in {k}")
+            };
+            let rsts: Vec<TcpSeqNumber> = rsts
+                .iter()
+                .map(|seq| match seq {
+                    Value::Int(seq) => own + *seq as usize,
+                    _ => panic!("{seq} is no number of a reset"),
+                })
+                .collect();
+            let left = rsts.len();
+            s.resets_left = left as u8;
+            s.reset_gap = RESET_GAP;
+            s.reset_numbers = if rsts.iter().any(|seq| *seq != rsts[0]) {
+                2
+            } else {
+                1
+            };
+            for (at, seq) in rsts.iter().enumerate() {
+                s.reset_seqs[(left - at) % usize::from(s.reset_numbers)] = *seq;
+            }
+        }
         if k.bool("hush") {
             s.challenge_ack_timer = now + Duration::from_secs(1);
         }
@@ -1074,6 +1122,13 @@ impl<'a> World<'a> {
     fn expiry(&self, e: usize) -> Option<Instant> {
         let socket = &self.at(e).socket;
         socket.tuple?;
+        // A socket may wait to send its next reset. It sends it then, whatever
+        // other timer runs.
+        if let (State::Closed, Some(at)) = (socket.state, socket.reset_at)
+            && self.at(e).now < at
+        {
+            return Some(at);
+        }
         match socket.timer {
             Timer::Retransmit { expires_at } | Timer::ZeroWindowProbe { expires_at, .. } => {
                 Some(expires_at)
@@ -1104,6 +1159,7 @@ impl<'a> World<'a> {
         let told = s.remote_last_ack.expect("a segment was sent")
             + ((s.remote_last_win as usize) << self.shifts[e]);
         let timer = match s.timer {
+            _ if s.state == State::Closed && s.reset_at.is_some_and(|at| *now < at) => "gap",
             Timer::Idle { .. } => "idle",
             Timer::Retransmit { .. } => "rto",
             Timer::FastRetransmit => "fast",
@@ -1135,8 +1191,25 @@ impl<'a> World<'a> {
             ("far", Value::Int(far)),
             ("hush", Value::Bool(*now < s.challenge_ack_timer)),
             ("state", Value::str(name_of(s.state))),
+            ("rsts", Value::Seq(self.resets(e))),
         ])
         .only(&self.steps.socket)
+    }
+
+    /// The numbers of the resets that the socket of an end has yet to send,
+    /// in the order in which it sends them.
+    fn resets(&self, e: usize) -> Vec<Value> {
+        let s = &self.at(e).socket;
+        if s.state != State::Closed {
+            return Vec::new();
+        }
+        (1..=s.resets_left)
+            .rev()
+            .map(|left| {
+                let seq = s.reset_seqs[usize::from(left % s.reset_numbers)];
+                Value::Int(self.number(e, seq))
+            })
+            .collect()
     }
 
     /// The segment of the model that a segment from an end is.
@@ -1352,9 +1425,14 @@ impl<'a> World<'a> {
             if self.steps.find(self.c, "close", &self.when(e)).is_some() {
                 events.push(event(Kind::Close, false, None, None, false));
             }
-            // Nor when a program aborts the connection.
+            // Nor when a program aborts the connection, or resets it as the
+            // library does at the close of its tunnel.
             if self.steps.find(self.c, "abort", &self.when(e)).is_some() {
                 events.push(event(Kind::Abort, false, None, None, false));
+            }
+            if self.steps.find(self.c, "reset", &self.when(e)).is_some() {
+                events.push(event(Kind::Reset, false, None, None, false));
+                events.push(event(Kind::ResetLater, false, None, None, false));
             }
         }
         Ok((events, leaves))
@@ -1657,6 +1735,15 @@ impl<'a> World<'a> {
                 self.at_mut(e).socket.abort();
                 (None, None)
             }
+            Kind::Reset | Kind::ResetLater => {
+                let End { socket, now } = self.at_mut(e);
+                let at = match event.kind {
+                    Kind::ResetLater => *now + RESET_GAP,
+                    _ => *now,
+                };
+                socket.abort_with_resets(RESET_COPIES, RESET_GAP, at);
+                (None, None)
+            }
             Kind::Timeout => {
                 // The clock goes to the time when the socket has heard
                 // nothing from the remote for as long as its timeout, as for
@@ -1753,6 +1840,7 @@ fn each(steps: &Steps, c: &Value, first: [TcpSeqNumber; 2], cx: &mut Context) ->
             "deliver" => Kind::Deliver,
             "close" => Kind::Close,
             "abort" => Kind::Abort,
+            "reset" => Kind::Reset,
             "timeout" => Kind::Timeout,
             "new" | "path" => continue,
             act => panic!("the test has no event for the step {act}"),
@@ -1786,15 +1874,20 @@ fn each(steps: &Steps, c: &Value, first: [TcpSeqNumber; 2], cx: &mut Context) ->
         let mut took = BTreeSet::new();
         for &dups in counts {
             for ring in rings.clone() {
-                let caps = {
+                let tries: Vec<(Kind, Option<usize>)> = {
                     let world = World::made(steps, c, new, first, e, k, dups, ring);
+                    let with = |caps: Vec<Option<usize>>| {
+                        caps.into_iter().map(|cap| (kind, cap)).collect()
+                    };
                     match kind {
-                        Kind::Dispatch => world.caps(e).dispatch,
-                        Kind::Timer => world.caps(e).timer,
-                        _ => vec![None],
+                        Kind::Dispatch => with(world.caps(e).dispatch),
+                        Kind::Timer => with(world.caps(e).timer),
+                        // A program has the first reset leave at once, or later.
+                        Kind::Reset => vec![(Kind::Reset, None), (Kind::ResetLater, None)],
+                        _ => vec![(kind, None)],
                     }
                 };
-                for cap in caps {
+                for (kind, cap) in tries {
                     let mut world = World::made(steps, c, new, first, e, k, dups, ring);
                     assert_eq!(world.socket(e), *k, "the socket that was made");
                     let differs = |then: &str, why: String| -> ! {
@@ -1802,7 +1895,7 @@ fn each(steps: &Steps, c: &Value, first: [TcpSeqNumber; 2], cx: &mut Context) ->
                             "the code and the model differ in the configuration\n    {c}\n  \
                              with the first numbers {first:?}, \
                              at a socket that was made for a step, with {dups} duplicate ACKs counted, \
-                             a transmit buffer that begins at {ring} and a cap of {cap:?}{then}\n  {why}"
+                             a transmit buffer that begins at {ring}, a cap of {cap:?} and the event {kind:?}{then}\n  {why}"
                         )
                     };
                     let event = Event {
