@@ -384,10 +384,13 @@ state that it brings them to, it tries each event that the model has
 there: a socket is dispatched, a timer expires, the second after a
 challenge ACK ends, a segment arrives or is lost, a program reads, a
 program closes its stream or aborts the connection, or a timeout
-expires. Where the path may carry a segment past an older one, each
-segment on its way may arrive. An end that is any TCP has no socket in
-the test. In each state it sends each segment that the model allows it.
-The second part makes a socket for each step that TLC wrote, in the
+expires. The test also has a timer expire, that second end and a timeout
+expire where the model has a step for it but the path does not let it
+come. It does so once for each socket that it tells apart, and does not
+go on from there. Where the path may carry a segment past an older one,
+each segment on its way may arrive. An end that is any TCP has no socket
+in the test. In each state it sends each segment that the model allows
+it. The second part makes a socket for each step that TLC wrote, in the
 state of that step, and has the event of the step happen to it. Where
 the model has a step for the socket afterwards, the test then dispatches
 it once more. That shows what the event left in a field that the model
