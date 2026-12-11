@@ -824,6 +824,121 @@ mod tests {
         }
     }
 
+    /// Returns the Internet checksum of some bytes.
+    fn checksum(bytes: &[u8]) -> u16 {
+        let word = |pair: &[u8]| u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]));
+        let mut sum: u32 = bytes.chunks(2).map(word).sum();
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    /// Builds a TCP SYN from one address to port 7 of another, in IPv4 or
+    /// in IPv6 as the addresses are.
+    fn syn(src: &str, dst: &str) -> Vec<u8> {
+        // The segment has two ports and a sequence number, and no ACK. Its
+        // header is five words long, and has the flag SYN and a window.
+        let mut tcp = vec![0xc7, 0x38, 0, 7, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x02, 0xff, 0xff, 0, 0, 0, 0];
+        // TCP sums the addresses, the length of the segment and its
+        // protocol number before the segment.
+        let (mut packet, before) = match (src.parse().unwrap(), dst.parse().unwrap()) {
+            (IpAddr::V4(src), IpAddr::V4(dst)) => {
+                let mut header =
+                    [&[0x45, 0, 0, 40, 0, 0, 0, 0, 64, 6, 0, 0][..], &src.octets(), &dst.octets()].concat();
+                let sum = checksum(&header);
+                header[10..12].copy_from_slice(&sum.to_be_bytes());
+                (header, [&src.octets()[..], &dst.octets(), &[0, 6, 0, 20]].concat())
+            }
+            (IpAddr::V6(src), IpAddr::V6(dst)) => {
+                let header = [&[0x60, 0, 0, 0, 0, 20, 6, 64][..], &src.octets(), &dst.octets()].concat();
+                (header, [&src.octets()[..], &dst.octets(), &[0, 0, 0, 20, 0, 0, 0, 6]].concat())
+            }
+            _ => panic!("{src} and {dst} are of two families"),
+        };
+        let sum = checksum(&[before, tcp.clone()].concat());
+        tcp[16..18].copy_from_slice(&sum.to_be_bytes());
+        packet.extend(tcp);
+        packet
+    }
+
+    /// Builds an IPv6 packet whose hop-by-hop header has an option that
+    /// no host knows. The option is of type 0x80, and RFC 8200 has a host
+    /// answer it with an ICMPv6 Parameter Problem, whatever its
+    /// destination. No header follows.
+    fn unknown_option(src: &str, dst: &str) -> Vec<u8> {
+        let mut p = vec![0x60, 0, 0, 0, 0, 8, 0, 64];
+        for addr in [src, dst] {
+            p.extend(addr.parse::<Ipv6Addr>().unwrap().octets());
+        }
+        p.extend([59, 0, 0x80, 4, 0, 0, 0, 0]);
+        p
+    }
+
+    #[test]
+    fn a_packet_for_an_address_that_the_tunnel_does_not_have_is_answered_from_it() {
+        // Each of A and B is a gateway to the other: every address is in
+        // the AllowedIPs of each.
+        let ((ka, pa), (kb, pb)) = (key(1), key(2));
+        let cfg = config::parse(&format!(
+            "[Interface]\nPrivateKey = {ka}\nAddress = {A}, fd09::1\n\
+             [Peer]\nPublicKey = {pb}\nAllowedIPs = 0.0.0.0/0, ::/0"
+        ))
+        .unwrap();
+        let b = format!(
+            "[Interface]\nPrivateKey = {kb}\nAddress = {B}, fd09::2\n\
+             [Peer]\nPublicKey = {pa}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 192.0.2.1:1"
+        );
+        let (mut a, mut b) = (Peers::new(&cfg).unwrap(), Peers::new(&config::parse(&b).unwrap()).unwrap());
+        let mut stack = crate::tcp::Stack::new(&cfg, false, crate::sys::epoll().unwrap());
+        // B sends a packet. A gives its stack what it takes, and the stack
+        // answers. Each answer is a reset, a Parameter Problem or another
+        // packet, from an address.
+        let mut answers = |packet: &[u8]| {
+            let mut datagrams = sent(&mut b, packet);
+            settle(&mut a, &mut b, &mut datagrams, 2).0.into_iter().for_each(|taken| stack.receive(taken));
+            stack.turn();
+            let answers = std::iter::from_fn(|| stack.transmit()).map(|answer| {
+                let kind = if crate::packet::rst(&answer) {
+                    "a reset"
+                } else if answer[0] >> 4 == 6 && answer[6] == 58 && answer[40] == 4 {
+                    "a Parameter Problem"
+                } else {
+                    "another packet"
+                };
+                let from = match answer[0] >> 4 {
+                    4 => IpAddr::from(<[u8; 4]>::try_from(&answer[12..16]).unwrap()),
+                    _ => IpAddr::from(<[u8; 16]>::try_from(&answer[8..24]).unwrap()),
+                };
+                (kind, from)
+            });
+            answers.collect::<Vec<_>>()
+        };
+        // Nothing listens on port 7 of A, so a SYN to it is reset. Each
+        // answer comes from the address that the packet was sent to.
+        let to = |packet: &[u8]| Tunn::dst_address(packet).unwrap();
+        for (packet, kind) in [(syn(B, A), "a reset"), (unknown_option("fd09::2", "fd09::1"), "a Parameter Problem")] {
+            assert_eq!(answers(&packet), [(kind, to(&packet))]);
+        }
+        // smoltcp answers a SYN to a broadcast or a multicast address in
+        // the same way, and one to the loopback address of IPv6. It
+        // answers an option that it does not know whatever the address.
+        // Each answer comes from an address that A does not have. This is
+        // the fault: RFC 1122 has a TCP drop a SYN to a broadcast or a
+        // multicast address (section 4.2.3.10), and RFC 4443 has an ICMPv6
+        // error come from an address of the host (section 2.2).
+        for (packet, kind) in [
+            (syn(B, "255.255.255.255"), "a reset"),
+            (syn(B, "224.0.0.1"), "a reset"),
+            (syn("fd09::2", "ff02::1"), "a reset"),
+            (syn("fd09::2", "::1"), "a reset"),
+            (unknown_option("fd09::2", "2001:db8::1"), "a Parameter Problem"),
+        ] {
+            assert_eq!(answers(&packet), [(kind, to(&packet))]);
+        }
+        assert_eq!(a.dropped, Dropped::default());
+    }
+
     #[test]
     fn what_no_peer_sent_is_dropped() {
         let (mut a, mut b) = pair();

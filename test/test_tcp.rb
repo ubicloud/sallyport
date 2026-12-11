@@ -24,6 +24,21 @@ class TestTCP < Minitest::Test
     assert_raises(Errno::ENETUNREACH) { b.connect("fd09::9", 7) }
   end
 
+  # No peer can be at a broadcast, a multicast or a loopback address, or
+  # at an address of the tunnel, and a tunnel drops what comes from one.
+  # Yet when a peer's AllowedIPs hold every address, an attempt to reach
+  # one of these waits until it times out. This is the fault: such an
+  # address is unreachable.
+  def test_an_address_that_no_peer_can_have_is_tried_until_the_timeout
+    _, b = pair(allowed_ips: ["0.0.0.0/0", "::/0"])
+    ["255.255.255.255", "224.0.0.1", "127.0.0.1", "10.9.0.2", "ff02::1", "fd09::2"].each do |host|
+      assert_raises(Errno::ETIMEDOUT, host) { b.connect(host, 7, timeout: 0.5) }
+    end
+    # smoltcp sends nothing to the loopback address of IPv6, and the
+    # attempt is refused at once.
+    assert_raises(Errno::ECONNREFUSED) { b.connect("::1", 7, timeout: 0.5) }
+  end
+
   # a was not told where b is, so its SYN goes nowhere.
   def test_a_peer_that_does_not_answer_times_out
     a, = pair
