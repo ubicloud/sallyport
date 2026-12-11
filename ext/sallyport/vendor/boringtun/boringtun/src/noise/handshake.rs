@@ -937,4 +937,199 @@ mod tests {
         aead_chacha20_open(&mut [], &key, counter, &encrypted_nothing, &aad)
             .expect("Should open what we just sealed");
     }
+
+    /// The identity point and the small order points of Curve25519
+    ///
+    /// A Diffie-Hellman exchange against any of them results in an all-zero shared secret
+    const SMALL_ORDER_POINTS: [[u8; 32]; 7] = [
+        [0x00; 32],
+        [
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ],
+        [
+            0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
+            0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
+            0x5f, 0x49, 0xb8, 0x00,
+        ],
+        [
+            0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83,
+            0xef, 0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd,
+            0xd0, 0x9f, 0x11, 0x57,
+        ],
+        [
+            0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0x7f,
+        ],
+        [
+            0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0x7f,
+        ],
+        [
+            0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0x7f,
+        ],
+    ];
+
+    fn handshake_init<'a>(
+        unencrypted_ephemeral: &'a [u8; 32],
+        encrypted_static: &'a [u8],
+        encrypted_timestamp: &'a [u8],
+    ) -> HandshakeInit<'a> {
+        HandshakeInit {
+            sender_idx: 7,
+            unencrypted_ephemeral,
+            encrypted_static,
+            encrypted_timestamp,
+        }
+    }
+
+    /// Seals the static key and the timestamp of an initiation from `peer_private` to
+    /// `responder_public` whose ephemeral key is `point`, as format_handshake_initiation
+    /// does. The exchange of `point` with the static key of the responder gives zeros.
+    fn initiation_from_point(
+        responder_public: &x25519::PublicKey,
+        peer_private: &x25519::StaticSecret,
+        point: &[u8; 32],
+    ) -> ([u8; KEY_LEN + 16], [u8; TIMESTAMP_LEN + 16]) {
+        let mut hash = b2s_hash(&INITIAL_CHAIN_HASH, responder_public.as_bytes());
+        hash = b2s_hash(&hash, point);
+        let mut chaining_key = b2s_hmac(&b2s_hmac(&INITIAL_CHAIN_KEY, point), &[0x01]);
+        let temp = b2s_hmac(&chaining_key, &[0u8; 32]);
+        chaining_key = b2s_hmac(&temp, &[0x01]);
+        let key = b2s_hmac2(&temp, &chaining_key, &[0x02]);
+        let mut encrypted_static = [0u8; KEY_LEN + 16];
+        let peer_public = x25519::PublicKey::from(peer_private);
+        aead_chacha20_seal(
+            &mut encrypted_static,
+            &key,
+            0,
+            peer_public.as_bytes(),
+            &hash,
+        );
+        hash = b2s_hash(&hash, &encrypted_static);
+        let static_shared = peer_private.diffie_hellman(responder_public);
+        let temp = b2s_hmac(&chaining_key, static_shared.as_bytes());
+        chaining_key = b2s_hmac(&temp, &[0x01]);
+        let key = b2s_hmac2(&temp, &chaining_key, &[0x02]);
+        let mut encrypted_timestamp = [0u8; TIMESTAMP_LEN + 16];
+        let timestamp = TimeStamper::new().stamp();
+        aead_chacha20_seal(&mut encrypted_timestamp, &key, 0, &timestamp, &hash);
+        (encrypted_static, encrypted_timestamp)
+    }
+
+    /// Seals the empty payload of a response to an initiation of `handshake` whose
+    /// ephemeral key is `point`. Both exchanges of `point` give zeros, and there is no
+    /// preshared key.
+    fn response_from_point(handshake: &Handshake, point: &[u8; 32]) -> (u32, [u8; 16]) {
+        let (local_index, hash, chaining_key) = match &handshake.state {
+            HandshakeState::InitSent(state) => (state.local_index, state.hash, state.chaining_key),
+            _ => panic!("expected a handshake waiting for a response"),
+        };
+        let mut hash = b2s_hash(&hash, point);
+        let temp = b2s_hmac(&chaining_key, point);
+        let mut chaining_key = b2s_hmac(&temp, &[0x01]);
+        // DH(responder.ephemeral_private, initiator.ephemeral_public)
+        let temp = b2s_hmac(&chaining_key, &[0u8; 32]);
+        chaining_key = b2s_hmac(&temp, &[0x01]);
+        // DH(responder.ephemeral_private, initiator.static_public)
+        let temp = b2s_hmac(&chaining_key, &[0u8; 32]);
+        chaining_key = b2s_hmac(&temp, &[0x01]);
+        // The preshared key
+        let temp = b2s_hmac(&chaining_key, &[0u8; 32]);
+        chaining_key = b2s_hmac(&temp, &[0x01]);
+        let temp2 = b2s_hmac2(&temp, &chaining_key, &[0x02]);
+        let key = b2s_hmac2(&temp, &temp2, &[0x03]);
+        hash = b2s_hash(&hash, &temp2);
+        let mut encrypted_nothing = [0u8; 16];
+        aead_chacha20_seal(&mut encrypted_nothing, &key, 0, &[], &hash);
+        (local_index, encrypted_nothing)
+    }
+
+    #[test]
+    fn small_order_points_produce_a_zero_shared_secret() {
+        let secret = x25519::StaticSecret::random_from_rng(OsRng);
+
+        for point in SMALL_ORDER_POINTS {
+            let shared = secret.diffie_hellman(&x25519::PublicKey::from(point));
+
+            assert_eq!(shared.to_bytes(), [0u8; 32]);
+            assert!(!shared.was_contributory());
+        }
+    }
+
+    // This is a fault. An initiator whose ephemeral key is of small order has its
+    // exchange with our static key give zeros, and the handshake goes on with them. So
+    // does our response, whose exchange with that key gives zeros too. The keys of the
+    // session can then be worked out later from the static key of the initiator, with
+    // the preshared key if there is one.
+    #[test]
+    fn handshake_initiation_takes_non_contributory_peer_ephemeral_key() {
+        let responder_private = x25519::StaticSecret::random_from_rng(OsRng);
+        let responder_public = x25519::PublicKey::from(&responder_private);
+        let peer_private = x25519::StaticSecret::random_from_rng(OsRng);
+        let peer_public = x25519::PublicKey::from(&peer_private);
+
+        for point in SMALL_ORDER_POINTS {
+            let (encrypted_static, encrypted_timestamp) =
+                initiation_from_point(&responder_public, &peer_private, &point);
+            let initiation = || handshake_init(&point, &encrypted_static, &encrypted_timestamp);
+
+            let half = parse_handshake_anon(&responder_private, &responder_public, &initiation())
+                .expect("parse_handshake_anon takes the initiation");
+            assert_eq!(&half.peer_static_public, peer_public.as_bytes());
+
+            let mut handshake = Handshake::new(
+                responder_private.clone(),
+                responder_public,
+                peer_public,
+                0,
+                None,
+            );
+            let mut response = [0u8; super::super::HANDSHAKE_RESP_SZ];
+            assert!(
+                handshake
+                    .receive_handshake_initialization(initiation(), &mut response)
+                    .is_ok(),
+                "receive_handshake_initialization answers the initiation with a session"
+            );
+        }
+    }
+
+    // This is a fault. A responder whose ephemeral key is of small order has both
+    // exchanges with it give zeros, and the handshake goes on with them. The keys of the
+    // session can then be worked out later from the static key of the responder, with
+    // the preshared key if there is one.
+    #[test]
+    fn handshake_response_takes_non_contributory_peer_ephemeral_key() {
+        let static_private = x25519::StaticSecret::random_from_rng(OsRng);
+        let static_public = x25519::PublicKey::from(&static_private);
+        let peer_private = x25519::StaticSecret::random_from_rng(OsRng);
+        let peer_public = x25519::PublicKey::from(&peer_private);
+
+        for point in SMALL_ORDER_POINTS {
+            let mut handshake =
+                Handshake::new(static_private.clone(), static_public, peer_public, 0, None);
+            let mut initiation = [0u8; super::super::HANDSHAKE_INIT_SZ];
+            handshake
+                .format_handshake_initiation(&mut initiation)
+                .expect("the handshake initiation should be formatted");
+            let (local_index, encrypted_nothing) = response_from_point(&handshake, &point);
+
+            let response = HandshakeResponse {
+                sender_idx: 77,
+                receiver_idx: local_index,
+                unencrypted_ephemeral: &point,
+                encrypted_nothing: &encrypted_nothing,
+            };
+            assert!(
+                handshake.receive_handshake_response(response).is_ok(),
+                "receive_handshake_response makes a session"
+            );
+        }
+    }
 }
