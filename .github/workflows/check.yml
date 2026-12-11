@@ -77,18 +77,21 @@ jobs:
   # TLC takes about a quarter of an hour over the large variants of the
   # models on thirty cores, so they have a runner of their own, and
   # twice that time before the job is stopped. Holding the code to the
-  # models takes as long on eight cores, so it has a runner of its own
-  # too.
+  # models takes up to half an hour on eight cores, most of it in the
+  # test of the copy of smoltcp, so it has a runner of its own too, and
+  # twice that time. The test searches each configuration of `ack` on a
+  # thread of its own, so more cores would not shorten the longest
+  # search.
   models:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {runner: ubicloud-standard-8-ubuntu-2404, tasks: "tla"}
-          - {runner: ubicloud-standard-8-ubuntu-2404, tasks: "conform"}
-          - {runner: ubicloud-standard-30-ubuntu-2404, tasks: "tla:large"}
+          - {runner: ubicloud-standard-8-ubuntu-2404, tasks: "tla", minutes: 30}
+          - {runner: ubicloud-standard-8-ubuntu-2404, tasks: "conform", minutes: 60}
+          - {runner: ubicloud-standard-30-ubuntu-2404, tasks: "tla:large", minutes: 30}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.minutes }}
     steps:
       - uses: actions/checkout@v5
       - uses: ruby/setup-ruby@v1
