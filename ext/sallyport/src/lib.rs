@@ -356,3 +356,36 @@ pub unsafe extern "C" fn sp_public_key(private: *const c_char, out: *mut c_char)
     put(out, 45, &keys::encode(&keys::public(&private)));
     0
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+    use std::ptr;
+
+    /// Calls sp_open on a configuration and a debug text, each a C string
+    /// or NULL, which give no tunnel. Returns errno and the reason.
+    fn refused(conf: Option<&[u8]>, debug: Option<&[u8]>) -> (c_int, String) {
+        let [conf, debug] = [conf, debug].map(|text| text.map(|text| CString::new(text).unwrap()));
+        let pointer = |text: &Option<CString>| text.as_ref().map_or(ptr::null(), |text| text.as_ptr());
+        let mut err = [0 as c_char; 256];
+        let handle = unsafe { sp_open(pointer(&conf), pointer(&debug), err.as_mut_ptr(), err.len()) };
+        assert!(handle.is_null());
+        let errno = unsafe { *libc::__errno_location() };
+        (errno, unsafe { CStr::from_ptr(err.as_ptr()) }.to_str().unwrap().to_string())
+    }
+
+    /// sp_open has one reason for a configuration that is NULL, one that
+    /// is not UTF-8, and a debug text that is not UTF-8. So it names the
+    /// configuration for a debug text that is not UTF-8. This is the
+    /// fault: the configuration here is good.
+    #[test]
+    fn the_reason_names_the_configuration_for_a_debug_text_not_utf8() {
+        let conf = format!("[Interface]\nPrivateKey = {}\nAddress = 10.9.0.1", keys::encode(&keys::generate()));
+        assert!(config::parse(&conf).is_ok());
+        let reason = (libc::EINVAL, "the configuration is not UTF-8".to_string());
+        assert_eq!(refused(None, None), reason);
+        assert_eq!(refused(Some(b"[Interface]\n# \xff"), None), reason);
+        assert_eq!(refused(Some(conf.as_bytes()), Some(b"trace=\xff")), reason);
+    }
+}

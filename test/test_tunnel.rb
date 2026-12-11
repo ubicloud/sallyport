@@ -280,6 +280,20 @@ class TestTunnel < Minitest::Test
     assert_raises(ArgumentError) { Sallyport::Tunnel.new(text, private_key: key, addresses: ["10.9.0.1"]) }
   end
 
+  # Tunnel.new checks the configuration and the debug text with the same
+  # code, and the library has one reason for either C string that is not
+  # UTF-8. So each names the configuration for a fault in the debug text.
+  # This is the fault: the configuration here is good.
+  def test_a_fault_in_the_debug_text_is_named_for_the_configuration
+    key, = keypair
+    text = "[Interface]\nPrivateKey = #{key}\nAddress = 10.9.0.1"
+    tunnel(text, debug: "trace=5")
+    e = assert_raises(TypeError) { Sallyport::Tunnel.new(text, debug: 5) }
+    assert_equal "the configuration is not a String", e.message
+    assert_equal "the configuration holds a NUL", fault(text, debug: "trace=5\0")
+    assert_equal "the configuration is not UTF-8", fault(text, debug: "trace=\xff".b)
+  end
+
   # Runs Ruby on +script+ in a process whose resolver asks a name server
   # that is not there, and returns what the process printed. Returns nil
   # where the system does not let a process put files of its own in
