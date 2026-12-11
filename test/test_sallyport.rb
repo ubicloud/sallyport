@@ -18,13 +18,14 @@ class TestSallyport < Minitest::Test
     assert_raises(ArgumentError) { Sallyport.public_key(nil) }
   end
 
-  # The library reads the key as a C string, which ends at the first NUL,
-  # and Sallyport.public_key passes the key on as it is. So it gives the
-  # public key of what comes before a NUL, and never sees the rest. This
-  # is the fault: Tunnel.new refuses such a key.
-  def test_public_key_takes_what_comes_before_a_nul
+  # The library reads the key as a C string, which would end at the first
+  # NUL. Sallyport.public_key refuses a key that holds one, as Tunnel.new
+  # does.
+  def test_public_key_refuses_a_nul
     private_key = Sallyport.private_key
-    assert_equal Sallyport.public_key(private_key), Sallyport.public_key("#{private_key}\0junk")
+    ["#{private_key}\0junk", "\0#{private_key}"].each do |key|
+      assert_equal "the key holds a NUL", assert_raises(ArgumentError) { Sallyport.public_key(key) }.message
+    end
     e = assert_raises(ArgumentError) { Sallyport::Tunnel.new(private_key: "#{private_key}\0junk", addresses: ["10.9.0.1"]) }
     assert_equal "the configuration holds a NUL", e.message
   end

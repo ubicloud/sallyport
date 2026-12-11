@@ -21,8 +21,12 @@ module Sallyport
 
   # Returns the public key of a private key, both in base64.
   def self.public_key(private_key)
+    private_key = private_key.to_s
+    # The library takes a C string, and one would end at a NUL.
+    raise ArgumentError, "the key holds a NUL" if private_key.include?("\0")
+
     out = Fiddle::Pointer.malloc(45, Fiddle::RUBY_FREE)
-    raise ArgumentError, "a key must be 32 bytes in base64" unless Native::PUBLIC_KEY.call(private_key.to_s, out).zero?
+    raise ArgumentError, "a key must be 32 bytes in base64" unless Native::PUBLIC_KEY.call(private_key, out).zero?
 
     out.to_s.force_encoding(Encoding::UTF_8)
   end
