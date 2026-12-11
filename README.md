@@ -273,9 +273,13 @@ path that delays, repeats or reorders segments without limit. Five
 variants have such an end, and TLC checks of them only what holds of one
 socket. The numbers of the model are small: at the most five octets each
 way, a buffer of four octets, two lost segments, and one segment carried
-past an older one. One variant has sizes that a socket of the library
-can have, and one end has the buffer of the library, so that a test can
-begin with a handshake.
+past an older one. So a socket of the model holds two ranges of octets
+that came out of order at the most. A socket of the copy holds four, and
+the model has no segment that would make a fifth. The section on what
+the other implementations showed says what the copy does with one. One
+variant has sizes that a socket of the library can have, and one end
+has the buffer of the library, so that a test can begin with a
+handshake.
 
 The code is held to `conn` as the kernel is held to `pair`. `carry` is
 the function that moves the bytes of an open connection and decides how
@@ -596,6 +600,16 @@ copy in this repository mends a fault where a deviation is named, and
   offer off. The socket reports one block at most, and as a sender it
   makes no use of the blocks that it is sent
   (`a_syn_offers_selective_acknowledgement_only_if_the_stack_is_told_to`).
+- A socket holds four ranges of bytes that came out of order, and no
+  more. It drops the bytes of a segment that would make a fifth, and
+  sends nothing in answer. It answers each other segment that comes out
+  of order at once with a duplicate ACK. RFC 5681 asks a receiver to do
+  so for every such segment, and smoltcp cites it beside that answer.
+  The peer has to send the dropped bytes again, and has one duplicate
+  ACK fewer to count while it recovers. A socket always takes the
+  segment that it waits for, so the stream goes on. Five segments lost
+  from one flight are enough, with one that arrives after each
+  (`a_segment_that_would_make_a_fifth_range_is_dropped_unanswered`).
 - A socket has no congestion control unless one is chosen, and its
   retransmission timer is never less than a second unless that is set
   (`a_socket_has_the_settings_that_the_stack_gives`).

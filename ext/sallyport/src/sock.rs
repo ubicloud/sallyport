@@ -170,10 +170,10 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@0> ASSUME \A e \in Ends : Room[e] \div Unit[e] <= 65535
 // TLA-ack@0> \* The assembler of the code holds four ranges of octets at the most. If a
 // TLA-ack@0> \* segment makes a fifth range, the code drops its data and sends no
-// TLA-ack@0> \* answer. The octets that a socket holds are beyond rcv, and before the
-// TLA-ack@0> \* end of its buffer and the end of the stream. A range of them has an
-// TLA-ack@0> \* octet before it that the socket does not hold. So no segment of the
-// TLA-ack@0> \* model makes a fifth range.
+// TLA-ack@0> \* answer, as a test of two stacks in tcp.rs shows. The octets that a
+// TLA-ack@0> \* socket holds are beyond rcv, and before the end of its buffer and the
+// TLA-ack@0> \* end of the stream. A range of them has an octet before it that the
+// TLA-ack@0> \* socket does not hold. So no segment of the model makes a fifth range.
 // TLA-ack@0> ASSUME \A e \in Ends : Min(Room[e], Data[Other(e)]) \div 2 <= 4
 // TLA-ack@0> \* One end has a socket at the least. The path loses no segment, and keeps
 // TLA-ack@0> \* the order of those that it carries, where an end is any TCP, since that

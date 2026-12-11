@@ -1633,6 +1633,74 @@ mod tests {
         read_whole(&mut a, &mut b, &mut client, LEN);
     }
 
+    /// Returns the sequence number of an IPv4 packet of TCP, and the
+    /// number that it acknowledges.
+    fn numbers(packet: &[u8]) -> (u32, u32) {
+        let word = |at: usize| u32::from_be_bytes(packet[at..at + 4].try_into().unwrap());
+        (word(24), word(28))
+    }
+
+    #[test]
+    fn a_segment_that_would_make_a_fifth_range_is_dropped_unanswered() {
+        // B's socket has room for the whole stream, so the server need
+        // not read before the end.
+        const LEN: usize = 65536;
+        let (mut a, mut b) = (stack(A), stack(B));
+        let (mut client, mut server) = connected(&mut a, &mut b);
+        assert_eq!(write_from(&mut client, 0, LEN), LEN);
+        // A's congestion window grows with each ACK, and B sends an ACK
+        // in each turn that takes a segment. So B takes each segment in a
+        // turn of its own, until A sends ten segments in one flight.
+        let mut flight = Vec::new();
+        for _ in 0..20 {
+            a.turn();
+            flight = std::iter::from_fn(|| a.transmit()).collect();
+            if flight.len() >= 10 {
+                break;
+            }
+            for packet in flight.drain(..) {
+                b.receive(packet);
+                b.turn();
+                while let Some(ack) = b.transmit() {
+                    a.receive(ack);
+                }
+            }
+        }
+        assert!(flight.len() >= 10, "A sends ten segments in one flight");
+        let first = numbers(&flight[0]).0;
+        // B is given segments 1, 3, 5 and 7 of the flight, and not those
+        // between them, so its socket holds four ranges of bytes that
+        // came out of order. It answers each segment at once with an ACK
+        // of the bytes before segment 0, which is a duplicate ACK.
+        let mut answers = Vec::new();
+        let mut give = |b: &mut Stack, segment: &[u8]| {
+            b.receive(segment.to_vec());
+            b.turn();
+            let sent: Vec<Vec<u8>> = std::iter::from_fn(|| b.transmit()).collect();
+            answers.extend(sent.iter().cloned());
+            sent.iter().map(|packet| numbers(packet).1).collect::<Vec<u32>>()
+        };
+        for i in [1, 3, 5, 7] {
+            assert_eq!(give(&mut b, &flight[i]), [first], "segment {i}");
+        }
+        // Segment 9 would make a fifth range. The socket drops its bytes,
+        // and sends nothing.
+        assert_eq!(give(&mut b, &flight[9]), [], "segment 9");
+        // Segment 8 adds to the fourth range, which is taken.
+        assert_eq!(give(&mut b, &flight[8]), [first], "segment 8");
+        // When the holes are filled, B has the bytes as far as segment 9,
+        // which it dropped.
+        for i in [0, 2, 4] {
+            give(&mut b, &flight[i]);
+        }
+        assert_eq!(give(&mut b, &flight[6]), [numbers(&flight[9]).0], "segment 6");
+        // A sends segment 9 again, with the rest of its flight, and no
+        // byte of the stream is lost.
+        answers.into_iter().for_each(|packet| a.receive(packet));
+        until_acknowledged(&mut a, &mut b);
+        read_whole(&mut a, &mut b, &mut server, LEN);
+    }
+
     /// Has each end write, and neither read, until each socket lacks
     /// `room` bytes to be full. Returns where the client's stream and the
     /// server's end if each fills the socket that takes it.
