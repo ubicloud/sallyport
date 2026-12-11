@@ -430,8 +430,14 @@ that what they hold can go around the end of it, and in the second part
 the transmit buffer of a socket that sends begins at each place in its
 storage. Where no handshake can give the sizes of the model, the test
 sets the fields of its sockets to them: the MSS of a remote is 48 octets
-at the least, and a small buffer gets no window scale. The model has no
-clock, so the test shows nothing of how long a timer runs. So it does
+at the least, and a small buffer gets no window scale. The timers of a
+socket are as long as those of the library: the retransmission timer
+waits 200 ms at the least, a keep-alive asks a quiet remote to answer
+after 75 seconds, and a timeout ends a connection whose remote has sent
+nothing for five minutes. The clock of a socket goes on only when they
+expire, and the test fails where the timers of a socket have its clock
+go as far as its timeout before it hears from the remote. The model has
+no clock, so the test shows nothing of how long a timer runs. So it does
 not show that the timer of a probe doubles its wait, or that a socket
 sends one challenge ACK in a second. The library sets no delay for an
 ACK, and the model has none. A segment goes from one socket to the other
