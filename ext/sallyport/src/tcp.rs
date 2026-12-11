@@ -988,8 +988,13 @@ mod tests {
         let s = a.sockets.get::<Socket>(a.conns[0].handle);
         assert_eq!(s.congestion_control(), tcp::CongestionControl::Cubic);
         assert!(!s.nagle_enabled());
-        assert_eq!(s.min_rto(), SDuration::from_millis(200));
         assert_eq!(s.ack_delay(), None);
+        // The model test of the copy of smoltcp gives its sockets the
+        // same least retransmission timeout, keep-alive and timeout, in
+        // constants of its own.
+        assert_eq!(s.min_rto(), SDuration::from_millis(200));
+        assert_eq!(s.keep_alive(), Some(SDuration::from_secs(75)));
+        assert_eq!(s.timeout(), Some(SDuration::from_secs(300)));
     }
 
     #[test]
