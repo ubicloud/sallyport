@@ -49,11 +49,11 @@ module Sallyport
     # packets. Tunnel#dump then returns them, and smoltcp's account of
     # each connection's socket.
     #
-    # Raises ArgumentError for a fault in the configuration, SocketError
-    # if the resolver failed for now to look up the host name of an
-    # endpoint, and the system's error, such as Errno::EADDRINUSE, if the
-    # tunnel cannot be started. The same configuration may give a tunnel
-    # once the resolver works again.
+    # Raises ArgumentError for a fault in the configuration or in +debug+,
+    # SocketError if the resolver failed for now to look up the host name
+    # of an endpoint, and the system's error, such as Errno::EADDRINUSE,
+    # if the tunnel cannot be started. The same configuration may give a
+    # tunnel once the resolver works again.
     def initialize(config = nil, debug: ENV["SALLYPORT_DEBUG"], **parts)
       @lock = Mutex.new
       raise ArgumentError, "a tunnel takes a configuration or its parts, and not both" if config && !parts.empty?
@@ -63,12 +63,12 @@ module Sallyport
       # given copies that no other thread has. If a thread changed the
       # caller's String meanwhile, the library would read memory that the
       # String had let go of.
-      config, debug = [config, debug || ""].map do |text|
-        raise TypeError, "the configuration is not a String" unless text.is_a?(String)
+      config, debug = {"the configuration" => config, "the debug text" => debug || ""}.map do |name, text|
+        raise TypeError, "#{name} is not a String" unless text.is_a?(String)
 
         text = text.dup
         # The library takes C strings, and one would end at a NUL.
-        raise ArgumentError, "the configuration holds a NUL" if text.include?("\0")
+        raise ArgumentError, "#{name} holds a NUL" if text.include?("\0")
 
         text
       end

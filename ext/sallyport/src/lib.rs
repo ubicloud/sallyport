@@ -155,11 +155,15 @@ pub unsafe extern "C" fn sp_open(
     err: *mut c_char,
     errlen: usize,
 ) -> *mut c_void {
-    let conf = text(conf);
-    let debug = if debug.is_null() { Some("") } else { text(debug) };
+    let conf = if conf.is_null() {
+        Err("the configuration is NULL")
+    } else {
+        text(conf).ok_or("the configuration is not UTF-8")
+    };
+    let debug = if debug.is_null() { Ok("") } else { text(debug).ok_or("the debug text is not UTF-8") };
     let opened = catch_unwind(|| match (conf, debug) {
-        (Some(conf), Some(debug)) => open(conf, debug),
-        _ => Err((libc::EINVAL, "the configuration is not UTF-8".into())),
+        (Ok(conf), Ok(debug)) => open(conf, debug),
+        (Err(fault), _) | (_, Err(fault)) => Err((libc::EINVAL, fault.into())),
     });
     let (errno, reason) = match opened {
         Ok(Ok(handle)) => return Box::into_raw(Box::new(handle)).cast(),
@@ -375,17 +379,15 @@ mod tests {
         (errno, unsafe { CStr::from_ptr(err.as_ptr()) }.to_str().unwrap().to_string())
     }
 
-    /// sp_open has one reason for a configuration that is NULL, one that
-    /// is not UTF-8, and a debug text that is not UTF-8. So it names the
-    /// configuration for a debug text that is not UTF-8. This is the
-    /// fault: the configuration here is good.
+    /// sp_open names what it refuses: a configuration that is NULL, one
+    /// that is not UTF-8, or a debug text that is not UTF-8.
     #[test]
-    fn the_reason_names_the_configuration_for_a_debug_text_not_utf8() {
+    fn the_reason_names_what_is_refused() {
         let conf = format!("[Interface]\nPrivateKey = {}\nAddress = 10.9.0.1", keys::encode(&keys::generate()));
         assert!(config::parse(&conf).is_ok());
-        let reason = (libc::EINVAL, "the configuration is not UTF-8".to_string());
-        assert_eq!(refused(None, None), reason);
-        assert_eq!(refused(Some(b"[Interface]\n# \xff"), None), reason);
-        assert_eq!(refused(Some(conf.as_bytes()), Some(b"trace=\xff")), reason);
+        let reason = |text: &str| (libc::EINVAL, text.to_string());
+        assert_eq!(refused(None, None), reason("the configuration is NULL"));
+        assert_eq!(refused(Some(b"[Interface]\n# \xff"), None), reason("the configuration is not UTF-8"));
+        assert_eq!(refused(Some(conf.as_bytes()), Some(b"trace=\xff")), reason("the debug text is not UTF-8"));
     }
 }
