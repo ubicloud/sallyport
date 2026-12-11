@@ -2394,6 +2394,33 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_whose_two_streams_have_ended_is_not_reset() {
+        let (mut a, mut b) = (stack(A), stack(B));
+        let (client, mut server) = connected(&mut a, &mut b);
+        // Ruby ends its writing, and B acknowledges the FIN. B answers with
+        // more than the pair holds, so the socket holds the rest, and B
+        // then ends its stream.
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut at = 0;
+        while held(&a) == 0 {
+            at = write_from(&mut server, at, at + 16384);
+            settle(&mut a, &mut b);
+        }
+        drop(server);
+        settle(&mut a, &mut b);
+        let s = a.sockets.get::<Socket>(a.conns[0].handle);
+        assert_eq!(s.state(), tcp::State::TimeWait);
+        // Ruby leaves the bytes unread. The connection ends, and sends no
+        // reset, as a TCP socket of Linux sends none then.
+        drop(client);
+        a.turn();
+        while let Some(packet) = a.transmit() {
+            assert!(!is_reset(&packet), "A resets a connection whose two streams have ended");
+        }
+        assert!(a.conns.is_empty());
+    }
+
+    #[test]
     fn a_fin_waits_for_a_peer_that_ended_first_to_take_the_data() {
         let (mut a, mut b) = (stack(A), stack(B));
         let (mut client, mut server) = connected(&mut a, &mut b);

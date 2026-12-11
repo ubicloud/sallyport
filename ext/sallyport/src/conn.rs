@@ -111,7 +111,8 @@ enum Fate {
 // TLA-stream> \*   open    the stack has not ended the stream for its reader
 // TLA-stream> \*   done    its writer will write no more
 // TLA-stream> \* A state of the connection has the two streams and these fields.
-// TLA-stream> \*   cut     the connection is reset, or it timed out
+// TLA-stream> \*   cut     the connection is reset, or it timed out, or it was aborted
+// TLA-stream> \*           once both streams had ended, which sends nothing
 // TLA-stream> \*   gone    the peer cut it, or is silent for good
 // TLA-stream> \*   left    Ruby has left, and no more can pass between it and the stack
 // TLA-stream> \*   late    Ruby is owed no more time
@@ -566,7 +567,8 @@ fn judge(
         match pair.hangup() {
             Hangup::No => {}
             Hangup::Yes => *left = Some(now),
-            // The peer sent those bytes too, and it is reset for them.
+            // The peer sent those bytes too, and it is reset for them,
+            // unless both streams have ended, as Sock::abort says.
             Hangup::Unread => return Fate::Abort,
         }
     }
@@ -583,7 +585,7 @@ fn judge(
         (Up::Ended, false) if pair.told() => Fate::Close,
         // Ruby has left, and the socket holds bytes that it did not take.
         // The peer is reset, as it is for bytes that Ruby left unread in
-        // the pair.
+        // the pair, unless both streams have ended, as Sock::abort says.
         _ if left.is_some() && s.holds() => Fate::Abort,
         // The peer has all that Ruby wrote, and is given a while to end
         // its stream too. What it sends in that time is reset above, for
@@ -696,8 +698,9 @@ impl Phase {
 // TLA-conn@90> \* write by Ruby fails, as a write to a TCP socket does once it is reset.
 // TLA-conn@90> CutStops == Asleep(s) /\ s.phase = "open" /\ s.k.cut => s.p.fromShut
 // TLA-conn@90> \* Nor does a connection rest while Ruby has left and the socket holds
-// TLA-conn@90> \* bytes for it. The peer is reset for them, as a TCP socket of the kernel
-// TLA-conn@90> \* resets it when it is closed with bytes unread.
+// TLA-conn@90> \* bytes for it. The connection is cut, and the peer reset for them, as a
+// TLA-conn@90> \* TCP socket of the kernel resets it when it is closed with bytes unread.
+// TLA-conn@90> \* Neither resets a peer once both streams have ended.
 // TLA-conn@90> NoneOrphaned == Asleep(s) /\ s.phase = "open" /\ s.left # "no" => ~K!Holds(s.k)
 // TLA-conn@90> \* Nor does it rest in a handshake that has failed. The pass that finds
 // TLA-conn@90> \* the failure ends the connection, and does not leave that to the time
@@ -1145,7 +1148,7 @@ mod tests {
     impl ModelSock {
         /// Does what the module says of Sock::abort.
         fn abort(&mut self) {
-            if !self.cut {
+            if self.up != Up::Ended || self.down {
                 self.owed = "rst".into();
             }
             (self.up, self.down, self.cut, self.tx) = (Up::Ended, false, true, 0);

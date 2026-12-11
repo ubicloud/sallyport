@@ -108,7 +108,9 @@ thread's answer from it.
 - A socket that has shut down its reading, with `close_read`, goes on
   writing. What the peer sends to it from then on stays in the tunnel,
   256 KiB of it at the most, and the peer is held after that. If the
-  socket is closed while the tunnel holds such bytes, the peer is reset.
+  socket is closed while the tunnel holds such bytes, the peer is reset,
+  unless both streams have ended by then. Linux resets no peer then
+  either.
 - It agrees to no selective acknowledgement. The section on what the
   other implementations showed says why.
 - It does not delay an ACK, as most TCPs do to send it with data. An ACK

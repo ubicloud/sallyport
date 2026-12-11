@@ -54,7 +54,8 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-sock> \*   rx       the bytes that the socket holds for Ruby
 // TLA-sock> \*   owed     what the socket has yet to send that is no data, which is
 // TLA-sock> \*            "none", "ack" or "rst"
-// TLA-sock> \*   cut      the connection is reset or timed out, by either side
+// TLA-sock> \*   cut      the connection is reset or timed out, by either side, or
+// TLA-sock> \*            aborted once both streams had ended, which sends nothing
 // TLA-sock> \*   fin      the peer's FIN has arrived
 // TLA-sock> \*   gone     the peer reset the connection, or it is silent for good
 // TLA-sock> \*   quota    the bytes that the peer may still send
@@ -1091,11 +1092,23 @@ impl<'a> Sock<'a> {
         s.remote_endpoint()
     }
 
-    // TLA-sock> \* Sock::abort. A socket that is cut already has no peer to reset.
-    // TLA-sock> Abort(k) == [Cut(k) EXCEPT !.owed = IF k.cut THEN @ ELSE "rst"]
-    /// Cuts the connection, and has the socket reset the peer.
+    // TLA-sock> \* Sock::abort. A socket whose two streams have ended has no peer to
+    // TLA-sock> \* reset: the connection is cut already, or the peer has acknowledged our
+    // TLA-sock> \* FIN and has ended its own stream. The abort cuts such a connection all
+    // TLA-sock> \* the same, so that what the socket holds for Ruby may go.
+    // TLA-sock> Abort(k) == [Cut(k) EXCEPT !.owed = IF k.up = "ended" /\ ~k.down THEN @ ELSE "rst"]
+    /// Cuts the connection, and has the socket reset the peer. A socket
+    /// whose two streams have ended is left as it is, as Linux sends no
+    /// reset when it closes a TCP socket then, though bytes are unread.
+    /// smoltcp has such a socket in TIME-WAIT, where an abort would send a
+    /// reset in place of the ACK that the socket may owe. Or it has it in
+    /// CLOSED, where an abort changes nothing: the connection is cut, the
+    /// peer acknowledged our FIN in LAST-ACK, or TIME-WAIT is over
+    /// (`a_connection_whose_two_streams_have_ended_is_not_reset`).
     pub fn abort(s: &mut Socket) {
-        s.abort();
+        if !matches!(s.state(), tcp::State::TimeWait | tcp::State::Closed) {
+            s.abort();
+        }
     }
 
     /// Says whether a socket has a packet to send now. Of a socket whose
