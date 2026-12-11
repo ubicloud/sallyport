@@ -406,7 +406,7 @@ class Round
     @jobs = pick_jobs
     @jobs.each { |job| @pending[job.id] = Queue.new }
     say "round #{@seed} #{@path_text} jobs=#{@jobs.map { |j| j.kind }.tally.map { |k, v| "#{k}:#{v}" }.join(",")}"
-    @abrupt = r(1.0) < 0.15
+    @abrupt = r(1.0) < Float(ENV["LOSSY_ABRUPT"] || 0.15)
     start_world
     begin
       run_jobs
@@ -558,7 +558,9 @@ class Round
     schedule = Thread.new { path_schedule }
     workers = @jobs.map { |job| Thread.new { run_job(job) } }
     if @abrupt
-      wait = @began + r(1.0..@hostile) - now
+      # The close comes while the path is hostile, or after it has
+      # turned clean.
+      wait = @began + r((ENV["LOSSY_CLOSE_AFTER_CLEAN"] ? @hostile + 2 : 1.0)..(@hostile + 30)) - now
       sleep wait if wait.positive?
       linger = [0, 0.5, 1, 2].sample(random: @rng)
       closing = now
@@ -566,6 +568,7 @@ class Round
       took = now - closing
       # No connection is accepted after the close.
       @pending.each_value(&:close)
+      after = Thread.new { check_kernel_after_close(closing, linger) } if closing > @clean_at + 1
       finding(self, "close-time", "close(linger: #{linger}) took #{took.round(2)} s") if took > linger + 2
       workers.each_with_index do |w, i|
         job = @jobs[i]
@@ -579,6 +582,7 @@ class Round
         w.join(5)
       end
       schedule.kill
+      after&.join
       return
     end
     snapped = false
@@ -662,6 +666,39 @@ class Round
         return
       end
       sleep 1
+    end
+  end
+
+  # The close resets each connection that has not ended within the
+  # linger. Where the path was clean, the kernel has each reset, and so
+  # no connection of the ring is left open, but one that the kernel is
+  # still making or that waits in TIME-WAIT.
+  def check_kernel_after_close(closing, linger)
+    deadline = now + 15
+    seen = []
+    loop do
+      out = ss
+      left = out.lines.select { |l| l =~ /^(ESTAB|CLOSE-WAIT|FIN-WAIT-1|FIN-WAIT-2|CLOSING|LAST-ACK)\s/ }
+      tally = left.map { |l| l.split.first }.tally
+      if seen.last&.last != tally
+        seen << [(now - closing).round(1), tally]
+        File.write(File.join(@dir, "after-close-#{seen.size}.ss"), out)
+      end
+      if left.empty?
+        return say("round #{@seed} after close(linger: #{linger}) the kernel is clear in " \
+                   "#{(now - closing).round(1)} s; #{@jobs.count { |j| j.done.nil? || j.done > closing }} jobs open; " \
+                   "#{seen.map { |at, t| "#{at}:#{t}" }.join(" ")}")
+      end
+
+      if now > deadline
+        File.write(File.join(@dir, "after-close.ss"), out)
+        say "SNAPSHOT after-close ss:\n#{out}" if ENV["LOSSY_PRINT"]
+        finding(self, "kernel-after-close", "the kernel holds #{left.map { |l| l.split.first }.tally} " \
+                                            "#{(now - closing).round(1)} s after close(linger: #{linger}) on a " \
+                                            "path clean for #{(closing - @clean_at).round(1)} s")
+        return
+      end
+      sleep 0.5
     end
   end
 
