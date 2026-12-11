@@ -370,8 +370,16 @@ find the fault in each, which shows that the model can.
 
 The configurations that `rake tla` checks are small, so that a laptop
 checks them in a few minutes. `conn` and `ack` also have large variants,
-in lines that begin `TLA-conn.large/` or `TLA-ack.large/`. Those of `ack`
-have together what its small variants have one at a time.
+in lines that begin `TLA-conn.large/` or `TLA-ack.large/`. That of
+`conn` has the sizes of its variant `roomy`, and checks every property,
+where `roomy` checks two. Each of those of `ack` has a few of the things
+that its small variants have one at a time, and the comment beside it in
+`ext/sallyport/src/sock.rs` says which. None of them has a path that
+carries a segment past an older one, a keep-alive, an end that is any
+TCP, ends of different sizes, or the sizes of a socket of the library.
+None has a program that closes its stream while a timer can expire with
+a segment on its way, or an abort or a timeout on a path that can lose a
+segment.
 `rake tla:large` checks them, which takes TLC about a quarter of an
 hour on thirty cores, and more than an hour on four. For a configuration
 of your own, run `rake tla:extract` and give TLC one beside the modules
