@@ -462,7 +462,13 @@ impl Tunn {
             session.receive_packet_data(packet, dst)?
         };
 
+        let was_current = self.current == Some(r_idx);
         self.set_current_session(r_idx);
+        if !was_current && self.current == Some(r_idx) {
+            // The peer has confirmed a session that it began, which ends a handshake as
+            // a response does.
+            self.handshake.stop_initiation();
+        }
 
         self.timer_tick(TimerName::TimeLastPacketReceived);
 
@@ -762,6 +768,30 @@ mod tests {
         assert!(matches!(packet, Packet::HandshakeInit(_)));
     }
 
+    /// The datagram that a call wrote to the network.
+    #[cfg(feature = "mock-instant")]
+    fn sent(result: TunnResult) -> Vec<u8> {
+        match result {
+            TunnResult::WriteToNetwork(sent) => sent.to_vec(),
+            other => panic!("expected a datagram, got {:?}", other),
+        }
+    }
+
+    /// Calls update_timers every 250 ms for `secs` seconds, as a program may, and returns
+    /// what it wrote to the network.
+    #[cfg(feature = "mock-instant")]
+    fn tick_for(tun: &mut Tunn, secs: u64) -> Vec<Vec<u8>> {
+        let mut out = vec![];
+        for _ in 0..secs * 4 {
+            mock_instant::MockClock::advance(Duration::from_millis(250));
+            let mut dst = vec![0u8; 2048];
+            if let TunnResult::WriteToNetwork(sent) = tun.update_timers(&mut dst) {
+                out.push(sent.to_vec());
+            }
+        }
+        out
+    }
+
     #[test]
     fn create_two_tunnels_linked_to_eachother() {
         let (_my_tun, _their_tun) = create_two_tuns();
@@ -952,39 +982,142 @@ mod tests {
         ));
     }
 
-    // This is a fault. The peer's handshake initiations cross ours, and we answer two of
-    // them. The second answer takes away what our handshake holds, and we refuse the
-    // peer's response to ours.
+    // The peer's handshake initiations cross ours, and we answer two of them. Our
+    // handshake keeps what it holds, and we take the peer's response to ours.
     #[test]
-    fn response_is_refused_after_the_peer_sent_two_initiations() {
+    fn response_is_taken_after_the_peer_sent_two_initiations() {
         let (mut my_tun, mut their_tun) = create_two_tuns();
         let init = create_handshake_init(&mut my_tun);
         handshake_without_confirmation(&mut their_tun, &mut my_tun);
         handshake_without_confirmation(&mut their_tun, &mut my_tun);
         let resp = create_handshake_response(&mut their_tun, &init);
-        let mut dst = vec![0u8; 2048];
-        assert!(matches!(
-            my_tun.decapsulate(None, &resp, &mut dst),
-            TunnResult::Err(WireGuardError::UnexpectedPacket)
-        ));
+        let keepalive = parse_handshake_resp(&mut my_tun, &resp);
+        parse_keepalive(&mut their_tun, &keepalive);
     }
 
-    // This is a fault. Our handshake initiation is lost, and we answer one of the peer's
-    // that crosses it. We then stop retrying ours, though the peer has not confirmed the
-    // session that we answered, and nothing more is sent for the packet that waits for
-    // our handshake. WireGuard retries an initiation until a handshake completes.
+    // Our handshake initiation is lost, and we answer one of the peer's that crosses it.
+    // The peer has not confirmed the session that we answered, so we go on retrying ours,
+    // and the packet that waits for our handshake goes once it completes.
     #[test]
     #[cfg(feature = "mock-instant")]
-    fn initiation_is_not_retried_after_answering_the_peer() {
+    fn initiation_is_retried_after_answering_the_peer() {
         let (mut my_tun, mut their_tun) = create_two_tuns();
         encapsulate_results_in_handshake(&mut my_tun);
         handshake_without_confirmation(&mut their_tun, &mut my_tun);
-        let mut dst = vec![0u8; 2048];
-        // A tunnel tries a handshake for 90 s, REKEY_ATTEMPT_TIME.
-        for _ in 0..90 {
-            mock_instant::MockClock::advance(Duration::from_secs(1));
-            assert!(matches!(my_tun.update_timers(&mut dst), TunnResult::Done));
+        mock_instant::MockClock::advance(REKEY_TIMEOUT);
+        let mut my_dst = [0u8; 1024];
+        let mut their_dst = [0u8; 1024];
+        let init = match my_tun.update_timers(&mut my_dst) {
+            TunnResult::WriteToNetwork(init) => init.to_vec(),
+            other => panic!("expected a handshake initiation, got {:?}", other),
+        };
+        assert!(matches!(
+            Tunn::parse_incoming_packet(&init),
+            Ok(Packet::HandshakeInit(_))
+        ));
+        let resp = create_handshake_response(&mut their_tun, &init);
+        let keepalive = parse_handshake_resp(&mut my_tun, &resp);
+        parse_keepalive(&mut their_tun, &keepalive);
+        let data = match my_tun.decapsulate(None, &[], &mut my_dst) {
+            TunnResult::WriteToNetwork(data) => data,
+            other => panic!("expected a data packet, got {:?}", other),
+        };
+        assert!(matches!(
+            their_tun.decapsulate(None, data, &mut their_dst),
+            TunnResult::WriteToTunnelV4(..)
+        ));
+    }
+
+    /// Says whether a datagram is a handshake initiation.
+    #[cfg(feature = "mock-instant")]
+    fn is_initiation(datagram: &[u8]) -> bool {
+        matches!(
+            Tunn::parse_incoming_packet(datagram),
+            Ok(Packet::HandshakeInit(_))
+        )
+    }
+
+    // Our handshake initiation is lost, and we answer one of the peer's that crosses it.
+    // The peer confirms the session that it began, which ends our handshake: we retry our
+    // initiation no more, and keep the session past REKEY_ATTEMPT_TIME. A response to our
+    // initiation that comes after that still makes a session, which becomes current.
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn initiation_stops_once_the_peer_confirms_its_own_session() {
+        let (mut my_tun, mut their_tun) = create_two_tuns();
+        let my_init = create_handshake_init(&mut my_tun);
+        let init = create_handshake_init(&mut their_tun);
+        let resp = create_handshake_response(&mut my_tun, &init);
+        let keepalive = parse_handshake_resp(&mut their_tun, &resp);
+        parse_keepalive(&mut my_tun, &keepalive);
+        assert!(my_tun.time_since_last_handshake().is_some());
+        assert!(tick_for(&mut my_tun, 90).is_empty());
+        let mut my_dst = [0u8; 2048];
+        let mut their_dst = [0u8; 2048];
+        let data = sent(my_tun.encapsulate(&create_ipv4_udp_packet(), &mut my_dst));
+        assert!(matches!(
+            their_tun.decapsulate(None, &data, &mut their_dst),
+            TunnResult::WriteToTunnelV4(..)
+        ));
+        let theirs = my_tun.current;
+        let resp = create_handshake_response(&mut their_tun, &my_init);
+        let keepalive = parse_handshake_resp(&mut my_tun, &resp);
+        parse_keepalive(&mut their_tun, &keepalive);
+        assert!(my_tun.current.is_some());
+        assert_ne!(my_tun.current, theirs);
+    }
+
+    // We begin a rekey and lose the initiation, while the peer's data goes on coming in
+    // the session that the rekey replaces. That data ends no handshake, so we retry the
+    // initiation every REKEY_TIMEOUT and begin no other.
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn rekey_is_retried_while_data_comes_in_the_current_session() {
+        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
+        let mut my_dst = [0u8; 2048];
+        let mut their_dst = [0u8; 2048];
+        let packet = create_ipv4_udp_packet();
+        tick_for(&mut my_tun, REKEY_AFTER_TIME.as_secs());
+        sent(my_tun.encapsulate(&packet, &mut my_dst));
+        let mut initiations = 0;
+        for _ in 0..12 {
+            let data = sent(their_tun.encapsulate(&packet, &mut their_dst));
+            assert!(matches!(
+                my_tun.decapsulate(None, &data, &mut my_dst),
+                TunnResult::WriteToTunnelV4(..)
+            ));
+            let out = tick_for(&mut my_tun, 1);
+            initiations += out.iter().filter(|sent| is_initiation(sent)).count();
         }
+        // The initiation, and its retries 5 s and 10 s after it.
+        assert_eq!(initiations, 3);
+    }
+
+    // Data of an older session comes late, while our initiation waits for its response.
+    // That session does not become current, so the data ends no handshake, and we retry
+    // our initiation.
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn initiation_is_retried_after_data_in_an_older_session() {
+        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
+        let mut my_dst = [0u8; 2048];
+        let mut their_dst = [0u8; 2048];
+        let late = sent(their_tun.encapsulate(&create_ipv4_udp_packet(), &mut their_dst));
+        tick_for(&mut my_tun, 1);
+        let init = create_handshake_init(&mut my_tun);
+        let resp = create_handshake_response(&mut their_tun, &init);
+        let keepalive = parse_handshake_resp(&mut my_tun, &resp);
+        parse_keepalive(&mut their_tun, &keepalive);
+        let current = my_tun.current;
+        create_handshake_init(&mut my_tun);
+        assert!(matches!(
+            my_tun.decapsulate(None, &late, &mut my_dst),
+            TunnResult::WriteToTunnelV4(..)
+        ));
+        assert_eq!(my_tun.current, current);
+        assert!(tick_for(&mut my_tun, 6)
+            .iter()
+            .any(|sent| is_initiation(sent)));
     }
 
     #[test]
