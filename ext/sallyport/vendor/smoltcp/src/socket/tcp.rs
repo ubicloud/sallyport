@@ -530,6 +530,17 @@ pub struct Socket<'a> {
     /// Unlike remote_last_seq, a retransmission timeout does not rewind it.
     /// The octet of a zero-window probe is not counted in either.
     remote_max_seq: TcpSeqNumber,
+    /// The numbers of the resets that `abort_with_resets` asked for. The first
+    /// is SND.NXT, and the second SND.UNA. `reset_numbers` counts those that
+    /// the resets have: 2 where SND.UNA was lower.
+    reset_seqs: [TcpSeqNumber; 2],
+    reset_numbers: u8,
+    /// The resets that the socket has yet to send, and how long it waits
+    /// between two of them.
+    resets_left: u8,
+    reset_gap: Duration,
+    /// The socket sends its next reset no sooner than this.
+    reset_at: Option<Instant>,
     /// The last acknowledgement number sent.
     /// I.e. in an idle socket, remote_seq_no+rx_buffer.len().
     remote_last_ack: Option<TcpSeqNumber>,
@@ -653,6 +664,11 @@ impl<'a> Socket<'a> {
             remote_seq_no: TcpSeqNumber::default(),
             remote_last_seq: TcpSeqNumber::default(),
             remote_max_seq: TcpSeqNumber::default(),
+            reset_seqs: [TcpSeqNumber::default(); 2],
+            reset_numbers: 1,
+            resets_left: 0,
+            reset_gap: Duration::ZERO,
+            reset_at: None,
             remote_last_ack: None,
             remote_last_win: 0,
             remote_adv_edge: None,
@@ -1033,6 +1049,8 @@ impl<'a> Socket<'a> {
         self.remote_seq_no = TcpSeqNumber::default();
         self.remote_last_seq = TcpSeqNumber::default();
         self.remote_max_seq = TcpSeqNumber::default();
+        self.resets_left = 0;
+        self.reset_at = None;
         self.remote_last_ack = None;
         self.remote_last_win = 0;
         self.remote_adv_edge = None;
@@ -1241,7 +1259,60 @@ impl<'a> Socket<'a> {
     /// In terms of the TCP state machine, the socket may be in any state and is moved to
     /// the `CLOSED` state.
     pub fn abort(&mut self) {
+        self.resets_left = 0;
+        self.reset_at = None;
         self.set_state(State::Closed);
+    }
+
+    /// Aborts the connection, if any, and resets the remote endpoint at each
+    /// number that it may expect next.
+    ///
+    /// `abort` sends one reset, numbered SND.NXT. A remote expects a lower
+    /// number if it lost the last segments that the socket sent, as low as
+    /// SND.UNA.
+    /// RFC 5961 (3.2) has a TCP take a reset only at the number that it
+    /// expects next, and answer one at any other number in its window with
+    /// a challenge ACK. Such a reset does not end the connection there, if the
+    /// socket is gone by the time the ACK arrives.
+    ///
+    /// This function sends a reset at SND.NXT, and one at SND.UNA if that is
+    /// lower. It sends each of them `copies` times, at least once, and at most
+    /// four times, so that the remote has one though others are lost. The resets
+    /// take turns between the two numbers, beginning at SND.NXT. The first
+    /// leaves at the first dispatch at `at` or later, and each other one leaves
+    /// `gap` after the reset before it. A loss that takes segments in a burst then
+    /// takes fewer of them, and a caller that aborts many sockets can give
+    /// them different times, so that their resets do not leave at once. The
+    /// socket keeps its remote endpoint until the last reset has left.
+    ///
+    /// Returns whether a reset is numbered SND.UNA.
+    ///
+    /// In terms of the TCP state machine, the socket may be in any state and is moved to
+    /// the `CLOSED` state.
+    pub fn abort_with_resets(&mut self, copies: u8, gap: Duration, at: Instant) -> bool {
+        let next = self.empty_segment_seq();
+        // Before the handshake is over, a remote that has the SYN expects
+        // SND.NXT, and one that does not has no connection to reset.
+        let unacked = match self.state {
+            State::SynSent | State::SynReceived => next,
+            _ => self.local_seq_no,
+        };
+        self.abort();
+        self.reset_seqs = [next, unacked];
+        self.reset_numbers = if unacked < next { 2 } else { 1 };
+        self.resets_left = copies.clamp(1, 4) * self.reset_numbers;
+        self.reset_gap = gap;
+        self.reset_at = Some(at);
+        self.reset_numbers == 2
+    }
+
+    /// Return how many of the resets that `abort_with_resets` asked for the
+    /// socket has yet to send.
+    pub fn resets_left(&self) -> usize {
+        match self.state {
+            State::Closed => usize::from(self.resets_left),
+            _ => 0,
+        }
     }
 
     /// Return whether the socket is passively listening for incoming connections.
@@ -3051,6 +3122,12 @@ impl<'a> Socket<'a> {
             return Ok(());
         }
 
+        // An aborted socket waits between two of the resets that
+        // abort_with_resets asked for.
+        if self.state == State::Closed && self.reset_at.is_some_and(|at| cx.now() < at) {
+            return Ok(());
+        }
+
         // NOTE(unwrap): we check tuple is not None above.
         let tuple = self.tuple.unwrap();
 
@@ -3385,6 +3462,11 @@ impl<'a> Socket<'a> {
         if repr.segment_len() == 0 {
             repr.seq_number = self.empty_segment_seq();
         }
+        // The resets of abort_with_resets take turns between their numbers,
+        // and end at SND.UNA if they have two.
+        if self.state == State::Closed && self.resets_left > 0 {
+            repr.seq_number = self.reset_seqs[usize::from(self.resets_left % self.reset_numbers)];
+        }
 
         // Trace a summary of what will be sent.
         if is_keep_alive {
@@ -3501,8 +3583,14 @@ impl<'a> Socket<'a> {
             self.timer.set_for_retransmit(cx.now(), rto);
         }
 
-        if self.state == State::Closed {
-            // When aborting a connection, forget about it after sending a single RST packet.
+        if self.state == State::Closed && self.resets_left > 1 {
+            self.resets_left -= 1;
+            self.reset_at = Some(cx.now() + self.reset_gap);
+        } else if self.state == State::Closed {
+            // When aborting a connection, forget about it after sending a single RST packet,
+            // or the last of those that abort_with_resets asked for.
+            self.resets_left = 0;
+            self.reset_at = None;
             self.tuple = None;
             #[cfg(feature = "async")]
             {
@@ -3533,6 +3621,12 @@ impl<'a> Socket<'a> {
         if self.tuple.is_none() {
             // No one to talk to, nothing to transmit.
             PollAt::Ingress
+        } else if let Some(at) = self
+            .reset_at
+            .filter(|at| self.state == State::Closed && cx.now() < *at)
+        {
+            // Socket was aborted, and waits to send its next RST packet.
+            PollAt::Time(at)
         } else if self.remote_last_ts.is_none() {
             // Socket stopped being quiet recently, we need to acquire a timestamp.
             PollAt::Now
@@ -6478,6 +6572,128 @@ mod test {
                 ..RECV_TEMPL
             }]
         );
+    }
+
+    #[test]
+    fn test_established_abort_with_resets() {
+        let mut s = socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"abcdef"[..],
+            ..RECV_TEMPL
+        }));
+        assert!(s.abort_with_resets(2, Duration::from_millis(10), Instant::ZERO));
+        assert_eq!(s.state, State::Closed);
+        let reset = |seq_number| TcpRepr {
+            control: TcpControl::Rst,
+            seq_number,
+            ack_number: Some(REMOTE_SEQ + 1),
+            ..RECV_TEMPL
+        };
+        assert_eq!(s.resets_left(), 4);
+        recv!(s, time 0, [reset(LOCAL_SEQ + 1 + 6)]);
+        assert_eq!(s.resets_left(), 3);
+        assert!(!s.socket.sends_now(&mut s.cx));
+        assert_eq!(
+            s.socket.poll_at(&mut s.cx),
+            PollAt::Time(Instant::from_millis(10))
+        );
+        recv_nothing!(s, time 9);
+        recv!(s, time 10, [reset(LOCAL_SEQ + 1)]);
+        recv!(s, time 25, [reset(LOCAL_SEQ + 1 + 6)]);
+        recv_nothing!(s, time 34);
+        recv!(s, time 35, [reset(LOCAL_SEQ + 1)]);
+        assert_eq!(s.resets_left(), 0);
+        assert_eq!(s.tuple, None);
+        recv_nothing!(s, time 1000);
+    }
+
+    #[test]
+    fn test_established_abort_with_resets_all_acked() {
+        let mut s = socket_established();
+        assert!(!s.abort_with_resets(2, Duration::from_millis(10), Instant::ZERO));
+        let reset = TcpRepr {
+            control: TcpControl::Rst,
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            ..RECV_TEMPL
+        };
+        recv!(s, time 0, [reset]);
+        recv!(s, time 10, [reset]);
+        assert_eq!(s.tuple, None);
+        recv_nothing!(s, time 1000);
+    }
+
+    #[test]
+    fn test_abort_with_resets_copies() {
+        let reset = TcpRepr {
+            control: TcpControl::Rst,
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            ..RECV_TEMPL
+        };
+        // One reset at the least.
+        let mut s = socket_established();
+        s.abort_with_resets(0, Duration::from_millis(10), Instant::ZERO);
+        recv!(s, time 0, [reset]);
+        recv_nothing!(s, time 1000);
+        // Four at the most.
+        let mut s = socket_established();
+        s.abort_with_resets(9, Duration::ZERO, Instant::ZERO);
+        for _ in 0..4 {
+            recv!(s, time 0, Ok(reset));
+        }
+        recv_nothing!(s, time 1000);
+    }
+
+    #[test]
+    fn test_abort_with_resets_later() {
+        let mut s = socket_established();
+        s.abort_with_resets(2, Duration::from_millis(10), Instant::from_millis(5));
+        let reset = TcpRepr {
+            control: TcpControl::Rst,
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            ..RECV_TEMPL
+        };
+        assert_eq!(
+            s.socket.poll_at(&mut s.cx),
+            PollAt::Time(Instant::from_millis(5))
+        );
+        recv_nothing!(s, time 4);
+        recv!(s, time 5, [reset]);
+        recv_nothing!(s, time 14);
+        recv!(s, time 15, [reset]);
+        assert_eq!(s.tuple, None);
+    }
+
+    #[test]
+    fn test_abort_after_abort_with_resets() {
+        let mut s = socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"abcdef"[..],
+            ..RECV_TEMPL
+        }));
+        s.abort_with_resets(2, Duration::from_millis(10), Instant::ZERO);
+        s.abort();
+        recv!(s, time 0, [TcpRepr {
+            control: TcpControl::Rst,
+            seq_number: LOCAL_SEQ + 1 + 6,
+            ack_number: Some(REMOTE_SEQ + 1),
+            ..RECV_TEMPL
+        }]);
+        recv_nothing!(s, time 1000);
+    }
+
+    #[test]
+    fn test_syn_sent_abort_with_resets() {
+        let mut s = socket_syn_sent();
+        assert!(!s.abort_with_resets(2, Duration::from_millis(10), Instant::ZERO));
     }
 
     #[test]
