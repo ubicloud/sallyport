@@ -296,6 +296,85 @@ mod tests {
         assert_eq!((got, mode), (0, libc::IP_PMTUDISC_DONT));
     }
 
+    /// Seccomp gives a system call of this build this architecture,
+    /// which linux/audit.h names AUDIT_ARCH_X86_64 or AUDIT_ARCH_AARCH64.
+    /// It is the machine that ELF names, with the bits that say 64 bits
+    /// and little-endian.
+    #[cfg(target_arch = "x86_64")]
+    const AUDIT_ARCH: u32 = libc::EM_X86_64 as u32 | 0x8000_0000 | 0x4000_0000;
+    #[cfg(target_arch = "aarch64")]
+    const AUDIT_ARCH: u32 = libc::EM_AARCH64 as u32 | 0x8000_0000 | 0x4000_0000;
+
+    /// Has socket(2) fail with `errno` in the calling thread when it is
+    /// asked for an IPv6 socket, as on a system that has no IPv6. A
+    /// filter of seccomp stays until its thread ends, and the harness
+    /// runs each test in a thread of its own. The filter lets through
+    /// every call of another architecture or of another number. It reads
+    /// the low half of the first argument, which is where a little-endian
+    /// system keeps it.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn refuse_ipv6(errno: libc::c_int) {
+        use libc::{seccomp_data, BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W};
+        use std::mem::offset_of;
+        const LOAD: u16 = (BPF_LD | BPF_W | BPF_ABS) as u16;
+        const EQUAL: u16 = (BPF_JMP | BPF_JEQ | BPF_K) as u16;
+        const GIVE: u16 = (BPF_RET | BPF_K) as u16;
+        let mut filter = unsafe {
+            [
+                libc::BPF_STMT(LOAD, offset_of!(seccomp_data, arch) as u32),
+                libc::BPF_JUMP(EQUAL, AUDIT_ARCH, 0, 5),
+                libc::BPF_STMT(LOAD, offset_of!(seccomp_data, nr) as u32),
+                libc::BPF_JUMP(EQUAL, libc::SYS_socket as u32, 0, 3),
+                libc::BPF_STMT(LOAD, offset_of!(seccomp_data, args) as u32),
+                libc::BPF_JUMP(EQUAL, libc::AF_INET6 as u32, 0, 1),
+                libc::BPF_STMT(GIVE, libc::SECCOMP_RET_ERRNO | errno as u32),
+                libc::BPF_STMT(GIVE, libc::SECCOMP_RET_ALLOW),
+            ]
+        };
+        let program = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_mut_ptr() };
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+            assert_eq!(libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &raw const program), 0);
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn a_system_without_ipv6_gets_an_ipv4_socket() {
+        std::thread::spawn(|| {
+            refuse_ipv6(libc::EAFNOSUPPORT);
+            let (socket, v6) = udp_socket(0).unwrap();
+            let port = socket.local_addr().unwrap().port();
+            assert_eq!((v6, socket.local_addr().unwrap()), (false, SocketAddr::from(([0, 0, 0, 0], port))));
+            // The socket takes a datagram from an IPv4 address and sends
+            // one to it.
+            let to = SocketAddr::from(([127, 0, 0, 1], port));
+            udp_send(&socket, v6, b"over IPv4", to);
+            let mut buf = [0; 16];
+            socket.set_nonblocking(false).unwrap();
+            let (n, from) = socket.recv_from(&mut buf).unwrap();
+            assert_eq!((&buf[..n], udp_from(from)), (&b"over IPv4"[..], to));
+            // The system refuses the socket a datagram to an IPv6 address.
+            let refused = socket.send_to(b"over IPv6", "[::1]:9".parse::<SocketAddr>().unwrap()).err();
+            assert_eq!(refused.and_then(|e| e.raw_os_error()), Some(libc::EAFNOSUPPORT));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn a_socket_that_fails_for_another_cause_is_no_ipv4_one() {
+        std::thread::spawn(|| {
+            refuse_ipv6(libc::EMFILE);
+            assert_eq!(udp_socket(0).err().and_then(|e| e.raw_os_error()), Some(libc::EMFILE));
+        })
+        .join()
+        .unwrap();
+        // The filter was that thread's alone.
+        assert!(udp_socket(0).is_ok());
+    }
+
     #[test]
     fn a_sender_keeps_its_scope_and_an_ipv4_sender_its_family() {
         let mapped = SocketAddr::new("::ffff:192.0.2.1".parse().unwrap(), 7);
