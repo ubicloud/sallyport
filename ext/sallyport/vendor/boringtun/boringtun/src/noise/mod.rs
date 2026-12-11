@@ -1203,13 +1203,11 @@ mod tests {
         assert!(is_keepalive(&keepalives[0]));
     }
 
-    // This is a fault. We have received nothing for longer than KEEPALIVE_TIMEOUT +
-    // REKEY_TIMEOUT, and send a packet. We begin a handshake at the next call of
-    // update_timers, as if the packet had had no answer for that long. WireGuard counts
-    // the time from the packet.
+    // We have received nothing for longer than KEEPALIVE_TIMEOUT + REKEY_TIMEOUT, and
+    // send a packet. We begin a handshake once the packet has had no answer for that long.
     #[test]
     #[cfg(feature = "mock-instant")]
-    fn a_packet_after_a_quiet_spell_brings_a_handshake_at_once() {
+    fn a_packet_after_a_quiet_spell_has_time_to_be_answered() {
         let (mut my_tun, _their_tun) = create_two_tuns_and_handshake();
         let mut my_dst = [0u8; 2048];
         assert!(tick_for(&mut my_tun, 20).is_empty());
@@ -1218,8 +1216,57 @@ mod tests {
             Tunn::parse_incoming_packet(&data),
             Ok(Packet::PacketData(_))
         ));
-        mock_instant::MockClock::advance(Duration::from_millis(250));
-        update_timer_results_in_handshake(&mut my_tun);
+        assert!(tick_for(&mut my_tun, 14).is_empty());
+        let late = tick_for(&mut my_tun, 1);
+        assert_eq!(late.len(), 1);
+        assert!(matches!(
+            Tunn::parse_incoming_packet(&late[0]),
+            Ok(Packet::HandshakeInit(_))
+        ));
+    }
+
+    // We send a packet every second, and none has an answer. We begin a handshake once
+    // the first has had no answer for KEEPALIVE_TIMEOUT + REKEY_TIMEOUT, though each
+    // later one has had none for less.
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn packets_with_no_answer_bring_a_handshake_15_s_after_the_first() {
+        let (mut my_tun, _their_tun) = create_two_tuns_and_handshake();
+        let mut my_dst = [0u8; 2048];
+        let packet = create_ipv4_udp_packet();
+        for _ in 0..14 {
+            sent(my_tun.encapsulate(&packet, &mut my_dst));
+            assert!(tick_for(&mut my_tun, 1).is_empty());
+        }
+        sent(my_tun.encapsulate(&packet, &mut my_dst));
+        let late = tick_for(&mut my_tun, 1);
+        assert_eq!(late.len(), 1);
+        assert!(is_initiation(&late[0]));
+    }
+
+    // We send a packet, and the peer answers it with a keepalive alone. Any packet that
+    // we receive answers ours, so we begin no handshake.
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn a_keepalive_answers_a_packet() {
+        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
+        let mut my_dst = [0u8; 2048];
+        let mut their_dst = [0u8; 2048];
+        tick_for(&mut my_tun, 1);
+        let data = sent(my_tun.encapsulate(&create_ipv4_udp_packet(), &mut my_dst));
+        assert!(matches!(
+            their_tun.decapsulate(None, &data, &mut their_dst),
+            TunnResult::WriteToTunnelV4(..)
+        ));
+        let keepalives = tick_for(&mut their_tun, 9);
+        assert_eq!(keepalives.len(), 1);
+        assert!(is_keepalive(&keepalives[0]));
+        assert!(matches!(
+            my_tun.update_timers(&mut my_dst),
+            TunnResult::Done
+        ));
+        parse_keepalive(&mut my_tun, &keepalives[0]);
+        assert!(tick_for(&mut my_tun, 20).is_empty());
     }
 
     #[test]
