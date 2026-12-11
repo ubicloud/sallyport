@@ -97,6 +97,12 @@ thread's answer from it.
   the tunnel waits for the close as well.
 - `connect` takes an IP address, because a tunnel has no resolver. The
   host name of a peer's endpoint is resolved once, when the tunnel starts.
+- A tunnel does not connect to itself. `connect` raises
+  `Errno::ENETUNREACH` at once for an address of the tunnel, and for a
+  loopback, multicast, broadcast or unspecified address, since no peer
+  can have one. Linux's `tcp_v4_connect` (net/ipv4/tcp_ipv4.c) refuses
+  an IPv4 multicast or broadcast address in the same way, but Linux
+  connects to a loopback address on the machine itself.
 - On a system that has no IPv6, the tunnel's UDP socket is an IPv4 one,
   and a peer at an IPv6 endpoint is not reached. Nothing says so: the
   tunnel starts and lists the endpoint, no handshake comes, and a
@@ -804,6 +810,16 @@ copy in this repository mends a fault where a deviation is named, and
 - `connect` to an IPv6 address, from an interface that has no IPv6
   address, sends from the loopback address
   (`an_address_that_the_tunnel_cannot_connect_from_has_no_route`).
+- An interface resets a SYN to a broadcast address, to a multicast group
+  that it is in, such as 224.0.0.1 or ff02::1, or to `::1`, when no
+  socket takes it. It answers a hop-by-hop option of type 0x80 with an
+  ICMPv6 Parameter Problem, whatever the packet's destination. Each
+  answer comes from the address that the packet was sent to. RFC 1122
+  has a TCP drop a SYN to a broadcast or a multicast address (section
+  4.2.3.10), and RFC 4443 has an ICMPv6 error come from an address of
+  the host (section 2.2). The tunnel gives the stack only a packet to
+  one of its addresses
+  (`a_packet_for_an_address_that_the_tunnel_does_not_have_is_dropped`).
 - Every SYN offers selective acknowledgement, and no setting turns the
   offer off. The socket reports one block at most, and as a sender it
   makes no use of the blocks that it is sent

@@ -24,19 +24,16 @@ class TestTCP < Minitest::Test
     assert_raises(Errno::ENETUNREACH) { b.connect("fd09::9", 7) }
   end
 
-  # No peer can be at a broadcast, a multicast or a loopback address, or
-  # at an address of the tunnel, and a tunnel drops what comes from one.
-  # Yet when a peer's AllowedIPs hold every address, an attempt to reach
-  # one of these waits until it times out. This is the fault: such an
-  # address is unreachable.
-  def test_an_address_that_no_peer_can_have_is_tried_until_the_timeout
+  # No peer can be at a broadcast, a multicast, a loopback or an
+  # unspecified address, or at an address of the tunnel, and a tunnel
+  # drops what comes from one. So such an address is unreachable, even
+  # through a peer whose AllowedIPs hold every address.
+  def test_an_address_that_no_peer_can_have_is_unreachable
     _, b = pair(allowed_ips: ["0.0.0.0/0", "::/0"])
-    ["255.255.255.255", "224.0.0.1", "127.0.0.1", "10.9.0.2", "ff02::1", "fd09::2"].each do |host|
-      assert_raises(Errno::ETIMEDOUT, host) { b.connect(host, 7, timeout: 0.5) }
+    ["255.255.255.255", "224.0.0.1", "127.0.0.1", "0.0.0.0", "10.9.0.2", "ff02::1", "::1", "::",
+     "fd09::2"].each do |host|
+      assert_raises(Errno::ENETUNREACH, host) { b.connect(host, 7, timeout: 0.5) }
     end
-    # smoltcp sends nothing to the loopback address of IPv6, and the
-    # attempt is refused at once.
-    assert_raises(Errno::ECONNREFUSED) { b.connect("::1", 7, timeout: 0.5) }
   end
 
   # a was not told where b is, so its SYN goes nowhere.
@@ -263,7 +260,7 @@ class TestTCP < Minitest::Test
     a, b = pair
     connection(a, b)
     text = a.dump
-    assert_match(/^\d+ datagrams in: 0 from no peer, 0 refused, 0 from a source not allowed$/, text)
+    assert_match(/^\d+ datagrams in: 0 from no peer, 0 refused, 0 from a source not allowed, 0 to an address not the tunnel's$/, text)
     assert_match(/^#{Regexp.escape(a.peers.first.public_key)} 127\.0\.0\.1:#{b.listen_port} \d+ \d+ \d+$/, text)
     assert_match(/^open 10\.9\.0\.1:7 to 10\.9\.0\.2:\d+: ESTABLISHED, 0 bytes to send and 0 to give Ruby, /, text)
     refute_match(/^  Socket \{/, text)

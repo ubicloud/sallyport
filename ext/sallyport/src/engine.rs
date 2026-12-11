@@ -455,9 +455,10 @@ impl Engine {
     /// does not move.
     fn describe(&self) -> String {
         assert!(!self.knobs.fail, "the tunnel's thread was told to fail");
-        let Dropped { unknown, refused, disallowed } = self.peers.dropped;
+        let Dropped { unknown, refused, disallowed, foreign } = self.peers.dropped;
         let mut text = format!(
-            "{} datagrams in: {unknown} from no peer, {refused} refused, {disallowed} from a source not allowed\n\
+            "{} datagrams in: {unknown} from no peer, {refused} refused, {disallowed} from a source not allowed, \
+             {foreign} to an address not the tunnel's\n\
              {} packets out\n\
              peers, each with its endpoint, the milliseconds since its handshake, and the bytes sent and received:\n",
             self.datagrams, self.packets

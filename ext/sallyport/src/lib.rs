@@ -214,7 +214,9 @@ pub unsafe extern "C" fn sp_close(h: *mut c_void, linger_ms: c_int) {
 /// It is 0 once the connection is established, and the connection's
 /// stream follows it. Otherwise it is 1 for refused, 2 for an attempt
 /// that the peer has not answered in two minutes, 3 for an address that
-/// no peer takes, or 4 for no local port left, and the stream ends.
+/// no peer takes or that no peer can have, or 4 for no local port left,
+/// and the stream ends. No peer can have an address of the tunnel, or a
+/// loopback, multicast, broadcast or unspecified address.
 /// Closing the descriptor before the status arrives abandons the attempt.
 ///
 /// Returns -1 and sets errno if no connection was begun: EINVAL if `addr`

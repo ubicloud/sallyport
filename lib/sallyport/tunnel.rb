@@ -128,11 +128,12 @@ module Sallyport
     # returns the connection's Socket.
     #
     # Raises as connect(2) would: Errno::ECONNREFUSED, Errno::ENETUNREACH
-    # if no peer's AllowedIPs hold the address, and Errno::ETIMEDOUT if the
-    # connection is not established in +timeout+ seconds, or in two
-    # minutes if that is less. Raises
-    # SocketError if +host+ is not an IP address, and Errno::ENETDOWN if
-    # the tunnel has failed.
+    # if no peer's AllowedIPs hold the address or no peer can have it, and
+    # Errno::ETIMEDOUT if the connection is not established in +timeout+
+    # seconds, or in two minutes if that is less. No peer can have an
+    # address of the tunnel, or a loopback, multicast, broadcast or
+    # unspecified address. Raises SocketError if +host+ is not an IP
+    # address, and Errno::ENETDOWN if the tunnel has failed.
     def connect(host, port, timeout: 30)
       port = self.class.port(port)
       # An address is asked for, and never a name: a tunnel has no

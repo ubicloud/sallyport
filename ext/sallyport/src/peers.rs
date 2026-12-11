@@ -98,13 +98,15 @@ impl Sources {
 }
 
 /// Dropped counts the datagrams that named no peer, those that boringtun
-/// refused or that one source sent too fast, and the packets from a
-/// source that their peer may not use.
+/// refused or that one source sent too fast, the packets from a source
+/// that their peer may not use, and the packets to an address that the
+/// tunnel does not have.
 #[derive(Debug, Default, PartialEq)]
 pub struct Dropped {
     pub unknown: u64,
     pub refused: u64,
     pub disallowed: u64,
+    pub foreign: u64,
 }
 
 pub struct Peers {
@@ -283,12 +285,18 @@ impl Peers {
         // AllowedIPs of two peers overlap, neither can send as an address
         // that the other holds more closely.
         let (packet, src) = packet?;
-        if self.route(&src) == Some(i) && !self.stray(&src) {
-            Some(packet)
-        } else {
+        if self.route(&src) != Some(i) || self.stray(&src) {
             self.dropped.disallowed += 1;
-            None
+            return None;
         }
+        // The stack takes only a packet to an address of the tunnel.
+        // smoltcp would answer some others, such as a SYN to a broadcast
+        // address, and the answer would come from that address.
+        if !Tunn::dst_address(&packet).is_some_and(|dst| self.own.contains(&dst)) {
+            self.dropped.foreign += 1;
+            return None;
+        }
+        Some(packet)
     }
 
     /// Finds the peer whose AllowedIPs hold the address. Where several
@@ -318,9 +326,11 @@ impl Peers {
             }
     }
 
-    /// Says whether some peer takes packets for the address.
+    /// Says whether some peer takes packets for the address, and can
+    /// have it. A tunnel drops what comes from an address that no peer
+    /// can have, so no answer from one would be heard.
     pub fn reaches(&self, dst: &IpAddr) -> bool {
-        self.route(dst).is_some()
+        self.route(dst).is_some() && !self.stray(dst)
     }
 
     /// Sends an IP packet to the peer that takes its destination. A packet
@@ -556,7 +566,7 @@ mod tests {
         let mut bad = good.clone();
         bad[good.len() - 32] ^= 1;
         assert_eq!(a.receive(&bad, at(2), &mut |_, _| panic!("a bad MAC gets no answer")), None);
-        assert_eq!(a.dropped, Dropped { unknown: 1, refused: 0, disallowed: 0 });
+        assert_eq!(a.dropped, Dropped { unknown: 1, refused: 0, disallowed: 0, foreign: 0 });
         let mut answers = 0;
         a.receive(&good, at(2), &mut |_, _| answers += 1);
         assert_eq!(answers, 1);
@@ -681,7 +691,7 @@ mod tests {
         assert!(answered < 50);
         // The tunnel counts the message that it answered with a cookie
         // as one from no peer.
-        assert_eq!(a.dropped, Dropped { unknown: 1, refused: 50 - answered as u64, disallowed: 0 });
+        assert_eq!(a.dropped, Dropped { unknown: 1, refused: 50 - answered as u64, disallowed: 0, foreign: 0 });
     }
 
     #[test]
@@ -723,7 +733,7 @@ mod tests {
         let (out_a, _, types) = settle(&mut a, &mut b, &mut datagrams, 2);
         assert!(out_a.is_empty());
         assert_eq!(types, [1, 2, 4, 4], "the session is good, and only the packet is refused");
-        assert_eq!(a.dropped, Dropped { unknown: 0, refused: 0, disallowed: 1 });
+        assert_eq!(a.dropped, Dropped { unknown: 0, refused: 0, disallowed: 1, foreign: 0 });
         // The same peer is heard when it sends from its own address.
         let mut datagrams = sent(&mut b, &ip(B, A));
         assert_eq!(settle(&mut a, &mut b, &mut datagrams, 2).0, [ip(B, A)]);
@@ -756,7 +766,7 @@ mod tests {
         // the second peer.
         let mut datagrams = sent(&mut wide, &ip("10.9.0.2", A));
         assert!(settle(&mut a, &mut wide, &mut datagrams, 2).0.is_empty());
-        assert_eq!(a.dropped, Dropped { unknown: 0, refused: 0, disallowed: 1 });
+        assert_eq!(a.dropped, Dropped { unknown: 0, refused: 0, disallowed: 1, foreign: 0 });
         let mut datagrams = sent(&mut wide, &ip("10.9.0.3", A));
         assert_eq!(settle(&mut a, &mut wide, &mut datagrams, 2).0, [ip("10.9.0.3", A)]);
         let mut datagrams = sent(&mut narrow, &ip("10.9.0.2", A));
@@ -808,7 +818,7 @@ mod tests {
             let mut datagrams = sent(&mut b, &ip(src, A));
             assert!(settle(&mut a, &mut b, &mut datagrams, 2).0.is_empty(), "{src}");
             refused += 1;
-            assert_eq!(a.dropped, Dropped { unknown: 0, refused: 0, disallowed: refused }, "{src}");
+            assert_eq!(a.dropped, Dropped { unknown: 0, refused: 0, disallowed: refused, foreign: 0 }, "{src}");
         }
         // And an IPv4 address in the dress of an IPv6 address, which
         // Ruby would take for the address of another peer.
@@ -876,7 +886,7 @@ mod tests {
     }
 
     #[test]
-    fn a_packet_for_an_address_that_the_tunnel_does_not_have_is_answered_from_it() {
+    fn a_packet_for_an_address_that_the_tunnel_does_not_have_is_dropped() {
         // Each of A and B is a gateway to the other: every address is in
         // the AllowedIPs of each.
         let ((ka, pa), (kb, pb)) = (key(1), key(2));
@@ -920,23 +930,24 @@ mod tests {
         for (packet, kind) in [(syn(B, A), "a reset"), (unknown_option("fd09::2", "fd09::1"), "a Parameter Problem")] {
             assert_eq!(answers(&packet), [(kind, to(&packet))]);
         }
-        // smoltcp answers a SYN to a broadcast or a multicast address in
-        // the same way, and one to the loopback address of IPv6. It
-        // answers an option that it does not know whatever the address.
-        // Each answer comes from an address that A does not have. This is
-        // the fault: RFC 1122 has a TCP drop a SYN to a broadcast or a
-        // multicast address (section 4.2.3.10), and RFC 4443 has an ICMPv6
-        // error come from an address of the host (section 2.2).
-        for (packet, kind) in [
-            (syn(B, "255.255.255.255"), "a reset"),
-            (syn(B, "224.0.0.1"), "a reset"),
-            (syn("fd09::2", "ff02::1"), "a reset"),
-            (syn("fd09::2", "::1"), "a reset"),
-            (unknown_option("fd09::2", "2001:db8::1"), "a Parameter Problem"),
+        // smoltcp would answer a SYN to a broadcast or a multicast address
+        // in the same way, and one to the loopback address of IPv6. It
+        // would answer an option that it does not know whatever the
+        // address. Each answer would come from an address that A does not
+        // have. RFC 1122 has a TCP drop a SYN to a broadcast or a multicast
+        // address (section 4.2.3.10), and RFC 4443 has an ICMPv6 error
+        // come from an address of the host (section 2.2). A drops each
+        // packet before its stack sees it.
+        for packet in [
+            syn(B, "255.255.255.255"),
+            syn(B, "224.0.0.1"),
+            syn("fd09::2", "ff02::1"),
+            syn("fd09::2", "::1"),
+            unknown_option("fd09::2", "2001:db8::1"),
         ] {
-            assert_eq!(answers(&packet), [(kind, to(&packet))]);
+            assert_eq!(answers(&packet), [], "{}", to(&packet));
         }
-        assert_eq!(a.dropped, Dropped::default());
+        assert_eq!(a.dropped, Dropped { foreign: 5, ..Dropped::default() });
     }
 
     #[test]
@@ -954,7 +965,7 @@ mod tests {
         let mut damaged = sent(&mut b, &ip(B, A)).pop_front().unwrap();
         *damaged.last_mut().unwrap() ^= 1;
         assert_eq!(a.receive(&damaged, at(9), &mut |_, _| replies += 1), None);
-        assert_eq!((&a.dropped, replies), (&Dropped { unknown: 2, refused: 1, disallowed: 0 }, 0));
+        assert_eq!((&a.dropped, replies), (&Dropped { unknown: 2, refused: 1, disallowed: 0, foreign: 0 }, 0));
         assert_eq!(a.list[0].endpoint, Some(at(2)), "none of the three moved the endpoint");
     }
 
