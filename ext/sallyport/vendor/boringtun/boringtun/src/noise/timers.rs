@@ -157,11 +157,19 @@ impl Tunn {
         self.timers.clear();
     }
 
+    /// Drops each session that is REJECT_AFTER_TIME old, so that no session of that age
+    /// sends or receives. A session's birth is stamped with the time of the last call of
+    /// update_timers, which is never later than the birth.
+    pub(super) fn expire_sessions(&mut self) {
+        let now = Instant::now().duration_since(self.timers.time_started);
+        self.update_session_timers(now);
+    }
+
     fn update_session_timers(&mut self, time_now: Duration) {
         let timers = &mut self.timers;
 
         for (i, t) in timers.session_timers.iter_mut().enumerate() {
-            if time_now - *t > REJECT_AFTER_TIME {
+            if time_now - *t >= REJECT_AFTER_TIME {
                 if let Some(session) = self.sessions[i].take() {
                     tracing::debug!(
                         message = "SESSION_EXPIRED(REJECT_AFTER_TIME)",

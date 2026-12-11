@@ -249,6 +249,7 @@ impl Tunn {
     /// Panics if dst buffer is too small.
     /// Size of dst should be at least src.len() + 32, and no less than 148 bytes.
     pub fn encapsulate<'a>(&mut self, src: &[u8], dst: &'a mut [u8]) -> TunnResult<'a> {
+        self.expire_sessions();
         // Send the packet using an established session. Only the length of the packet is
         // kept, so that dst can take a handshake initiation below if the session has sent
         // REJECT_AFTER_MESSAGES messages.
@@ -452,6 +453,7 @@ impl Tunn {
         let r_idx = packet.receiver_idx as usize;
         let idx = r_idx % N_SESSIONS;
 
+        self.expire_sessions();
         // Get the (probably) right session
         let decapsulated_packet = {
             let session = self.sessions[idx].as_ref();
@@ -1269,12 +1271,9 @@ mod tests {
         assert!(tick_for(&mut my_tun, 20).is_empty());
     }
 
-    // This is a fault. A session that is REJECT_AFTER_TIME old is to be used neither to
-    // send nor to receive, but each tunnel uses it until a call of update_timers finds it
-    // older than that.
     #[test]
     #[cfg(feature = "mock-instant")]
-    fn a_session_is_used_once_it_is_reject_after_time_old() {
+    fn a_session_is_not_used_once_it_is_reject_after_time_old() {
         let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
         let mut dst = [0u8; 2048];
         assert!(tick_for(&mut my_tun, 179).is_empty());
@@ -1290,11 +1289,11 @@ mod tests {
         let late = sent(my_tun.encapsulate(&create_ipv4_udp_packet(), &mut dst));
         assert!(matches!(
             Tunn::parse_incoming_packet(&late),
-            Ok(Packet::PacketData(_))
+            Ok(Packet::HandshakeInit(_))
         ));
         assert!(matches!(
             their_tun.decapsulate(None, &in_time, &mut dst),
-            TunnResult::WriteToTunnelV4(..)
+            TunnResult::Err(WireGuardError::NoCurrentSession)
         ));
     }
 
