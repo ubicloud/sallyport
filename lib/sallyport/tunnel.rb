@@ -77,19 +77,24 @@ module Sallyport
       # leave a tunnel running that nothing could close. Ruby does not make
       # the exception of a signal wait, so Ctrl-C at that moment still does
       # that.
-      code = Thread.handle_interrupt(Object => :never) do
-        handle = Native::OPEN.call(config, debug, reason, 256)
-        next Fiddle.last_error if handle.null?
+      begin
+        code = Thread.handle_interrupt(Object => :never) do
+          handle = Native::OPEN.call(config, debug, reason, 256)
+          next Fiddle.last_error if handle.null?
 
-        # Tunnel#close and the finalizer each take the handle out of this
-        # holder, so whichever comes first is the only one to free it.
-        @holder = [handle]
-        ObjectSpace.define_finalizer(self, self.class.finalizer(@holder, @pid))
-        @listen_port = Native::PORT.call(handle)
-        # An exception that has waited is raised as this block ends. The
+          # Tunnel#close and the finalizer each take the handle out of
+          # this holder, so whichever comes first is the only one to free
+          # it.
+          @holder = [handle]
+          ObjectSpace.define_finalizer(self, self.class.finalizer(@holder, @pid))
+          @listen_port = Native::PORT.call(handle)
+          nil
+        end
+        made = true
+      ensure
+        # An exception that has waited is raised as the block ends. The
         # caller is then given no tunnel, and could not close this one.
-        close(linger: 0) if Thread.pending_interrupt?
-        nil
+        close(linger: 0) if @holder && !made
       end
       return unless code
 
@@ -144,26 +149,24 @@ module Sallyport
       remote = Addrinfo.tcp(remote.ipv6_to_ipv4.ip_address, port) if remote.ipv6_v4mapped?
       to = "#{remote.ip_address} port #{port}"
       # The wait for the lock can be interrupted. From the call until the
-      # descriptor has an owner, an exception from another thread waits.
-      socket = synchronize do
-        Thread.handle_interrupt(Object => :never) do
-          fd, code = Native::CONNECT.call(handle, remote.ip_address, port), Fiddle.last_error
-          raise SystemCallError.new(to, code) if fd.negative?
-
-          socket = Socket.adopt(fd, remote, self)
-          # An exception that has waited is raised as this block ends,
-          # and the caller is then given no socket to close.
-          socket.close if Thread.pending_interrupt?
-          socket
-        end
-      end
+      # socket is held here, an exception from another thread waits. It is
+      # raised as the masked block ends, and the socket is closed then.
+      socket = nil
       begin
+        synchronize do
+          Thread.handle_interrupt(Object => :never) do
+            fd, code = Native::CONNECT.call(handle, remote.ip_address, port), Fiddle.last_error
+            raise SystemCallError.new(to, code) if fd.negative?
+
+            socket = Socket.adopt(fd, remote, self)
+          end
+        end
         raise Errno::ETIMEDOUT, to unless socket.wait_readable(timeout)
 
         outcome(socket, to)
         established = socket
       ensure
-        socket.close unless established
+        socket&.close unless established
       end
     end
 
@@ -184,25 +187,23 @@ module Sallyport
       port = self.class.port(port)
       backlog = Integer(backlog)
       # The wait for the lock can be interrupted. From the call until the
-      # descriptor has an owner, an exception from another thread waits.
-      io = synchronize do
-        Thread.handle_interrupt(Object => :never) do
-          fd, code = Native::LISTEN.call(handle, port, backlog), Fiddle.last_error
-          raise SystemCallError.new("TCP port #{port}", code) if fd.negative?
-
-          io = UNIXSocket.for_fd(fd)
-          # An exception that has waited is raised as this block ends.
-          # The caller is then given no listener, and the port would stay
-          # taken.
-          io.close if Thread.pending_interrupt?
-          io
-        end
-      end
+      # descriptor is held here, an exception from another thread waits.
+      # It is raised as the masked block ends, and the descriptor is
+      # closed then, so that the port is not left taken.
+      io = nil
       begin
+        synchronize do
+          Thread.handle_interrupt(Object => :never) do
+            fd, code = Native::LISTEN.call(handle, port, backlog), Fiddle.last_error
+            raise SystemCallError.new("TCP port #{port}", code) if fd.negative?
+
+            io = UNIXSocket.for_fd(fd)
+          end
+        end
         outcome(io, "TCP port #{port}")
         listener = Listener.new(io, port, self)
       ensure
-        io.close unless listener
+        io&.close unless listener
       end
     end
 
@@ -394,13 +395,16 @@ module Sallyport
     # of the text and the text on it, and ends the stream.
     def ask(function, what)
       # The wait for the lock can be interrupted. From the call until the
-      # descriptor has an owner, an exception from another thread waits.
-      io = synchronize do
+      # descriptor is held here, an exception from another thread waits.
+      # It is raised as the masked block ends, and the descriptor is
+      # closed then.
+      io = nil
+      synchronize do
         Thread.handle_interrupt(Object => :never) do
           fd, code = function.call(handle), Fiddle.last_error
           raise SystemCallError.new(what, code) if fd.negative?
 
-          IO.for_fd(fd)
+          io = IO.for_fd(fd)
         end
       end
       # A thread that ends before it has answered writes nothing, or a

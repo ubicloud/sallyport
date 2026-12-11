@@ -26,10 +26,17 @@ module Sallyport
     def accept(timeout: nil)
       deadline = timeout && (now + timeout)
       loop do
-        # An interrupt waits until a connection that was taken has an
-        # owner.
-        socket = Thread.handle_interrupt(Object => :never) { take }
-        return socket if socket
+        # An interrupt waits until a connection that was taken is held
+        # here. It is raised as the masked block ends, and the connection
+        # is closed then.
+        socket = nil
+        begin
+          Thread.handle_interrupt(Object => :never) { socket = take }
+          given = socket
+        ensure
+          socket&.close unless given
+        end
+        return given if given
         return nil unless @io.wait_readable(deadline && [deadline - now, 0].max)
       end
     end

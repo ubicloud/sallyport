@@ -46,36 +46,6 @@ class TestTunnel < Minitest::Test
     end
   end
 
-  # Runs the block with an exception of another thread waiting, as one
-  # waits while a call into the library is under way, and returns what
-  # the block gave before the exception was raised.
-  def interrupted
-    given = nil
-    assert_raises(Timeout::Error) do
-      Thread.handle_interrupt(Timeout::Error => :never) do
-        Thread.current.raise(Timeout::Error, "from another thread")
-        given = yield
-      end
-    end
-    given
-  end
-
-  def test_a_tunnel_whose_maker_is_interrupted_is_closed
-    key, = keypair
-    parts = {private_key: key, addresses: ["10.9.0.1"], listen_port: free_udp_port}
-    assert interrupted { Sallyport::Tunnel.new(**parts) }.closed?
-    # Its UDP port is free at once, with no wait for the collector.
-    tunnel(**parts)
-  end
-
-  def test_a_listener_whose_maker_is_interrupted_leaves_its_port_free
-    key, = keypair
-    t = tunnel(private_key: key, addresses: ["10.9.0.1"])
-    # The listener was closed, and so its maker cannot read how it fared.
-    assert_nil interrupted { assert_raises(IOError) { t.listen(7) } && nil }
-    eventually { t.listen(7) }.close
-  end
-
   # What another thread raises in this one.
   class Raised < StandardError; end
 
@@ -117,14 +87,11 @@ class TestTunnel < Minitest::Test
   end
 
   # Each call that makes a descriptor or a tunnel holds back an exception
-  # of another thread until what it made has an owner. But the call has
-  # the descriptor in hand only as the value of the masked block, and the
-  # tunnel only in the object that Tunnel.new has not yet returned. An
-  # exception that comes as the block ends is raised before either is
-  # given to anyone, and the collector is the first to close it. This is
-  # the fault: README.md promises that no exception from another thread
-  # leaves a tunnel or a descriptor without an owner.
-  def test_an_exception_at_the_end_of_a_call_leaves_what_the_call_made_open
+  # of another thread until what it made is held where an ensure closes
+  # it. An exception that comes as the masked block ends is raised then,
+  # and what the call made is closed at once, with no wait for the
+  # collector.
+  def test_an_exception_at_the_end_of_a_call_closes_what_the_call_made
     a, b = pair
     listener = a.listen(9)
     client = b.connect("10.9.0.1", 9)
@@ -135,22 +102,54 @@ class TestTunnel < Minitest::Test
     GC.disable
     calls = {listen: -> { a.listen(7) }, accept: -> { listener.accept }, ask: -> { a.connections },
              connect: -> { b.connect("10.9.0.1", 9) }}
-    lost = calls.flat_map do |call, made|
+    calls.each do |call, made|
       before = owners
       raised_as_a_mask_ends(&made)
-      (owners - before).tap { |left| assert_equal 1, left.size, call }
+      assert_empty owners - before, call
     end
-    assert_raises(Errno::EADDRINUSE) { a.listen(7) }
-    lost.each(&:close)
+    a.listen(7).close
     # Tunnel.new is allocate and initialize. The test keeps what allocate
     # gave, which a caller would not have.
     key, = keypair
     parts = {private_key: key, addresses: ["10.9.0.3"], listen_port: free_udp_port}
     t = Sallyport::Tunnel.allocate
     raised_as_a_mask_ends { t.send(:initialize, **parts) }
-    assert_raises(Errno::EADDRINUSE) { Sallyport::Tunnel.new(**parts) }
-    refute t.closed?
-    t.close
+    assert t.closed?
+    tunnel(**parts)
+  ensure
+    GC.enable
+  end
+
+  # Runs the block, and has another thread raise in this one as +tunnel+
+  # reads how a call fared. connect and listen read that after their
+  # masked block has ended, and before they hand on what they made.
+  def raised_as_a_call_fares(tunnel)
+    me = Thread.current
+    tunnel.singleton_class.define_method(:outcome) do |*args|
+      # Nothing holds the exception back here, so it is raised at once.
+      Thread.new { me.raise(Raised, "from another thread") }.join
+      super(*args)
+    end
+    assert_raises(Raised) { yield }
+  ensure
+    tunnel.singleton_class.remove_method(:outcome)
+  end
+
+  # connect and listen raise an exception that comes after their masked
+  # block, before they hand on what they made, at once. The ensure around
+  # the block then closes what the call made.
+  def test_an_exception_after_the_mask_of_a_call_closes_what_the_call_made
+    a, b = pair
+    listener = a.listen(9)
+    @closers << -> { listener.close }
+    GC.disable
+    calls = {listen: [a, -> { a.listen(7) }], connect: [b, -> { b.connect("10.9.0.1", 9) }]}
+    calls.each do |call, (t, made)|
+      before = owners
+      raised_as_a_call_fares(t, &made)
+      assert_empty owners - before, call
+    end
+    a.listen(7).close
   ensure
     GC.enable
   end

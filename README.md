@@ -84,10 +84,13 @@ thread's answer from it.
   bound, and the sockets of the parent do not reach end of file when the
   tunnel closes.
 - An exception from another thread, as `Thread#kill` and `Timeout` raise
-  one, cannot leave a tunnel or a descriptor without an owner. Ruby does
-  not hold back the exception of a signal in the same way, so Ctrl-C can,
-  at the moment that a tunnel is made or closed, or a connection is begun
-  or accepted.
+  one, cannot leave a tunnel or a descriptor without an owner while a
+  call makes it. Ruby checks for one again as the call returns, after
+  the call has handed on what it made and before the caller holds it. An
+  exception there leaves what was made to the collector. Ruby does not
+  hold back the exception of a signal in the same way, so Ctrl-C can
+  leave a tunnel or a descriptor without an owner at the moment that a
+  tunnel is made or closed, or a connection is begun or accepted.
 - `Tunnel#close` waits for its linger, and nothing ends that wait
   sooner. An exception from another thread waits with it. So does a
   signal, if the main thread is the one that closes. Every other call on
