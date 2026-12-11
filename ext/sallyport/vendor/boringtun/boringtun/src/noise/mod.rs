@@ -1120,6 +1120,89 @@ mod tests {
             .any(|sent| is_initiation(sent)));
     }
 
+    /// They send us data, and we answer with data. Once our answer reaches them, they owe
+    /// a keepalive for it, if they send nothing more for KEEPALIVE_TIMEOUT. Returns the
+    /// tunnels and our answer.
+    #[cfg(feature = "mock-instant")]
+    fn data_and_an_answer() -> (Tunn, Tunn, Vec<u8>) {
+        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
+        let mut my_dst = [0u8; 2048];
+        let mut their_dst = [0u8; 2048];
+        let packet = create_ipv4_udp_packet();
+        tick_for(&mut my_tun, 1);
+        tick_for(&mut their_tun, 1);
+        mock_instant::MockClock::advance(Duration::from_millis(50));
+        let data = sent(their_tun.encapsulate(&packet, &mut their_dst));
+        assert!(matches!(
+            my_tun.decapsulate(None, &data, &mut my_dst),
+            TunnResult::WriteToTunnelV4(..)
+        ));
+        let answer = sent(my_tun.encapsulate(&packet, &mut my_dst));
+        (my_tun, their_tun, answer)
+    }
+
+    /// Says whether a datagram is a keepalive, which is a data message that carries nothing.
+    #[cfg(feature = "mock-instant")]
+    fn is_keepalive(datagram: &[u8]) -> bool {
+        datagram.len() == DATA_OVERHEAD_SZ
+            && matches!(
+                Tunn::parse_incoming_packet(datagram),
+                Ok(Packet::PacketData(_))
+            )
+    }
+
+    // This is a fault. Our answer reaches them 5 s after their data. They owe a keepalive
+    // KEEPALIVE_TIMEOUT after our answer, and send it KEEPALIVE_TIMEOUT after their data,
+    // 5 s after our answer.
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn a_keepalive_comes_keepalive_timeout_after_the_last_send() {
+        let (_my_tun, mut their_tun, answer) = data_and_an_answer();
+        let mut their_dst = [0u8; 2048];
+        assert!(tick_for(&mut their_tun, 5).is_empty());
+        assert!(matches!(
+            their_tun.decapsulate(None, &answer, &mut their_dst),
+            TunnResult::WriteToTunnelV4(..)
+        ));
+        assert!(tick_for(&mut their_tun, 4).is_empty());
+        let keepalives = tick_for(&mut their_tun, 2);
+        assert_eq!(keepalives.len(), 1);
+        assert!(is_keepalive(&keepalives[0]));
+    }
+
+    // Our answer reaches them after a call of update_timers, and they send a keepalive
+    // KEEPALIVE_TIMEOUT after their data.
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn data_after_the_last_send_in_the_next_tick_is_answered_with_a_keepalive() {
+        let (_my_tun, mut their_tun, answer) = data_and_an_answer();
+        let mut their_dst = [0u8; 2048];
+        assert!(tick_for(&mut their_tun, 1).is_empty());
+        assert!(matches!(
+            their_tun.decapsulate(None, &answer, &mut their_dst),
+            TunnResult::WriteToTunnelV4(..)
+        ));
+        let keepalives = tick_for(&mut their_tun, 12);
+        assert_eq!(keepalives.len(), 1);
+        assert!(is_keepalive(&keepalives[0]));
+    }
+
+    // This is a fault. Our answer reaches them before their next call of update_timers,
+    // which is where their data and our answer have the same stamp. They then owe a
+    // keepalive, and send none.
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn data_after_the_last_send_in_one_tick_is_not_answered() {
+        let (_my_tun, mut their_tun, answer) = data_and_an_answer();
+        let mut their_dst = [0u8; 2048];
+        mock_instant::MockClock::advance(Duration::from_millis(50));
+        assert!(matches!(
+            their_tun.decapsulate(None, &answer, &mut their_dst),
+            TunnResult::WriteToTunnelV4(..)
+        ));
+        assert!(tick_for(&mut their_tun, 12).is_empty());
+    }
+
     #[test]
     fn one_ip_packet() {
         let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
