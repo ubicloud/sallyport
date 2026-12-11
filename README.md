@@ -95,6 +95,28 @@ thread's answer from it.
   sooner. An exception from another thread waits with it. So does a
   signal, if the main thread is the one that closes. Every other call on
   the tunnel waits for the close as well.
+- When the linger is over, the close resets each connection that has not
+  ended. It resets one sooner whose peer has acknowledged the end of its
+  stream and not ended its own. Linux takes a reset only at the number
+  that it expects next, and answers another in its window with an ACK
+  (RFC 5961, section 3.2). The number is SND.NXT if the peer took all
+  that the tunnel sent, SND.UNA if it lost all that it has not
+  acknowledged, and one between them if it lost a part. So the close
+  resets each connection at SND.NXT, and at SND.UNA too where the peer
+  has not acknowledged all that was sent. It sends each reset twice,
+  10 ms apart, as one may be lost. The connections begin their resets
+  in turn, a millisecond apart, so that the close of many connections
+  sends no burst that a buffer on the way has no room for.
+- Once the tunnel has stopped, nothing answers the ACK of a peer that
+  takes neither reset. So where a connection was reset at SND.UNA, the
+  close serves on after the linger for twice the longest smoothed round
+  trip of the connections that it reset, for 50 ms at the least and
+  500 ms at the most. It then answers each segment for a connection that
+  is gone with a reset at the number that the segment acknowledges, and
+  the peer takes that one. So a close can take up to 500 ms more than its
+  linger, and a linger of 0 too. What a peer sends does not make it
+  longer. Where each peer had all that it was sent, the resets have left
+  about 20 ms after the linger, and the close ends then.
 - `connect` takes an IP address, because a tunnel has no resolver. The
   host name of a peer's endpoint is resolved once, when the tunnel starts.
   If the resolver fails for now, as it can at boot, `Tunnel.new` raises
@@ -277,28 +299,30 @@ differ in the size of their buffers and of the unit of their windows.
 The program of an end can close its stream, as soon as it likes or when
 its octets are acknowledged, and its socket then sends a FIN. The
 program can also abort the connection, and its socket then sends a
-reset. A socket can have a keep-alive and a timeout. The connection of a
-socket ends when the remote acknowledges its FIN in LAST-ACK, when its
-timer of TIME-WAIT expires, when it takes a reset, or when it sends one.
-The interface answers a segment for a connection that has ended with a
-reset. The timeout of the model expires only once the remote has gone
-and nothing from it is on its way. That of the code also resets a
-connection that is only quiet, but the model takes a timeout to be
-longer than a remote is quiet while its connection lasts. Its path can
-lose a segment, and carry a segment past an older one. An end can also
-be any TCP in place of a socket. Such an end sends any segment at any
-time: it stands for a remote that breaks the rules of TCP, and for a
-path that delays, repeats or reorders segments without limit. Five
-variants have such an end, and TLC checks of them only what holds of one
-socket. The numbers of the model are small: at the most five octets each
-way, a buffer of four octets, two lost segments, and one segment carried
-past an older one. So a socket of the model holds two ranges of octets
-that came out of order at the most. A socket of the copy holds four, and
-the model has no segment that would make a fifth. The section on what
-the other implementations showed says what the copy does with one. One
-variant has sizes that a socket of the library can have, and one end
-has the buffer of the library, so that a test can begin with a
-handshake.
+reset, or as at the close of a tunnel, a reset at SND.NXT and one at
+SND.UNA where that is lower, each twice, a gap apart. The first of them
+leaves at once or after a gap. A socket can have a keep-alive and a
+timeout. The connection of a socket ends when the remote acknowledges
+its FIN in LAST-ACK, when its timer of TIME-WAIT expires, when it takes
+a reset, or when it sends one. The interface answers a segment for a
+connection that has ended with a reset. The timeout of the model expires
+only once the remote has gone and nothing from it is on its way. That of
+the code also resets a connection that is only quiet, but the model
+takes a timeout to be longer than a remote is quiet while its connection
+lasts. Its path can lose a segment, and carry a segment past an older
+one. An end can also be any TCP in place of a socket. Such an end sends
+any segment at any time: it stands for a remote that breaks the rules of
+TCP, and for a path that delays, repeats or reorders segments without
+limit. Five variants have such an end, and TLC checks of them only what
+holds of one socket. The numbers of the model are small: at the most
+five octets each way, a buffer of four octets, two lost segments, and
+one segment carried past an older one. So a socket of the model holds
+two ranges of octets that came out of order at the most. A socket of the
+copy holds four, and the model has no segment that would make a fifth.
+The section on what the other implementations showed says what the copy
+does with one. One variant has sizes that a socket of the library can
+have, and one end has the buffer of the library, so that a test can
+begin with a handshake.
 
 The kernel is held to `pair` by a test of each step. The model `pairs`
 lets Ruby and the stack make each move and call that `pair` has, in any
@@ -377,14 +401,18 @@ each line, it brings a socket of smoltcp to the state that the line has,
 with another stack as its peer, and gives the connection the line's
 phase. The stack has two other connections before it: one that is open,
 and one that is dead and whose socket owes nothing. The stack then sends
-what its sockets owe, and sweeps. Or it resets what has not ended, as at
-the end of the linger, and sends. Or it sweeps alone. The packet that
-the stack sends for the connection, the socket afterwards, and whether
-the connection is gone must be what the model has. The open connection
-has a reset to send, which the stack must send, and the sweep must not
-wait for it. The sweep must remove the dead connection. Where the two
-ends may have ended their streams in either order, the test brings the
-socket to the state of smoltcp that each order leaves.
+what its sockets owe, and sweeps. A socket that owes more than one reset
+sends them 10 ms apart, and the step of the model is then the turns
+until it owes one. Or the stack resets what has not ended, as at the end
+of the linger, which sends nothing until its next turn, and the first
+reset of the connection may wait for its turn among those of the close.
+Or it sweeps alone. The packets that the stack sends for the connection,
+the socket afterwards, and whether the connection is gone must be what
+the model has. The open connection has a reset to send, which the stack
+must send, and the sweep must not wait for it. The sweep must remove the
+dead connection. Where the two ends may have ended their streams in
+either order, the test brings the socket to the state of smoltcp that
+each order leaves.
 
 Another test of real sockets holds what gives a connection cause for a
 pass. TLC writes, for each state in which a connection sleeps, each step

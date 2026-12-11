@@ -5,6 +5,7 @@ use crate::config::Config;
 use crate::conn::status;
 use crate::packet::describe;
 use crate::peers::{Dropped, Peers};
+use crate::sock::HOLD_MOST;
 use crate::sys;
 use crate::tcp::Stack;
 use std::collections::VecDeque;
@@ -481,26 +482,47 @@ impl Engine {
     // TLA-wake> ERefuseTo(r) == When(r.epc = "refuse", [Refused(r) EXCEPT !.epc = "linger"])
     // TLA-wake> ERefuse == s' \in ERefuseTo(s)
     // TLA-wake> ELingerTo(r) ==
-    // TLA-wake>   IF r.epc # "linger" THEN {} ELSE {[Close(r, done) EXCEPT !.epc = "unwind"] : done \in SUBSET Kept(r)}
+    // TLA-wake>   IF r.epc # "linger" THEN {} ELSE {[Close(r, done) EXCEPT !.epc = "hold"] : done \in SUBSET Kept(r)}
     // TLA-wake> ELinger == s' \in ELingerTo(s)
+    // TLA-wake> \* The thread then resets every connection that has not ended, and
+    // TLA-wake> \* serves on while the resets leave and for the hold after them, which
+    // TLA-wake> \* has a bound. Nothing that a peer sends makes it longer, so the step
+    // TLA-wake> \* that ends it is always enabled.
+    // TLA-wake> EHoldTo(r) ==
+    // TLA-wake>   IF r.epc # "hold" \/ Fault = "held by a peer" THEN {}
+    // TLA-wake>   ELSE {[Close(r, done) EXCEPT !.epc = "unwind"] : done \in SUBSET Kept(r)}
+    // TLA-wake> EHold == s' \in EHoldTo(s)
     /// Ends the connections in order, when Ruby has closed the tunnel.
     /// Each is treated as if Ruby had closed its end: what was written to
     /// it is sent, and then a FIN. The thread gives that as long as the
     /// linger allows. It then resets every connection that has not ended,
-    /// so that no peer is left to wait for one that is gone.
+    /// so that no peer is left to wait for one that is gone, and serves
+    /// until the resets have left. Where a connection was reset at SND.UNA
+    /// too, the peer may have taken part of what was not acknowledged, and
+    /// expect a number between the two. It answers a reset at either with
+    /// a challenge ACK, and the stack answers that with a reset at the
+    /// number in its ACK, which the peer takes. So the thread then serves
+    /// for the whole hold that the stack gives, whatever a peer sends.
     fn finish(&mut self, fds: &mut Vec<libc::pollfd>) {
         seam!("refuse");
         self.refuse_commands();
         seam!("linger");
         self.stack.orphan();
         let until = Instant::now() + Duration::from_millis(self.shared.linger.load(Ordering::Acquire).into());
-        while !self.stack.finished() && Instant::now() < until {
+        self.serve_until(fds, until, false);
+        seam!("hold");
+        let hold = self.stack.abort();
+        self.serve_until(fds, Instant::now() + hold.unwrap_or(HOLD_MOST), hold.is_some());
+    }
+
+    /// Serves until `until`, or sooner when every connection has ended and
+    /// its socket has sent what it owed, unless `whole`. A turn comes at
+    /// least every 10 ms, and at each time of the stack.
+    fn serve_until(&mut self, fds: &mut Vec<libc::pollfd>, until: Instant, whole: bool) {
+        while (whole || !self.stack.finished()) && Instant::now() < until {
             self.stirred = true;
             self.serve(fds, Duration::from_millis(10).min(until.saturating_duration_since(Instant::now())));
         }
-        self.stack.abort();
-        self.stack.poll();
-        self.flush();
     }
 
     // TLA-wake@0> \* refuse_commands holds the lock that a caller pushes under. So `dead`
@@ -522,7 +544,7 @@ impl Engine {
 // TLA-wake> \* does what a panic does. The commands that were taken and not yet done
 // TLA-wake> \* are dropped first, and each closes its descriptor.
 // TLA-wake> EPanicTo(r) ==
-// TLA-wake>   When(MayPanic /\ r.epc \in {"top", "take", "handle", "turn", "poll", "drain", "refuse", "linger"},
+// TLA-wake>   When(MayPanic /\ r.epc \in {"top", "take", "handle", "turn", "poll", "drain", "refuse", "linger", "hold"},
 // TLA-wake>        [r EXCEPT !.epc = "unwind"])
 // TLA-wake> EPanic == s' \in EPanicTo(s)
 // TLA-wake> EUnwindTo(r) ==
@@ -557,7 +579,7 @@ impl Drop for Engine {
 }
 
 // TLA-wake@90> Engine == \/ ETop \/ ETake \/ EHandle \/ ETurn \/ EPoll \/ EDrain
-// TLA-wake@90>           \/ ERefuse \/ ELinger \/ EUnwind \/ EDrop \/ EFields
+// TLA-wake@90>           \/ ERefuse \/ ELinger \/ EHold \/ EUnwind \/ EDrop \/ EFields
 // TLA-wake@90> Caller(c) == CPush(c) \/ CWake(c) \/ CReturn(c)
 // TLA-wake@90> Closer == KPop \/ KStop \/ KWake \/ KJoin \/ KFree \/ KReturn
 // TLA-wake@90> Next == \/ Engine \/ EPanic \/ KEnter \/ Closer
@@ -604,6 +626,7 @@ impl Drop for Engine {
 // TLA-wake@90>           Step("EHandle", "engine", EHandleTo(s)), Step("ETurn", "engine", ETurnTo(s)),
 // TLA-wake@90>           Step("EPoll", "engine", EPollTo(s)), Step("EDrain", "engine", EDrainTo(s)),
 // TLA-wake@90>           Step("ERefuse", "engine", ERefuseTo(s)), Step("ELinger", "engine", ELingerTo(s)),
+// TLA-wake@90>           Step("EHold", "engine", EHoldTo(s)),
 // TLA-wake@90>           Step("EPanic", "engine", EPanicTo(s)), Step("EUnwind", "engine", EUnwindTo(s)),
 // TLA-wake@90>           Step("EDrop", "engine", EDropTo(s)), Step("EFields", "engine", EFieldsTo(s)),
 // TLA-wake@90>           Step("KEnter", "closer", KEnterTo(s)), Step("KPop", "closer", KPopTo(s)),
@@ -654,6 +677,11 @@ impl Drop for Engine {
 // frees it:
 //
 // TLA-wake.cfg/lost-handle!Released> Fault = "lost handle"
+//
+// What a peer sends during the hold makes it longer. A peer may always
+// send, so the hold need never end:
+//
+// TLA-wake.cfg/held-by-a-peer!Stops> Fault = "held by a peer"
 
 #[cfg(test)]
 mod tests {
@@ -791,9 +819,9 @@ mod tests {
         /// for `asks`, and their commands waited in `order` before it. The
         /// model lets the thread do the commands that it took in any order,
         /// and the code does them in the order of the queue. The model lets
-        /// the thread close what it keeps at any turn and as it lingers,
-        /// and in the test the code closes an answer at its next turn and a
-        /// listener as it lingers.
+        /// the thread close what it keeps at any turn, as it lingers and as
+        /// it holds on after, and in the test the code closes an answer at
+        /// its next turn and a listener as it lingers.
         fn follow(&self, step: &WakeStep, order: &[usize], asks: &[Ask]) -> Option<Vec<usize>> {
             let (from, to) = (&self.states[step.from], &self.states[step.to]);
             for c in 0..self.callers {
@@ -804,6 +832,7 @@ mod tests {
                     }
                     ("ETurn", "engine") => (is == "closed") == (asks[c] == Ask::Tell),
                     ("ELinger", "engine") => (is == "closed") == (asks[c] == Ask::Listen),
+                    ("EHold", "engine") => is == "engine",
                     _ => true,
                 };
                 if !able {

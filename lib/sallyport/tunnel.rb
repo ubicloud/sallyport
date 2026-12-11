@@ -236,10 +236,16 @@ module Sallyport
     # ended as if its Socket had been closed: what was written to it is
     # sent, and then the end of its stream. The call waits for that for up
     # to +linger+ seconds, and resets a connection that has not ended by
-    # then. Every socket and listener of the tunnel then reaches end of
-    # file. A write to one of the sockets raises Errno::EPIPE or
-    # Errno::ECONNRESET once the tunnel has begun to close. A signal
-    # handler cannot call this, because it takes a lock.
+    # then, at SND.NXT and at SND.UNA where that is lower. Where a peer
+    # took a part of what was not acknowledged, it takes neither reset,
+    # and answers with an ACK. So where a peer had not acknowledged all,
+    # the tunnel serves on for twice the longest round trip of those
+    # connections, from 50 ms to 500 ms, and answers that ACK with a reset
+    # that the peer takes. The call can so take up to 500 ms more than
+    # +linger+, even when it is 0. Every socket and listener of the tunnel
+    # then reaches end of file. A write to one of the sockets raises
+    # Errno::EPIPE or Errno::ECONNRESET once the tunnel has begun to close.
+    # A signal handler cannot call this, because it takes a lock.
     def close(linger: LINGER)
       # The linger is made a number before the handle is taken. One that
       # is no number then leaves the tunnel as it was.

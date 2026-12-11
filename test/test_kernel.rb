@@ -113,12 +113,12 @@ class TestKernel < Minitest::Test
 
   # The kernel loses the last bytes that the tunnel sends it: a rule of
   # the namespace's firewall drops each segment to port 7000 that is no
-  # reset. The tunnel then closes. The reset of the close is numbered past
-  # those bytes, as SND.NXT is. The kernel takes a reset only at the
+  # reset. The tunnel then closes. The kernel takes a reset only at the
   # number that it expects next (RFC 5961), which is where those bytes
-  # begin. It answers the reset with a challenge ACK that nothing answers,
-  # and keeps its end of the connection.
-  def test_the_kernel_keeps_a_connection_whose_tail_it_lost_past_a_close
+  # begin, and not at SND.NXT, which is past them. The close also resets
+  # the connection at SND.UNA, which is that number, so the kernel ends
+  # its end of the connection.
+  def test_the_kernel_ends_a_connection_whose_tail_it_lost_at_a_close
     t, client, server, theirs = around
     client.write("seen")
     assert_equal "seen", server.readpartial(16)
@@ -127,17 +127,18 @@ class TestKernel < Minitest::Test
     client.write("lost")
     eventually { inside(tables, "-nvxL", "INPUT", "1").split.first.to_i.positive? }
     t.close(linger: 0)
-    sleep 1
-    refute_empty kernel_sockets
+    eventually(within: 1) { kernel_sockets.empty? }
   end
 
   # The kernel takes some bytes, and its ACK of them is lost: a rule of
   # its firewall drops each segment from port 7000 that is no reset. Then
   # it loses the bytes after them, as the test above has it. The number
-  # that it expects next is between SND.UNA and SND.NXT. It answers the
-  # reset of the close with a challenge ACK, which reaches the tunnel once
-  # the rule is gone. The tunnel has stopped by then, and does not answer.
-  def test_the_kernel_keeps_a_connection_whose_ack_it_lost_past_a_close
+  # that it expects next is between SND.UNA and SND.NXT, and it takes
+  # neither reset of the close. It answers each with a challenge ACK, and
+  # once the rule is gone the ACK reaches the tunnel. The close serves on
+  # after its resets, and answers the ACK with a reset at the number that
+  # it acknowledges, which the kernel takes.
+  def test_the_kernel_ends_a_connection_whose_ack_it_lost_at_a_close
     t, client, server, theirs = around
     tables = theirs.include?(":") ? "ip6tables" : "iptables"
     inside(tables, "-I", "OUTPUT", "-p", "tcp", "--sport", "7000", "--tcp-flags", "RST", "NONE", "-j", "DROP")
@@ -149,7 +150,6 @@ class TestKernel < Minitest::Test
     eventually { inside(tables, "-nvxL", "INPUT", "1").split.first.to_i.positive? }
     inside(tables, "-D", "OUTPUT", "1")
     t.close(linger: 0)
-    sleep 1
-    refute_empty kernel_sockets
+    eventually(within: 1) { kernel_sockets.empty? }
   end
 end

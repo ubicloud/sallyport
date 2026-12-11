@@ -9,7 +9,7 @@
 
 use smoltcp::iface::Context;
 use smoltcp::socket::tcp;
-use smoltcp::time::Duration as SDuration;
+use smoltcp::time::{Duration as SDuration, Instant as SInstant};
 use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint};
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
@@ -38,6 +38,33 @@ const KEEP_ALIVE: Duration = Duration::from_secs(75);
 /// advises, and that of Linux waits 200 ms. A peer may delay an ACK for
 /// nearly as long, so a shorter wait would send again what was not lost.
 const MIN_RTO: Duration = Duration::from_millis(200);
+/// A reset at the close of the tunnel goes this many times, and this long
+/// after the one before it. The peer is not answered once the tunnel has
+/// stopped, so it is sent again for a loss, and the wait keeps a loss that
+/// takes datagrams in a burst from taking every copy. The copy's model
+/// test has the same two numbers.
+pub const RESET_COPIES: u8 = 2;
+pub const RESET_GAP: Duration = Duration::from_millis(10);
+/// The connections that a close resets begin to send their resets at one
+/// of this many times, RESET_GAP / RESET_SLOTS apart, in turn. A close of
+/// many connections then sends a tenth of their resets in each
+/// millisecond, and not all of them in one burst, which a UDP buffer on
+/// the way may have no room for. Each connection sends its resets in the
+/// same slot of the gaps that follow its first, so all have left within
+/// four gaps, sooner than the shortest hold. A pace with a bound on the
+/// resets in a millisecond would keep a close of many connections for as
+/// long as it took to send them all.
+pub const RESET_SLOTS: u32 = 10;
+/// After the resets of a close, the tunnel serves on for twice the
+/// largest smoothed round-trip time of the connections that it reset, and
+/// for this long at the least and at the most. A peer such as Linux
+/// answers a reset that it does not take with a challenge ACK, and the
+/// stack answers that with a reset at the number in its ACK, which the
+/// peer takes. So the hold is to last for the round trip of the first
+/// reset, with room for one that took longer. The least is for a clock
+/// that wakes late, and the most bounds a close.
+pub const HOLD_LEAST: Duration = Duration::from_millis(50);
+pub const HOLD_MOST: Duration = Duration::from_millis(500);
 
 // The module "sock" is this contract as the model "conn" has it. The
 // lines of the module are here and beside the calls below.
@@ -53,7 +80,7 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-sock> \*            acknowledged
 // TLA-sock> \*   rx       the bytes that the socket holds for Ruby
 // TLA-sock> \*   owed     what the socket has yet to send that is no data, which is
-// TLA-sock> \*            "none", "ack" or "rst"
+// TLA-sock> \*            "none", "ack", "rst" or "rsts" (more than one reset)
 // TLA-sock> \*   cut      the connection is reset or timed out, by either side, or
 // TLA-sock> \*            aborted once both streams had ended, which sends nothing
 // TLA-sock> \*   fin      the peer's FIN has arrived
@@ -107,8 +134,9 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-sock> \* Stack::poll has smoltcp send what a socket owes. That is one packet,
 // TLA-sock> \* and the first round of a poll sends it, whatever the other sockets
 // TLA-sock> \* have to send. The socket delays none of it: Sock::make has it
-// TLA-sock> \* acknowledge at once.
-// TLA-sock> Sent(k) == [k EXCEPT !.owed = "none"]
+// TLA-sock> \* acknowledge at once. A socket that owes more than one reset sends
+// TLA-sock> \* them RESET_GAP apart, and this step is the polls until one is left.
+// TLA-sock> Sent(k) == [k EXCEPT !.owed = IF @ = "rsts" THEN "rst" ELSE "none"]
 
 // The module "sock" takes for granted that a peer which is there
 // acknowledges what it is sent, its FIN too. The model "ack" shows that
@@ -197,7 +225,8 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@0> \*          in a segment that the socket processed (remote_win_max)
 // TLA-ack@0> \*   timer  this is "idle", "rto" (the retransmission timer runs), "fast"
 // TLA-ack@0> \*          (a fast retransmission is due), "probe" (the timer of the
-// TLA-ack@0> \*          window probe runs) or "close" (the timer of TIME-WAIT runs)
+// TLA-ack@0> \*          window probe runs), "close" (the timer of TIME-WAIT runs) or
+// TLA-ack@0> \*          "gap" (the socket waits to send its next reset, reset_at)
 // TLA-ack@0> \*   dup    a duplicate ACK has brought a fast retransmission, and the
 // TLA-ack@0> \*          socket has processed nothing but duplicate ACKs since
 // TLA-ack@0> \*   rcv    the socket expects this octet next, and has taken each octet
@@ -218,6 +247,9 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@0> \*          "close-wait", "fin-wait-1", "fin-wait-2", "closing", "last-ack",
 // TLA-ack@0> \*          "time-wait", or "closed" once its program has aborted the
 // TLA-ack@0> \*          connection
+// TLA-ack@0> \*   rsts   the numbers of the resets that the socket has yet to send, in
+// TLA-ack@0> \*          order, where abort_with_resets aborted the connection
+// TLA-ack@0> \*          (reset_seqs and resets_left)
 // TLA-ack@0> \* A socket whose connection has ended is Gone, which has no remote
 // TLA-ack@0> \* (tuple) and no other field.
 // TLA-ack@0> \* Syn is the window that the SYN-ACK of "b" tells of. A SYN has no scale,
@@ -243,7 +275,7 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@0>   IN [una |-> 0, nxt |-> 0, max |-> 0, win |-> win, widest |-> win, timer |-> "idle",
 // TLA-ack@0>       dup |-> FALSE, rcv |-> 0, held |-> {}, read |-> 0, owes |-> FALSE, hush |-> FALSE,
 // TLA-ack@0>       told |-> IF made THEN Room["a"] ELSE Syn * Unit["b"], far |-> IF made THEN Room["a"] ELSE Syn,
-// TLA-ack@0>       state |-> "established"]
+// TLA-ack@0>       state |-> "established", rsts |-> <<>>]
 // TLA-ack@0> Gone == [state |-> "gone"]
 // TLA-ack@0> \* The state is the two sockets, the segments that are on their way from
 // TLA-ack@0> \* each end, how many the path has lost, and how many it has carried
@@ -288,9 +320,9 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90> \* expires before an answer could come.
 // TLA-ack@90> Underway(t) == Len(t.way["a"]) + Len(t.way["b"])
 // TLA-ack@90> CanExpire(t) == Underway(t) < Haste
-// TLA-ack@90> \* The timer of a socket expires: that of retransmission, of a probe or of
-// TLA-ack@90> \* TIME-WAIT, whichever runs.
-// TLA-ack@90> Fires(e, k) == IF k = Gone THEN {} ELSE Expires(e, k) \cup Probes(e, k) \cup Lapses(e, k)
+// TLA-ack@90> \* The timer of a socket expires: that of retransmission, of a probe, of
+// TLA-ack@90> \* TIME-WAIT or of the gap between two resets, whichever runs.
+// TLA-ack@90> Fires(e, k) == IF k = Gone THEN {} ELSE Expires(e, k) \cup Probes(e, k) \cup Lapses(e, k) \cup Gaps(e, k)
 // TLA-ack@90> Timer(e) == CanExpire(s) /\ s' \in Does(s, e, Fires(e, s.sock[e]))
 // TLA-ack@90> \* The timer of a keep-alive expires. It takes a long time, so it expires
 // TLA-ack@90> \* only where another timer could. No fairness asks it to expire: a
@@ -315,8 +347,9 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90> Ready(e, k) == e \in Closes /\ k # Gone /\ (k.una = Data[e] \/ e \in Early)
 // TLA-ack@90> Close(e) == Ready(e, s.sock[e]) /\ s' \in Does(s, e, Shuts(s.sock[e]))
 // TLA-ack@90> \* The program of an end in Aborts may abort the connection at any time
-// TLA-ack@90> \* before it has ended. No fairness asks it to.
-// TLA-ack@90> Abort(e) == e \in Aborts /\ s' \in Does(s, e, Aborted(s.sock[e]))
+// TLA-ack@90> \* before it has ended, with abort or with abort_with_resets. No fairness
+// TLA-ack@90> \* asks it to.
+// TLA-ack@90> Abort(e) == e \in Aborts /\ s' \in Does(s, e, Aborted(s.sock[e]) \cup Forsook(e, s.sock[e]))
 // TLA-ack@90> \* A remote that is any TCP sends any segment of the kind that the model
 // TLA-ack@90> \* has: octets of its stream, a FIN after them if it is in Closes, an ACK
 // TLA-ack@90> \* and a window. After its FIN, it sends an ACK that is numbered there.
@@ -437,7 +470,7 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90> \* in flight. While no timer runs, nothing is in flight, and the socket
 // TLA-ack@90> \* knows of a window if it has octets left. Only a socket in TIME-WAIT
 // TLA-ack@90> \* has the timer of that state. A socket in CLOSED keeps the timer that
-// TLA-ack@90> \* it had.
+// TLA-ack@90> \* it had, until it waits between two resets.
 // TLA-ack@90> Timed == \A e \in Sockets :
 // TLA-ack@90>   LET k == s.sock[e]
 // TLA-ack@90>   IN k # Gone =>
@@ -445,6 +478,7 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90>        /\ k.timer \in {"rto", "fast"} => k.nxt > k.una
 // TLA-ack@90>        /\ k.timer = "idle" => k.nxt = k.una /\ (k.una < Data[e] => k.win > 0)
 // TLA-ack@90>        /\ k.state # "closed" => (k.timer = "close" <=> k.state = "time-wait")
+// TLA-ack@90>        /\ k.timer = "gap" => k.state = "closed" /\ k.rsts # <<>>
 // TLA-ack@90> \* In the end, and from then on, each socket has an ACK of every octet
 // TLA-ack@90> \* that the remote told of a window for. That is every octet where the
 // TLA-ack@90> \* program of the remote reads. Where it does not, that is each octet
@@ -503,6 +537,7 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90> \*   read      its program reads
 // TLA-ack@90> \*   close     its program closes its stream
 // TLA-ack@90> \*   abort     its program aborts the connection
+// TLA-ack@90> \*   reset     its program aborts it with abort_with_resets
 // TLA-ack@90> \*   timeout   its timeout expires
 // TLA-ack@90> \*   deliver   the segment g arrives, which is one of Arriving(e)
 // TLA-ack@90> Of(e) ==
@@ -515,6 +550,7 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack@90>      \cup Step("read", Drains(e, k))
 // TLA-ack@90>      \cup (IF Ready(e, k) THEN Step("close", Shuts(k)) ELSE {})
 // TLA-ack@90>      \cup (IF e \in Aborts THEN Step("abort", Aborted(k)) ELSE {})
+// TLA-ack@90>      \cup (IF e \in Aborts THEN Step("reset", Forsook(e, k)) ELSE {})
 // TLA-ack@90>      \cup Step("timeout", TimesOut(e, k))
 // TLA-ack@90>      \cup {[c |-> Sizes, act |-> "deliver", e |-> e, k |-> k, g |-> g, outs |-> Takes(e, k, g)] : g \in Arriving(e)}
 // TLA-ack@90> \* What the path may do, by what a test sees of it: how many segments are
@@ -979,6 +1015,43 @@ const MIN_RTO: Duration = Duration::from_millis(200);
 // TLA-ack.large/aborts-wide> Timeouts = {"a"}
 // TLA-ack.large/aborts-wide> PROPERTIES Acknowledged Ended Reaped
 
+/// The resets of a close, which Sock::reset counts. They say how long the
+/// tunnel serves on after them.
+#[derive(Debug, Default)]
+pub struct Resets {
+    /// How many connections were reset.
+    made: usize,
+    /// A connection was reset at SND.UNA too, which was below SND.NXT.
+    unacked: bool,
+    /// The largest smoothed round-trip time of those connections. One that
+    /// had no such time counts as long, if it was reset at SND.UNA too.
+    rtt: Duration,
+}
+
+impl Resets {
+    /// Counts the reset of a connection: whether a reset was at SND.UNA,
+    /// and the round-trip time that the socket had measured.
+    pub fn count(&mut self, unacked: bool, rtt: Option<Duration>) {
+        self.made += 1;
+        self.unacked |= unacked;
+        let rtt = match rtt {
+            Some(rtt) => rtt,
+            None if unacked => HOLD_MOST,
+            None => Duration::ZERO,
+        };
+        self.rtt = self.rtt.max(rtt);
+    }
+
+    /// Says how long the tunnel serves on after the resets: twice the
+    /// largest round-trip time, from HOLD_LEAST to HOLD_MOST. There is no
+    /// hold if each connection had all that it sent acknowledged. The peer
+    /// then expects SND.NXT, as long as it has not reset the connection,
+    /// and takes the reset there.
+    pub fn hold(&self) -> Option<Duration> {
+        self.unacked.then(|| (2 * self.rtt).clamp(HOLD_LEAST, HOLD_MOST))
+    }
+}
+
 /// The stream to the peer, as carry sees it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Up {
@@ -1111,12 +1184,37 @@ impl<'a> Sock<'a> {
         }
     }
 
-    /// Says whether a socket has a packet to send now. Of a socket whose
-    /// connection has ended, that is the reset or the last ACK that it
-    /// owes the peer. The copy of smoltcp in vendor has sends_now for
-    /// this, and the line of the model that goes with it.
+    // TLA-sock> \* Sock::reset. A reset at the close of the tunnel goes more than once.
+    // TLA-sock> \* A socket whose two streams have ended is left to send what it owed.
+    // TLA-sock> Resets(k) == [Cut(k) EXCEPT !.owed = IF k.up = "ended" /\ ~k.down THEN @ ELSE "rsts"]
+    /// Cuts the connection as abort does, at the close of the tunnel, and
+    /// counts the reset in `book`. `now` is the stack's time. The tunnel
+    /// stops soon after, and nothing answers the peer then. A peer such as
+    /// Linux takes a reset only at the number that it expects next (RFC
+    /// 5961), and answers another with a challenge ACK. So the socket
+    /// resets the peer at SND.NXT, and at SND.UNA too where the peer may
+    /// have lost what came after it. It sends each of those RESET_COPIES
+    /// times, RESET_GAP apart, for a reset that is lost, from the next slot
+    /// of the book.
+    pub fn reset(s: &mut Socket, now: Duration, book: &mut Resets) {
+        if matches!(s.state(), tcp::State::TimeWait | tcp::State::Closed) {
+            return;
+        }
+        let slot = book.made as u32 % RESET_SLOTS;
+        let at = now + RESET_GAP * slot / RESET_SLOTS;
+        let srtt = s.smoothed_rtt().map(|rtt| Duration::from_micros(rtt.total_micros()));
+        let gap = SDuration::from_micros(RESET_GAP.as_micros() as u64);
+        let unacked = s.abort_with_resets(RESET_COPIES, gap, SInstant::from_micros(at.as_micros() as i64));
+        book.count(unacked, srtt);
+    }
+
+    /// Says whether a socket has a packet to send now, or a reset of the
+    /// close later. Of a socket whose connection has ended, that is the
+    /// reset or the last ACK that it owes the peer. The copy of smoltcp in
+    /// vendor has sends_now for this, and the line of the model that goes
+    /// with it, and resets_left for the resets that wait for their time.
     pub fn owes(s: &Socket, cx: &mut Context) -> bool {
-        s.sends_now(cx)
+        s.sends_now(cx) || s.resets_left() > 0
     }
 
     /// Describes a socket in a few words, for a person: its two ends, its

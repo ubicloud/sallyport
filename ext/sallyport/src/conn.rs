@@ -9,7 +9,7 @@
 
 use crate::ctl::{Ctl, Sent};
 use crate::pair::{Gave, Hangup, Pair, PairCalls, Took};
-use crate::sock::{Opening, Sock, SockCalls, Socket, Up, TCP_TIMEOUT};
+use crate::sock::{Opening, Resets, Sock, SockCalls, Socket, Up, TCP_TIMEOUT};
 use crate::sys;
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -82,12 +82,13 @@ impl<P> Phase<P> {
 
 // TLA-conn@20> \* A pass ends in one of these ways. A connection that is closed or reset
 // TLA-conn@20> \* keeps its socket, as Phase::Dead, until the socket has sent what it owes.
-// TLA-conn@20> \* That is a reset, or the ACK of the peer's FIN.
+// TLA-conn@20> \* That is a reset, or the ACK of the peer's FIN. A tunnel that is closing
+// TLA-conn@20> \* resets a connection as Sock::reset does.
 // TLA-conn@20> Rest(t) == [t EXCEPT !.at = "idle"]
 // TLA-conn@20> Dead(t) == [t EXCEPT !.phase = IF Fault = "remove at once" THEN "removed" ELSE "dead",
 // TLA-conn@20>                      !.old = FALSE, !.at = "idle"]
 // TLA-conn@20> Close(t) == Dead(t)
-// TLA-conn@20> Abort(t) == Dead([t EXCEPT !.k = K!Abort(@)])
+// TLA-conn@20> Abort(t) == Dead([t EXCEPT !.k = IF t.closing THEN K!Resets(@) ELSE K!Abort(@)])
 /// A pass over a connection ends in one of these ways.
 enum Fate {
     /// The connection goes on.
@@ -352,8 +353,16 @@ fn admit(shook: Shake, send: impl FnOnce() -> Sent) -> Begun {
 /// Moves one connection as far as it will go, through each phase that it
 /// can leave now, and returns the phase that it is then in. `ctl` is the
 /// pair of the listener that a connection in Phase::Listening waits for,
-/// and there is none if Ruby has closed that listener.
-pub fn step(mut phase: Phase, s: &mut Socket, mut ctl: Option<&mut Ctl>, now: Duration, closing: bool) -> Phase {
+/// and there is none if Ruby has closed that listener. A tunnel that is
+/// closing gives the book of its resets.
+pub fn step(
+    mut phase: Phase,
+    s: &mut Socket,
+    mut ctl: Option<&mut Ctl>,
+    now: Duration,
+    book: Option<&mut Resets>,
+) -> Phase {
+    let closing = book.is_some();
     let fate = loop {
         phase = match phase {
             // sweep removes it.
@@ -394,9 +403,12 @@ pub fn step(mut phase: Phase, s: &mut Socket, mut ctl: Option<&mut Ctl>, now: Du
     };
     // The connection is over for Ruby, and our end of the pair is closed
     // with the phase that held it. The socket has a reset or a last ACK
-    // to send, and stays until it has sent it.
-    if let Fate::Abort = fate {
-        Sock::abort(s);
+    // to send, and stays until it has sent it. A tunnel that is closing
+    // stops soon after, and resets as it does at the end of the linger.
+    match (fate, book) {
+        (Fate::Abort, Some(book)) => Sock::reset(s, now, book),
+        (Fate::Abort, None) => Sock::abort(s),
+        _ => {}
     }
     Phase::Dead
 }
@@ -418,14 +430,17 @@ pub fn forsake<P: PairCalls>(phase: &mut Phase<P>) {
     }
 }
 
-// TLA-conn> \* abort resets the socket of a connection that has not ended. That of a
-// TLA-conn> \* dead connection has its reset or its last ACK to send, or has sent it.
-// TLA-conn> Aborted(t) == IF t.phase = "dead" THEN t.k ELSE K!Abort(t.k)
-/// Has `abort` reset the socket of a connection that has not ended, which
+// TLA-conn> \* abort resets the socket of a connection that has not ended, and the
+// TLA-conn> \* connection is dead. That of a dead connection has its reset or its last
+// TLA-conn> \* ACK to send, or has sent it.
+// TLA-conn> Aborted(t) == IF t.phase = "dead" THEN t.k ELSE K!Resets(t.k)
+/// Has `reset` reset the socket of a connection that has not ended, which
 /// is what Stack::abort does to each connection when the linger is over.
-pub fn finish<P>(phase: &Phase<P>, abort: impl FnOnce()) {
+/// The connection is then dead, and our end of its pair is closed.
+pub fn finish<P>(phase: &mut Phase<P>, reset: impl FnOnce()) {
     if !matches!(phase, Phase::Dead) {
-        abort();
+        reset();
+        *phase = Phase::Dead;
     }
 }
 
@@ -1195,6 +1210,25 @@ mod tests {
             }
             (self.up, self.down, self.cut, self.tx) = (Up::Ended, false, true, 0);
         }
+
+        /// Does what the module says of Sock::reset.
+        fn reset(&mut self) {
+            let resets = self.up != Up::Ended || self.down;
+            self.abort();
+            if resets {
+                self.owed = "rsts".into();
+            }
+        }
+
+        /// Does what step does to the socket of a connection that it
+        /// aborts.
+        fn ends(&mut self, closing: bool) {
+            if closing {
+                self.reset();
+            } else {
+                self.abort();
+            }
+        }
     }
 
     /// What Sight is of a state, with the phase and the two times as the
@@ -1366,7 +1400,7 @@ mod tests {
                     Begun::Opens => "open".into(),
                     Begun::Ends(fate) => {
                         if let Fate::Abort = fate {
-                            sock.abort();
+                            sock.ends(f["from.closing"] == "TRUE");
                         }
                         "dead".into()
                     }
@@ -1418,7 +1452,7 @@ mod tests {
                     Fate::Rest => "open",
                     Fate::Close => "dead",
                     Fate::Abort => {
-                        sock.abort();
+                        sock.ends(closing);
                         "dead"
                     }
                 };
@@ -1474,8 +1508,10 @@ mod tests {
                 }
                 "finish" => {
                     let mut sock = sock_at(&f, "from");
-                    finish(&planted(&f["phase"], ()), || sock.abort());
+                    let mut phase = planted(&f["phase"], ());
+                    finish(&mut phase, || sock.reset());
                     assert_eq!(sock, sock_at(&f, "to"), "abort leaves the socket otherwise from {line}");
+                    assert!(matches!(phase, Phase::Dead), "abort leaves the connection open from {line}");
                 }
                 "sweep" => {
                     let asked = Cell::new(false);

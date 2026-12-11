@@ -2869,9 +2869,34 @@ impl<'a> Socket<'a> {
     // TLA-ack> \* its timeout, and comes to CLOSED as it is dispatched. In CLOSED a
     // TLA-ack> \* socket sends a reset at its next dispatch, whatever else it has cause
     // TLA-ack> \* to send, and then forgets its remote: the connection ends. The reset is
-    // TLA-ack> \* numbered as an ACK is.
-    // TLA-ack> Resets(e, k) == {Says(Gone, [Segment(e, k, k.nxt, 0, FALSE) EXCEPT !.rst = TRUE])}
+    // TLA-ack> \* numbered as an ACK is. A socket that abort_with_resets aborted sends
+    // TLA-ack> \* the resets of rsts in turn instead, and numbers each as rsts says. It
+    // TLA-ack> \* remembers the edge of the window that each tells of, as for any
+    // TLA-ack> \* segment. It waits between two of them: its timer is then that of the
+    // TLA-ack> \* gap. It forgets its remote with the last.
+    // TLA-ack> Resets(e, k) ==
+    // TLA-ack>   LET g == [Segment(e, k, k.nxt, 0, FALSE) EXCEPT !.rst = TRUE]
+    // TLA-ack>       edge == k.rcv + Tells(e, k)
+    // TLA-ack>       after == [k EXCEPT !.told = edge, !.far = Max(@, edge), !.owes = FALSE,
+    // TLA-ack>                          !.rsts = Tail(@), !.timer = "gap"]
+    // TLA-ack>   IN IF k.rsts = <<>> THEN {Says(Gone, g)}
+    // TLA-ack>      ELSE {Says(IF Len(k.rsts) = 1 THEN Gone ELSE after, [g EXCEPT !.seq = Head(k.rsts)])}
     // TLA-ack> TimesOut(e, k) == IF e \in Timeouts /\ k # Gone THEN Resets(e, k) ELSE {}
+    // TLA-ack> \* abort_with_resets, as the library calls it at the close of its tunnel.
+    // TLA-ack> \* The socket is to send a reset numbered as an ACK is, and one at una if
+    // TLA-ack> \* that is lower, each twice. The resets take turns between the two
+    // TLA-ack> \* numbers. Before the handshake is over there is one number, but the
+    // TLA-ack> \* model begins after it. The first reset leaves at the next dispatch, or
+    // TLA-ack> \* waits as it waits for the next: the library has the resets of the
+    // TLA-ack> \* connections that it resets together begin at different times.
+    // TLA-ack> Forsook(e, k) ==
+    // TLA-ack>   LET next == Number(e, k)
+    // TLA-ack>       rsts == IF k.una < next THEN <<next, k.una, next, k.una>> ELSE <<next, next>>
+    // TLA-ack>   IN IF k = Gone \/ k.state = "closed" THEN {}
+    // TLA-ack>      ELSE {Quiet([k EXCEPT !.state = "closed", !.rsts = rsts, !.timer = timer]) :
+    // TLA-ack>            timer \in {k.timer, "gap"}}
+    // TLA-ack> \* The gap between two resets is over.
+    // TLA-ack> Gaps(e, k) == IF k.timer = "gap" THEN Resets(e, k) ELSE {}
     fn timed_out(&self, timestamp: Instant) -> bool {
         match (self.remote_last_ts, self.timeout) {
             (Some(remote_last_ts), Some(timeout)) => timestamp >= remote_last_ts + timeout,
@@ -3043,9 +3068,9 @@ impl<'a> Socket<'a> {
     // TLA-ack> \* The socket has cause to send now: a fast retransmission, an ACK that it
     // TLA-ack> \* owes, a window to tell of, data while none is in flight, its FIN, or
     // TLA-ack> \* its reset in CLOSED. A socket whose connection has ended has no
-    // TLA-ack> \* remote, and sends nothing.
+    // TLA-ack> \* remote, and sends nothing. Nor does one in the gap between two resets.
     // TLA-ack> Due(e, k) ==
-    // TLA-ack>   /\ k # Gone
+    // TLA-ack>   /\ k # Gone /\ k.timer # "gap"
     // TLA-ack>   /\ \/ k.state = "closed" \/ k.timer = "fast" \/ k.owes \/ Update(e, k)
     // TLA-ack>      \/ (k.nxt = k.una /\ Most(e, k) > 0) \/ Fins(e, k)
     // TLA-ack> \* The socket sends a segment that is no probe. It has the FIN if its data
@@ -3071,7 +3096,7 @@ impl<'a> Socket<'a> {
     // TLA-ack> \* an ACK alone, or a reset in CLOSED.
     // TLA-ack> Dispatches(e, k) ==
     // TLA-ack>   IF k = Gone THEN {}
-    // TLA-ack>   ELSE IF k.state = "closed" THEN Resets(e, k)
+    // TLA-ack>   ELSE IF k.state = "closed" THEN IF k.timer = "gap" THEN {} ELSE Resets(e, k)
     // TLA-ack>   ELSE IF k.timer = "fast"
     // TLA-ack>   THEN LET top == IF Fault = "sends anew" THEN Data[e] ELSE Min(k.max, Data[e])
     // TLA-ack>            t == [k EXCEPT !.timer = Rest(e, k)]

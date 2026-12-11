@@ -13,7 +13,7 @@ use crate::conn::{finish, forsake, status, step, swept, Phase};
 use crate::ctl::Ctl;
 use crate::packet::{ends, rst, syn, without_sack};
 use crate::pair::{Pair, PairCalls};
-use crate::sock::{Sock, Socket};
+use crate::sock::{Resets, Sock, Socket};
 use crate::sys;
 use smoltcp::iface::{Config as IfaceConfig, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -195,6 +195,8 @@ pub struct Stack {
     sack: bool,
     /// The tunnel is closing, and every pair is shut down.
     closing: bool,
+    /// The resets of the close.
+    resets: Resets,
 }
 
 impl Stack {
@@ -233,6 +235,7 @@ impl Stack {
             read_at: Instant::now(),
             sack,
             closing: false,
+            resets: Resets::default(),
         }
     }
 
@@ -587,6 +590,8 @@ impl Stack {
         // the first round has sent that packet, and the socket goes now,
         // whatever the other sockets have left to send
         // (`a_connection_that_ends_goes_though_another_has_more_to_send`).
+        // The resets of a close are more than one, and the socket stays
+        // until the last has left.
         self.sweep();
     }
 
@@ -614,16 +619,21 @@ impl Stack {
         self.conns.is_empty()
     }
 
-    // TLA-conn> \* The linger is over. The poll that follows abort sends what every
-    // TLA-conn> \* socket owes, and the thread ends.
-    // TLA-conn> Finish == /\ s.at = "idle" /\ s.closing /\ s.phase # "removed"
-    // TLA-conn>           /\ s' = [s EXCEPT !.phase = "removed", !.k = K!Sent(Aborted(s))]
-    /// Resets every connection that has not ended. The resets leave at
-    /// the next poll.
-    pub fn abort(&mut self) {
-        for c in &self.conns {
-            finish(&c.phase, || Sock::abort(self.sockets.get_mut::<Socket>(c.handle)));
+    // TLA-conn> \* The linger is over, and abort resets each connection that has not
+    // TLA-conn> \* ended. The loop goes on, and sends what every socket owes.
+    // TLA-conn> Finish == /\ s.at = "idle" /\ s.closing /\ s.phase \in Live
+    // TLA-conn>           /\ s' = Dead([s EXCEPT !.k = Aborted(s)])
+    /// Resets every connection that has not ended, as Sock::reset does,
+    /// and closes our end of its pair. The resets leave at the turns that
+    /// follow, and the sweep removes each connection when its socket has
+    /// sent them. Returns how long the tunnel is to serve on after the
+    /// resets of the close, these and those of the linger, if it is to.
+    pub fn abort(&mut self) -> Option<Duration> {
+        let (sockets, book) = (&mut self.sockets, &mut self.resets);
+        for c in &mut self.conns {
+            finish(&mut c.phase, || Sock::reset(sockets.get_mut::<Socket>(c.handle), self.clock, book));
         }
+        self.resets.hold()
     }
 
     /// Returns how long the stack can wait before its next timer.
@@ -689,7 +699,7 @@ impl Stack {
                 }
                 _ => None,
             };
-            c.phase = step(phase, s, ctl, self.clock, self.closing);
+            c.phase = step(phase, s, ctl, self.clock, self.closing.then_some(&mut self.resets));
             // The set is told what to watch the pair for from now on. A
             // pair that is closed has left the set by itself. A pair that
             // the set refused is not recorded, so the next pass asks the
@@ -846,7 +856,9 @@ mod tests {
     use super::*;
     use crate::config;
     use crate::conn::{FIN_WAIT, SYN_WAIT};
-    use crate::sock::{Opening, SockCalls, RECV_BUF, SEND_BUF, TCP_TIMEOUT};
+    use crate::sock::{
+        Opening, SockCalls, HOLD_LEAST, HOLD_MOST, RECV_BUF, RESET_GAP, RESET_SLOTS, SEND_BUF, TCP_TIMEOUT,
+    };
     use crate::tlc::fields;
     use smoltcp::socket::tcp;
     use smoltcp::time::Duration as SDuration;
@@ -2513,7 +2525,14 @@ mod tests {
         settle(&mut a, &mut b);
         assert_eq!(read(&mut server), (b"written, and not closed".to_vec(), true));
         assert_eq!(read(&mut client), (vec![], true), "Ruby reads the end of its stream");
-        assert!(a.finished() && b.conns.is_empty());
+        // B has not ended its stream, and A resets it, for nothing will be
+        // left to wait for it. B took the first reset, and the second is
+        // for a path that loses one.
+        assert!(!a.finished() && b.conns.is_empty());
+        assert_eq!(resets(&mut a), []);
+        age(&mut a, RESET_GAP);
+        assert_eq!(resets(&mut a).len(), 1);
+        assert!(a.finished());
     }
 
     #[test]
@@ -2528,7 +2547,12 @@ mod tests {
         let sent: Vec<Vec<u8>> = std::iter::from_fn(|| a.transmit()).collect();
         assert_eq!(sent.iter().filter(|packet| is_reset(packet)).count(), 1, "the attempt is given up");
         assert!(!a.finished());
-        a.abort();
+        // The attempt took the first slot of the resets of the close, and
+        // the connection begins its resets in the second.
+        assert!(a.abort().is_some(), "B has not acknowledged all that A sent");
+        a.poll();
+        assert!(a.transmit().is_none());
+        age(&mut a, RESET_GAP / RESET_SLOTS);
         a.poll();
         assert!(is_reset(&a.transmit().unwrap()));
     }
@@ -2538,14 +2562,26 @@ mod tests {
         u32::from_be_bytes(packet[24..28].try_into().unwrap())
     }
 
+    /// Has a stack turn, and returns the sequence number of each reset
+    /// that it sent. It sends nothing else.
+    fn resets(stack: &mut Stack) -> Vec<u32> {
+        stack.turn();
+        std::iter::from_fn(|| stack.transmit())
+            .map(|packet| {
+                assert!(is_reset(&packet), "the stack sends what is no reset");
+                seq(&packet)
+            })
+            .collect()
+    }
+
     // B loses the last bytes that A sends, and A's tunnel closes with no
-    // linger. A resets the connection once, at SND.NXT, past those bytes.
-    // smoltcp takes any reset in its window, but Linux takes one only at
-    // the number that it expects next (RFC 5961), which is SND.UNA here.
-    // It answers any other with a challenge ACK, which nothing answers
-    // once the tunnel has stopped. This is the fault: Linux keeps its end.
+    // linger. Linux takes a reset only at the number that it expects next
+    // (RFC 5961), which is SND.UNA if it lost those bytes, and SND.NXT if
+    // it has them. So A resets at each, from SND.NXT, and sends each twice.
+    // The resets leave RESET_GAP apart, and the connection goes with the
+    // last.
     #[test]
-    fn a_close_resets_once_past_bytes_that_the_peer_lost() {
+    fn a_close_resets_at_snd_una_and_snd_nxt_twice() {
         let (mut a, mut b) = (stack(A), stack(B));
         let (mut client, _server) = connected(&mut a, &mut b);
         client.write_all(b"lost").unwrap();
@@ -2554,11 +2590,152 @@ mod tests {
         assert!(a.transmit().is_none());
         a.orphan();
         a.abort();
-        a.poll();
-        let sent: Vec<Vec<u8>> = std::iter::from_fn(|| a.transmit()).collect();
-        assert_eq!(sent.len(), 1);
-        assert!(is_reset(&sent[0]));
-        assert_eq!(seq(&sent[0]), seq(&lost) + 4, "the reset is numbered past the bytes");
+        let (una, nxt) = (seq(&lost), seq(&lost) + 4);
+        assert_eq!(resets(&mut a), [nxt]);
+        assert_eq!(resets(&mut a), [], "the next waits");
+        for want in [una, nxt, una] {
+            assert!(!a.finished());
+            age(&mut a, RESET_GAP);
+            assert_eq!(resets(&mut a), [want]);
+        }
+        assert!(a.finished());
+        age(&mut a, RESET_GAP);
+        assert_eq!(resets(&mut a), []);
+    }
+
+    // A connection that B has acknowledged all of is reset at SND.NXT
+    // alone, and still twice, for a reset that the path loses.
+    #[test]
+    fn a_close_resets_twice_where_all_is_acknowledged() {
+        let (mut a, mut b) = (stack(A), stack(B));
+        let (mut client, _server) = connected(&mut a, &mut b);
+        client.write_all(b"acknowledged").unwrap();
+        settle(&mut a, &mut b);
+        a.orphan();
+        a.abort();
+        let first = resets(&mut a);
+        assert_eq!(first.len(), 1);
+        age(&mut a, RESET_GAP);
+        assert_eq!(resets(&mut a), first);
+        assert!(a.finished());
+    }
+
+    // A close of many connections does not send all their resets at once.
+    // The connections begin their resets in turn at the slots of a gap, a
+    // millisecond apart, and each sends the others in its slot of the gaps
+    // that follow. So each millisecond sends the resets of a tenth of the
+    // connections, and all have left within four gaps. The stack's clock
+    // is held to the times that the test gives, but for what a turn takes.
+    #[test]
+    fn a_close_spreads_the_resets_of_its_connections_over_a_gap() {
+        let (mut a, mut b) = (stack(A), stack(B));
+        let listener = listen(&mut b, 7, 32);
+        assert_eq!(message(&listener), Some(vec![status::OK]));
+        let mut clients: Vec<UnixStream> = (0..20).map(|_| connect(&mut a, B, 7)).collect();
+        settle(&mut a, &mut b);
+        for client in &mut clients {
+            assert_eq!(read(client), (vec![status::OK], false));
+            client.write_all(b"lost").unwrap();
+        }
+        a.turn();
+        assert_eq!(std::iter::from_fn(|| a.transmit()).count(), 20, "the bytes of each");
+        a.orphan();
+        let begun = a.clock;
+        let slot = RESET_GAP / RESET_SLOTS;
+        let turn = |a: &mut Stack, at: Duration| {
+            a.clock = begun + at;
+            a.read_at = Instant::now() + Duration::from_secs(60);
+            resets(a).len()
+        };
+        assert!(a.abort().is_some());
+        assert_eq!(turn(&mut a, Duration::ZERO), 2, "the first slot sends the first resets of two");
+        let mut sent = 2;
+        for at in 0..4 * RESET_SLOTS + 2 {
+            // A reset that a turn sent a moment late may leave a slot late
+            // in the gap after.
+            let round = turn(&mut a, slot * at + slot / 2);
+            assert!(round <= 4, "{round} resets leave at once at {at} ms");
+            sent += round;
+        }
+        assert_eq!(sent, 80, "two numbers twice for each");
+        assert!(a.finished());
+    }
+
+    // The tunnel serves on after the resets of a close for twice the
+    // longest round trip of the connections that it reset, and for no less
+    // than HOLD_LEAST and no more than HOLD_MOST. A connection with no
+    // round trip measured counts as one of HOLD_MOST. There is no hold
+    // when each peer had all that it was sent.
+    #[test]
+    fn the_hold_after_a_close_is_twice_the_longest_round_trip_within_bounds() {
+        let ms = Duration::from_millis;
+        let hold = |made: &[(bool, Option<u64>)]| {
+            let mut book = Resets::default();
+            for &(unacked, rtt) in made {
+                book.count(unacked, rtt.map(ms));
+            }
+            book.hold()
+        };
+        assert_eq!(hold(&[]), None);
+        assert_eq!(hold(&[(false, Some(400)), (false, None)]), None);
+        assert_eq!(hold(&[(true, Some(1))]), Some(HOLD_LEAST));
+        assert_eq!(hold(&[(true, Some(40)), (false, Some(90))]), Some(ms(180)));
+        assert_eq!(hold(&[(false, None), (true, Some(30))]), Some(ms(60)));
+        assert_eq!(hold(&[(true, Some(300))]), Some(HOLD_MOST));
+        assert_eq!(hold(&[(true, Some(10)), (true, None)]), Some(HOLD_MOST));
+    }
+
+    // Once the resets of a close have left, the stack answers what a peer
+    // sends as smoltcp answers a segment that no socket takes: with a reset
+    // numbered from the segment's ACK. A peer that floods the hold gets one
+    // reset for each segment at the most, and none larger than the
+    // segment. A reset is not answered, a listener that the close shut
+    // stays shut, and what the peer sends sets no timer, which would keep
+    // the tunnel past its hold.
+    #[test]
+    fn a_peer_that_floods_the_hold_gets_one_small_reset_for_each_segment() {
+        let (mut a, mut b) = (stack(A), stack(B));
+        let listener = listen(&mut a, 9, 4);
+        assert_eq!(message(&listener), Some(vec![status::OK]));
+        let (mut client, _server) = connected(&mut a, &mut b);
+        client.write_all(b"lost").unwrap();
+        a.turn();
+        let (nxt, rcv) = numbers(&a.transmit().expect("the bytes"));
+        let port = a.conns[0].local_port.expect("the port of the connection");
+        a.orphan();
+        assert!(a.abort().is_some(), "B lost what A sent");
+        while !a.finished() {
+            resets(&mut a);
+            age(&mut a, RESET_GAP);
+        }
+        assert_eq!(resets(&mut a), []);
+        let (ack, syn, rst, psh, fin) = (0x10, 0x02, 0x04, 0x08, 0x01);
+        let data = [7u8; 1000];
+        for i in 0..1000u32 {
+            let (to, number, acked, flags, bytes): (u16, u32, u32, u8, &[u8]) = match i % 6 {
+                0 => (port, rcv + i, nxt, ack, &[]),
+                1 => (port, rcv, nxt + 4 + i, ack | psh, &data),
+                2 => (port, rcv + i, nxt, ack | fin, &[]),
+                3 => (9, i, 0, syn, &[]),
+                4 => (port, rcv + i, 0, psh, &data[..100]),
+                _ => (port, rcv + i, nxt, rst | ack, &[]),
+            };
+            let sent = forged((B, 7), (A, to), number, acked, flags, bytes);
+            a.receive(sent.clone());
+            a.turn();
+            let replies: Vec<Vec<u8>> = std::iter::from_fn(|| a.transmit()).collect();
+            assert!(replies.len() <= 1, "{} replies to one segment", replies.len());
+            if flags & rst != 0 {
+                assert!(replies.is_empty(), "a reset is not answered");
+            } else {
+                let reply = replies.first().expect("each other segment is answered");
+                assert!(is_reset(reply) && reply.len() <= sent.len());
+                if flags & ack != 0 {
+                    assert_eq!(seq(reply), acked, "the reset is numbered from the segment's ACK");
+                }
+            }
+            assert!(a.finished() && a.listeners.is_empty() && a.poll_delay().is_none());
+        }
     }
 
     #[test]
@@ -2850,23 +3027,31 @@ mod tests {
     /// Makes an IPv4 packet with no data from a peer to port 7 of an
     /// address. Peer p sends from port 1001 + p of A.
     fn segment(p: usize, to: &str, seq: u32, ack: u32, flags: u8) -> Vec<u8> {
+        forged((A, 1001 + p as u16), (to, 7), seq, ack, flags, &[])
+    }
+
+    /// Makes an IPv4 packet of TCP from one address and port to another,
+    /// with the numbers, flags and data given.
+    fn forged(from: (&str, u16), to: (&str, u16), seq: u32, ack: u32, flags: u8, data: &[u8]) -> Vec<u8> {
+        let len = 40 + data.len() as u16;
         let mut packet = vec![0u8; 40];
+        packet.extend(data);
         packet[0] = 0x45;
-        packet[2..4].copy_from_slice(&40u16.to_be_bytes());
+        packet[2..4].copy_from_slice(&len.to_be_bytes());
         packet[8] = 64;
         packet[9] = 6;
-        packet[12..16].copy_from_slice(&A.parse::<Ipv4Addr>().unwrap().octets());
-        packet[16..20].copy_from_slice(&to.parse::<Ipv4Addr>().unwrap().octets());
+        packet[12..16].copy_from_slice(&from.0.parse::<Ipv4Addr>().unwrap().octets());
+        packet[16..20].copy_from_slice(&to.0.parse::<Ipv4Addr>().unwrap().octets());
         let sum = checksum(&packet[..20]);
         packet[10..12].copy_from_slice(&sum.to_be_bytes());
-        packet[20..22].copy_from_slice(&(1001 + p as u16).to_be_bytes());
-        packet[22..24].copy_from_slice(&7u16.to_be_bytes());
+        packet[20..22].copy_from_slice(&from.1.to_be_bytes());
+        packet[22..24].copy_from_slice(&to.1.to_be_bytes());
         packet[24..28].copy_from_slice(&seq.to_be_bytes());
         packet[28..32].copy_from_slice(&ack.to_be_bytes());
         packet[32] = 5 << 4;
         packet[33] = flags;
         packet[34..36].copy_from_slice(&65535u16.to_be_bytes());
-        let sum = checksum(&[&packet[12..20], &[0, 6][..], &20u16.to_be_bytes()[..], &packet[20..]].concat());
+        let sum = checksum(&[&packet[12..20], &[0, 6][..], &(len - 20).to_be_bytes()[..], &packet[20..]].concat());
         packet[36..38].copy_from_slice(&sum.to_be_bytes());
         packet
     }
@@ -3330,6 +3515,10 @@ mod tests {
                     Sock::abort(t.b.sockets.get_mut::<Socket>(handle));
                     t.b.poll();
                     t.give_a();
+                } else if text("owed") == "rsts" {
+                    // A's tunnel closes, and A resets it.
+                    let now = t.a.clock;
+                    Sock::reset(t.socket(), now, &mut Resets::default());
                 } else {
                     // A aborts it, or it times out, which leaves the socket
                     // as an abort does.
@@ -3462,6 +3651,7 @@ mod tests {
             let pending = Sock::opening(s) == Opening::Pending;
             let owed = match (Sock::owes(s, self.a.iface.context()), closed) {
                 (false, _) => "none",
+                (true, true) if s.resets_left() > 1 => "rsts",
                 (true, true) => "rst",
                 (true, false) => "ack",
             };
@@ -3781,8 +3971,6 @@ mod tests {
                 // sweeps, and the sweep does not wait for it. The second is
                 // dead and owes nothing, and the sweep removes it. Where the
                 // stack sends, it sends the reset and what the line has.
-                // The model has the poll after abort send the packet that
-                // the socket then owes.
                 let kept = |a: &Stack, id| a.conns.iter().any(|c| c.id == id);
                 if act == "sweep" {
                     Sock::abort(t.other());
@@ -3792,34 +3980,56 @@ mod tests {
                     assert_eq!(!kept(&t.a, last), f["swept"] == "TRUE", "the stack sweeps otherwise from {line}");
                     continue;
                 }
-                let owed = if act == "dispatch" {
-                    Sock::abort(t.other());
-                    t.a.poll();
-                    t.a.sweep();
-                    assert!(!kept(&t.a, spent), "the stack keeps a dead connection that owes nothing, in {line}");
-                    f["from.owed"].clone()
-                } else {
+                // abort resets each connection that has not ended, and
+                // closes our end of its pair. The resets leave at the turns
+                // that follow, which the lines of dispatch hold the stack to.
+                // The bytes that the stack took for Ruby and had yet to
+                // give the pair go with the pair, which Ruby has left. The
+                // model still counts them in rx, with those of the socket.
+                if act == "finish" {
+                    let tail = match &t.a.conns.last().unwrap().phase {
+                        Phase::Open(open) => open.tail.len(),
+                        _ => 0,
+                    };
                     t.a.abort();
+                    assert!(t.a.transmit().is_none(), "abort sends from {line}");
+                    assert!(
+                        t.a.conns.iter().all(|c| matches!(c.phase, Phase::Dead)),
+                        "abort leaves a connection that has not ended, from {line}"
+                    );
+                    let mut seen = t.seen();
+                    seen.insert("rx", (seen["rx"].parse::<usize>().unwrap() + tail).to_string());
+                    assert_eq!(seen, wanted(&f, "to", &seen), "abort leaves the socket otherwise from {line}");
+                    continue;
+                }
+                // A socket that owes more than one reset sends them
+                // RESET_GAP apart. The step of the model is the polls until
+                // one is left.
+                Sock::abort(t.other());
+                t.a.poll();
+                while t.socket().resets_left() > 1 {
+                    age(&mut t.a, RESET_GAP);
                     t.a.poll();
-                    f["to.owed"].clone()
-                };
+                }
+                t.a.sweep();
+                assert!(!kept(&t.a, spent), "the stack keeps a dead connection that owes nothing, in {line}");
+                let owed = f["from.owed"].clone();
                 // The peer's port tells which connection a packet is of.
                 let (other, sent): (Vec<Vec<u8>>, Vec<Vec<u8>>) = std::iter::from_fn(|| t.a.transmit())
                     .partition(|packet| u16::from_be_bytes([packet[22], packet[23]]) == port);
                 assert!(other.len() == 1 && is_reset(&other[0]), "the stack does not reset the first, from {line}");
                 let right = match owed.as_str() {
                     "rst" => sent.len() == 1 && is_reset(&sent[0]),
+                    "rsts" => !sent.is_empty() && sent.iter().all(|packet| is_reset(packet)),
                     "ack" => sent.len() == 1 && is_ack(&sent[0]),
                     _ => sent.is_empty(),
                 };
                 assert!(right, "the stack sends {} packets where the socket owes {owed}, from {line}", sent.len());
                 let gone = !kept(&t.a, last);
-                assert_eq!(gone, act == "dispatch" && f["swept"] == "TRUE", "the stack sweeps otherwise from {line}");
+                assert_eq!(gone, f["swept"] == "TRUE", "the stack sweeps otherwise from {line}");
                 if !gone {
                     let seen = t.seen();
-                    let mut want = wanted(&f, "to", &seen);
-                    want.insert("owed", "none".into());
-                    assert_eq!(seen, want, "the socket is left otherwise from {line}");
+                    assert_eq!(seen, wanted(&f, "to", &seen), "the socket is left otherwise from {line}");
                 }
             }
             held += 1;

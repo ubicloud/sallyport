@@ -492,6 +492,24 @@ class TestTCP < Minitest::Test
     end
   end
 
+  # The thread of a has failed, and acknowledges nothing. A close of b
+  # with no linger resets the connection at SND.NXT and at SND.UNA, and
+  # then serves on to answer a, for 50 ms at the least and 500 ms at the
+  # most.
+  def test_a_close_that_resets_what_was_not_acknowledged_serves_on
+    a, b = pair(debug: "fail", debug_b: "trace=20")
+    client, = connection(a, b)
+    capture_subprocess_io { assert_raises(Errno::ENETDOWN) { a.dump } }
+    client.write("never acknowledged")
+    eventually { b.dump.include?("len 18") }
+    begun = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    b.close(linger: 0)
+    took = Process.clock_gettime(Process::CLOCK_MONOTONIC) - begun
+    assert_operator took, :>=, 0.05
+    assert_operator took, :<, 1.5
+    a.close
+  end
+
   # A linger that is no number is refused before the tunnel is touched.
   def test_a_linger_that_is_no_number_leaves_the_tunnel_open
     a, = pair
