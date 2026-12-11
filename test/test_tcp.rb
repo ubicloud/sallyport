@@ -134,6 +134,16 @@ class TestTCP < Minitest::Test
     assert listener.accept(timeout: 5)
   end
 
+  # The library takes the backlog as a C int, and holds it to the range
+  # from 1 to 128. Fiddle refuses an Integer past the range of an int with
+  # RangeError, before the library has it. This is the fault: a backlog of
+  # 2**31 or more, or of less than -2**31, raises where any other is taken.
+  def test_a_backlog_past_the_range_of_a_c_int_raises_range_error
+    a, = pair
+    [2**31 - 1, -2**31, 0, 129].each_with_index { |backlog, i| a.listen(7 + i, backlog: backlog).close }
+    [2**31, -2**31 - 1, 2**64].each { |backlog| assert_raises(RangeError) { a.listen(20, backlog: backlog) } }
+  end
+
   # A limit on descriptors holds for a whole process, so the accept runs
   # in a process of its own.
   def test_an_accept_with_no_descriptor_to_spare
