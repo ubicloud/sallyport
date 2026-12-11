@@ -413,28 +413,33 @@ make each such choice: a socket sends with each cap on its congestion
 window, and a segment that has no data and is no reset arrives also as
 the third duplicate ACK, with a FIN or without. So the second part goes
 both ways. Each outcome that the model allows at a step must be one that
-a socket made for the step comes to. The first part goes one way. In it
-two sockets come to more than four fifths of the steps that TLC wrote
-for them, and it goes on from a state once. It tells states apart
-without the clock, the estimate of the round-trip time and most of the
-congestion controller, so it can miss a state that those alone lead to.
-The second part comes to every step, but in a socket that the test made.
-What the model does not say of a socket is there as in a new socket,
-such as the congestion window. Only the buffers of a socket differ. They
-begin one octet into their storage, so that what they hold can go around
-the end of it, and in the second part the transmit buffer of a socket
-that sends begins at each place in its storage. Where no handshake can
-give the sizes of the model, the test sets the fields of its sockets to
-them: the MSS of a remote is 48 octets at the least, and a small buffer
-gets no window scale. The model has no clock, so the test shows nothing
-of how long a timer runs. So it does not show that the timer of a probe
-doubles its wait, or that a socket sends one challenge ACK in a second.
-The library sets no delay for an ACK, and the model has none. A segment
-goes from one socket to the other as the record that smoltcp has of it,
-and not in the form that it has on the wire. TLC takes for granted that
-a socket which has cause to send is dispatched, and that a timer which
-runs expires. That is the work of `Stack::poll` and of the thread that
-calls it, which the test does not reach.
+a socket made for the step comes to. The first part goes one way. It
+searches twice. In one search its sockets have no congestion controller,
+so that the caps give them each window that a controller could, and two
+sockets come to nearly all of the steps that TLC wrote for them. In the
+other its sockets have Cubic, as the sockets of the library do, so that
+the test fails where Cubic leaves a window too narrow for a step of the
+model. Each search goes on from a state once. It tells states apart
+without the clock, the estimate of the round-trip time and, but for the
+window of Cubic, the congestion controller, so it can miss a state that
+those alone lead to. The second part comes to every step, but in a
+socket that the test made. What the model does not say of a socket is
+there as in a new socket, such as the congestion window. Only the
+buffers of a socket differ. They begin one octet into their storage, so
+that what they hold can go around the end of it, and in the second part
+the transmit buffer of a socket that sends begins at each place in its
+storage. Where no handshake can give the sizes of the model, the test
+sets the fields of its sockets to them: the MSS of a remote is 48 octets
+at the least, and a small buffer gets no window scale. The model has no
+clock, so the test shows nothing of how long a timer runs. So it does
+not show that the timer of a probe doubles its wait, or that a socket
+sends one challenge ACK in a second. The library sets no delay for an
+ACK, and the model has none. A segment goes from one socket to the other
+as the record that smoltcp has of it, and not in the form that it has on
+the wire. TLC takes for granted that a socket which has cause to send is
+dispatched, and that a timer which runs expires. That is the work of
+`Stack::poll` and of the thread that calls it, which the test does not
+reach.
 
 A model is written in the source, as comments beside the code that each
 line describes:
