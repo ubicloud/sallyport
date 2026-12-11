@@ -39,6 +39,8 @@ LOGDIR = ARGV[2] || File.join(ROOT, "tmp/lossy")
 STALL = Float(ENV["LOSSY_STALL"] || 130)
 HOSTILE_MAX = Float(ENV["LOSSY_HOSTILE_MAX"] || 60)
 SCALE = Float(ENV["LOSSY_SCALE"] || 1)
+# The longest outage. One that the hostile period cuts short ends there.
+OUTAGE_MAX = Float(ENV["LOSSY_OUTAGE_MAX"] || 15)
 FileUtils.mkdir_p(LOGDIR)
 
 def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -67,7 +69,10 @@ Job = Struct.new(:id, :kind, :args, :start, :quiet, :began, :done, :progress, :e
                  :connect_s, :notes) do
   def header = format("J%015d", id)
   def touch = self.progress = now
-  def text = "job=#{id} kind=#{kind} #{args.map { |k, v| "#{k}=#{v}" }.join(",")} start=#{start.round(1)}"
+  def text
+    sizes = args.map { |k, v| "#{k}=#{v.is_a?(String) || v.is_a?(Array) ? v.size : v.is_a?(Float) ? v.round(2) : v}" }
+    "job=#{id} kind=#{kind} #{sizes.join(",")} start=#{start.round(1)}"
+  end
 end
 
 # Reading and writing that marks the job's progress.
@@ -240,7 +245,9 @@ KINDS = {
   },
   idle: {
     c: lambda { |j, c, a|
-      sleep a[:idle]
+      # A wait that the end of the stream cuts short, as a close of the
+      # tunnel brings.
+      c.wait_readable(a[:idle])
       Io.write(j, c, a[:d])
       Io.expect("reply", a[:e], Io.read_exact(j, c, a[:e].bytesize))
       c.close_write
@@ -304,7 +311,8 @@ class Round
     @rng = Random.new(seed)
     @dir = File.join(LOGDIR, "r#{seed}")
     FileUtils.mkdir_p(@dir)
-    @pending = Hash.new { |h, k| h[k] = Queue.new }
+    # A queue for each job, made before any thread looks for it.
+    @pending = {}
     @lock = Mutex.new
   end
 
@@ -326,7 +334,7 @@ class Round
     (r(2).zero? ? ab : ba)[:drop] = r(0.0..0.30) if r(1.0) < 0.3
     @hostile = r(15.0..HOSTILE_MAX)
     @outages = Array.new([0, 0, 1, 2, 3].sample(random: @rng)) do
-      [r(0.0..@hostile), %w[ab ba both].sample(random: @rng), r(0.5..15.0)]
+      [r(0.0..@hostile), %w[ab ba both].sample(random: @rng), r(0.5..OUTAGE_MAX)]
     end
     @ab, @ba = ab, ba
     @path_text = "hostile=#{@hostile.round(1)} ab=#{fmt(ab)} ba=#{fmt(ba)} " \
@@ -396,6 +404,7 @@ class Round
     threads_before = threads
     pick_path
     @jobs = pick_jobs
+    @jobs.each { |job| @pending[job.id] = Queue.new }
     say "round #{@seed} #{@path_text} jobs=#{@jobs.map { |j| j.kind }.tally.map { |k, v| "#{k}:#{v}" }.join(",")}"
     @abrupt = r(1.0) < 0.15
     start_world
@@ -443,6 +452,7 @@ class Round
     raise "no handshake through a clean path" unless @t.peers.first.alive?
 
     @acceptor = Thread.new { accept_loop }
+    @fds_started = fds
   end
 
   def accept_loop
@@ -451,7 +461,8 @@ class Round
       Thread.new do
         h = s.read(16)
         if h&.start_with?("J")
-          @pending[Integer(h[1..], 10)] << s
+          q = @pending[Integer(h[1..], 10)]
+          q ? q << s : s.close
         else
           s.close
         end
@@ -553,11 +564,15 @@ class Round
       closing = now
       @t.close(linger: linger)
       took = now - closing
+      # No connection is accepted after the close.
+      @pending.each_value(&:close)
       finding(self, "close-time", "close(linger: #{linger}) took #{took.round(2)} s") if took > linger + 2
-      workers.each do |w|
+      workers.each_with_index do |w, i|
+        job = @jobs[i]
+        # A job that had not begun is waiting for its time.
+        next w.kill if job.began.nil? || job.began > closing
         next if w.join([closing + linger + 15 - now, 0].max)
 
-        job = @jobs[workers.index(w)]
         finding(self, "hang-after-close", "#{job.text} has not ended #{(now - closing).round(1)} s after the tunnel " \
                                           "closed: #{w.backtrace&.first(3)&.join(" < ")}")
         [job.client, job.server].compact.each { |s| s.close rescue nil }
@@ -578,6 +593,7 @@ class Round
         finding(self, "stall", "#{job.text} #{describe(job.args)} has not ended #{(now - @clean_at).round(1)} s " \
                                "after the path turned clean; last progress #{(now - job.progress).round(1)} s ago " \
                                "client=#{!job.client.nil?} server=#{!job.server.nil?}")
+        job.notes << "stalled"
         [job.client, job.server].compact.each { |s| s.close rescue nil }
         w.join(5)
         break
@@ -589,6 +605,8 @@ class Round
 
   def judge(job)
     e = job.error or return
+    return if job.notes.include?("stalled")
+
     where = e.backtrace&.find { |l| l.include?("kernel.rb") }
     clean_for = (job.began + (job.connect_s || 0)) - @clean_at
     case e
@@ -612,7 +630,18 @@ class Round
   def check_drain
     deadline = now + 75
     sleep 0.2 until (n = @t.connections).zero? || now > deadline
-    return if n.zero?
+    if n.zero?
+      # Every connection has ended and every socket of a job is closed, so
+      # the tunnel's thread holds no descriptor for one.
+      deadline = now + 5
+      sleep 0.1 until fds.size <= @fds_started.size || now > deadline
+      live = fds
+      return if live.size <= @fds_started.size
+
+      snapshot("fds")
+      return finding(self, "fd-leak-live", "#{live.size - @fds_started.size} descriptors more than when the tunnel " \
+                                           "started: #{fd_kinds(live).to_a - fd_kinds(@fds_started).to_a}")
+    end
 
     snapshot("drain")
     finding(self, "drain", "#{n} connections left 75 s after every job ended")
@@ -640,7 +669,10 @@ class Round
     @t.close unless @t.closed?
     @acceptor&.join(5)
     @listener&.close
-    @pending.each_value { |q| q.pop(timeout: 0)&.close until q.empty? }
+    @pending.each_value do |q|
+      q.close
+      q.pop&.close until q.empty?
+    end
     begin
       Process.kill("TERM", -@kp)
       Process.wait(@kp)

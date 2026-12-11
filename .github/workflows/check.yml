@@ -14,10 +14,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {runner: ubicloud-standard-2-ubuntu-2404, seed: 101}
-          - {runner: ubicloud-standard-2-ubuntu-2404, seed: 102}
-          - {runner: ubicloud-standard-2-ubuntu-2404, seed: 103}
-          - {runner: ubicloud-standard-2-arm-ubuntu-2404, seed: 104}
+          - {runner: ubicloud-standard-2-ubuntu-2404, seed: 201, outage: 15, hostile: 60}
+          - {runner: ubicloud-standard-2-ubuntu-2404, seed: 202, outage: 15, hostile: 60}
+          # Outages past the keep-alive and the longest retransmission
+          # timeouts of both ends.
+          - {runner: ubicloud-standard-2-ubuntu-2404, seed: 203, outage: 110, hostile: 150}
+          - {runner: ubicloud-standard-2-arm-ubuntu-2404, seed: 204, outage: 15, hostile: 60}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -35,6 +37,7 @@ jobs:
       # The kernel's ring is in a network namespace, which takes root.
       - run: >-
           sudo env "PATH=$PATH" LOSSY_PRINT=1 LOSSY_BUDGET=1700
+          LOSSY_OUTAGE_MAX=${{ matrix.outage }} LOSSY_HOSTILE_MAX=${{ matrix.hostile }}
           timeout 2300 ruby -w -Ilib test/lossy/kernel.rb ${{ matrix.seed }} 100 tmp/lossy
       - if: always()
         uses: actions/upload-artifact@v4
