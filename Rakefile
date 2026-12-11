@@ -140,9 +140,12 @@ task conform: %w[tla:tools compile] do
   # unit test gives the code each of those states. Another test takes
   # each state of the pair that the model reaches before our end of the
   # pair is closed. Each must be one that the kernel was held in, unless
-  # it is inside a close.
+  # it is inside a close. A third gives the functions that decide what
+  # the loop does to a connection outside a pass each state in which
+  # the loop may do it.
   sh "tools/tla", "values", "conn", "Passes"
-  conform({"SALLYPORT_PASSES" => "tmp/tla/conn.Passes", **pairs},
+  sh "tools/tla", "values", "conn", "Stack"
+  conform({"SALLYPORT_PASSES" => "tmp/tla/conn.Passes", "SALLYPORT_STACK" => "tmp/tla/conn.Stack", **pairs},
           "cargo", "test", "--release", "--locked", "--manifest-path", "ext/sallyport/Cargo.toml", "conn::tests",
           "--", "--show-output")
   # TLC writes each step that the model `listen` has from each state that

@@ -34,12 +34,14 @@ pub mod status {
 }
 
 /// A connection is in one of these phases, and a phase holds what the
-/// connection has only then. Each time is read from the stack's clock.
-pub enum Phase {
+/// connection has only then. Each time is read from the stack's clock. A
+/// test gives a phase a pair of the model, which is why the pair is of a
+/// kind that `P` names.
+pub enum Phase<P = Pair> {
     /// The SYN is sent, and Ruby waits on its end of the pair for the
     /// status.
     Connecting {
-        pair: Pair,
+        pair: P,
         since: Duration,
     },
     /// The socket waits for the handshake that a SYN began. There is no
@@ -48,7 +50,7 @@ pub enum Phase {
         listener: u64,
         since: Duration,
     },
-    Open(Open),
+    Open(Open<P>),
     /// The connection is closed to Ruby and has no pair. Its socket stays
     /// until it has sent what it owes the peer, which it does in the turn
     /// that ended the connection.
@@ -56,8 +58,8 @@ pub enum Phase {
 }
 
 /// What an open connection has besides its socket.
-pub struct Open {
-    pub pair: Pair,
+pub struct Open<P = Pair> {
+    pub pair: P,
     /// When poll first reported a hangup on our end. Either Ruby has
     /// closed its end, or each side has shut down its writing, which poll
     /// does not tell apart. In both cases Ruby has no more to say, and
@@ -71,9 +73,9 @@ pub struct Open {
     pub tail: VecDeque<u8>,
 }
 
-impl Phase {
+impl<P> Phase<P> {
     /// Returns the phase of a connection that has just become open.
-    fn open(pair: Pair) -> Phase {
+    pub fn open(pair: P) -> Phase<P> {
         Phase::Open(Open { pair, left: None, wait: None, tail: VecDeque::new() })
     }
 }
@@ -396,6 +398,43 @@ pub fn step(mut phase: Phase, s: &mut Socket, mut ctl: Option<&mut Ctl>, now: Du
         Sock::abort(s);
     }
     Phase::Dead
+}
+
+// The stack's loop does three things to a connection outside a pass, which
+// the functions below decide. Each is beside its line of the model, and the
+// lines of the steps that use them are in tcp.rs.
+//
+// TLA-conn> \* orphan leaves the pair of a connection as Ruby leaves one that it
+// TLA-conn> \* closes. A connection that waits for its listener has no pair yet.
+// TLA-conn> Forsaken(t) == IF t.phase \in {"connecting", "open"} /\ Fault # "closes quietly" THEN P!Shut(t.p) ELSE t.p
+/// Leaves a connection as it would be if Ruby had closed its end, which is
+/// what Stack::orphan does to each connection when the tunnel is closing.
+/// To our end, the pair is then what a pair is whose other end Ruby has
+/// closed.
+pub fn forsake<P: PairCalls>(phase: &mut Phase<P>) {
+    if let Phase::Connecting { pair, .. } | Phase::Open(Open { pair, .. }) = phase {
+        pair.shut();
+    }
+}
+
+// TLA-conn> \* abort resets the socket of a connection that has not ended. That of a
+// TLA-conn> \* dead connection has its reset or its last ACK to send, or has sent it.
+// TLA-conn> Aborted(t) == IF t.phase = "dead" THEN t.k ELSE K!Abort(t.k)
+/// Has `abort` reset the socket of a connection that has not ended, which
+/// is what Stack::abort does to each connection when the linger is over.
+pub fn finish<P>(phase: &Phase<P>, abort: impl FnOnce()) {
+    if !matches!(phase, Phase::Dead) {
+        abort();
+    }
+}
+
+// TLA-conn> \* sweep removes a dead connection when its socket has sent what it owed.
+// TLA-conn> Swept(t) == t.phase = "dead" /\ ~K!Owes(t.k)
+/// Says whether Stack::sweep removes a connection: it is dead, and its
+/// socket owes the peer nothing. `owes` says whether the socket owes the
+/// peer a packet, and is asked only of a dead connection.
+pub fn swept<P>(phase: &Phase<P>, owes: impl FnOnce() -> bool) -> bool {
+    matches!(phase, Phase::Dead) && !owes()
 }
 
 // TLA-conn> \* A pass of carry is four steps, and each makes one kind of call on the
@@ -897,6 +936,21 @@ mod tests {
     // TLA-conn@95>                    to |-> Sight(Begin(s)), said |-> Begin(s).said, ready |-> FdReady(s),
     // TLA-conn@95>                    caps |-> [pair |-> PairCap, tx |-> TxCap, rx |-> RxCap]]}
     // TLA-conn@95>             [] OTHER -> {}
+    // TLA-conn@95> \* tools/tla writes the elements of Stack for the tests of what the loop
+    // TLA-conn@95> \* does to a connection outside a pass. Each names the act and the phase,
+    // TLA-conn@95> \* with what the act sees of the connection and what it leaves.
+    // TLA-conn@95> PairSight(p) == [f \in DOMAIN p \ {"quota"} |-> p[f]]
+    // TLA-conn@95> SockSight(k) == [f \in DOMAIN k \ {"quota"} |-> k[f]]
+    // TLA-conn@95> Stack ==
+    // TLA-conn@95>        (IF s.at = "idle" /\ ~s.closing /\ s.phase # "removed"
+    // TLA-conn@95>         THEN {[act |-> "orphan", phase |-> s.phase, from |-> PairSight(s.p), to |-> PairSight(Forsaken(s))]}
+    // TLA-conn@95>         ELSE {})
+    // TLA-conn@95>   \cup (IF s.at = "idle" /\ s.closing /\ s.phase # "removed"
+    // TLA-conn@95>         THEN {[act |-> "finish", phase |-> s.phase, from |-> SockSight(s.k), to |-> SockSight(Aborted(s))]}
+    // TLA-conn@95>         ELSE {})
+    // TLA-conn@95>   \cup (IF s.phase # "removed"
+    // TLA-conn@95>         THEN {[act |-> "sweep", phase |-> s.phase, owes |-> K!Owes(s.k), swept |-> Swept(s)]}
+    // TLA-conn@95>         ELSE {})
 
     /// Returns the byte at a place in a stream that the test moves. The
     /// model counts bytes, and the test numbers them, so that a byte that
@@ -1008,6 +1062,10 @@ mod tests {
                 (true, false) => Hangup::Yes,
                 (false, _) => Hangup::No,
             }
+        }
+
+        fn shut(&mut self) {
+            (self.from_shut, self.for_shut) = (true, true);
         }
     }
 
@@ -1125,41 +1183,62 @@ mod tests {
     /// ring that receives, the peer's stream begins at `rx_start`.
     fn sight(f: &HashMap<String, String>, side: &str, (tx_start, rx_start): (usize, usize)) -> Sight {
         let text = |name: &str| f[&format!("{side}.{name}")].clone();
+        let count = |name: &str| text(name).parse::<usize>().unwrap();
+        let mut pair = pair_at(f, &format!("{side}.pair"));
+        (pair.wrote, pair.cap) = (count("sock.tx") + count("pair.fromRuby"), f["caps.pair"].parse().unwrap());
+        let mut sock = sock_at(f, &format!("{side}.sock"));
+        (sock.sent, sock.tx_start, sock.rx_start) = (count("pair.forRuby") + count("sock.rx"), tx_start, rx_start);
+        (sock.tx_cap, sock.rx_cap) = (f["caps.tx"].parse().unwrap(), f["caps.rx"].parse().unwrap());
+        (pair, sock, text("left"), text("wait"), text("phase"))
+    }
+
+    /// Returns the pair of the model that is under `at` in a line of
+    /// TLC's file, with 0 for the end of Ruby's stream and for the size of
+    /// the pair.
+    fn pair_at(f: &HashMap<String, String>, at: &str) -> ModelPair {
+        let text = |name: &str| f[&format!("{at}.{name}")].clone();
         let flag = |name: &str| text(name) == "TRUE";
         let count = |name: &str| text(name).parse::<usize>().unwrap();
-        let pair = ModelPair {
+        ModelPair {
             said: Cell::new(None),
-            wrote: count("sock.tx") + count("pair.fromRuby"),
-            from_ruby: count("pair.fromRuby"),
-            for_ruby: count("pair.forRuby"),
-            from_shut: flag("pair.fromShut"),
-            for_shut: flag("pair.forShut"),
-            gone: text("pair.gone"),
-            err: flag("pair.err"),
-            done: flag("pair.done"),
-            deaf: flag("pair.deaf"),
-            told: flag("pair.told"),
-            cap: f["caps.pair"].parse().unwrap(),
-        };
-        let up = match text("sock.up").as_str() {
+            wrote: 0,
+            from_ruby: count("fromRuby"),
+            for_ruby: count("forRuby"),
+            from_shut: flag("fromShut"),
+            for_shut: flag("forShut"),
+            gone: text("gone"),
+            err: flag("err"),
+            done: flag("done"),
+            deaf: flag("deaf"),
+            told: flag("told"),
+            cap: 0,
+        }
+    }
+
+    /// Returns the socket of the model that is under `at` in a line of
+    /// TLC's file, with 0 for the end of the peer's stream, for the places
+    /// where the rings begin and for their sizes.
+    fn sock_at(f: &HashMap<String, String>, at: &str) -> ModelSock {
+        let text = |name: &str| f[&format!("{at}.{name}")].clone();
+        let count = |name: &str| text(name).parse::<usize>().unwrap();
+        let up = match text("up").as_str() {
             "open" => Up::Open,
             "ending" => Up::Ending,
             _ => Up::Ended,
         };
-        let sock = ModelSock {
-            sent: count("pair.forRuby") + count("sock.rx"),
-            tx_start,
-            rx_start,
+        ModelSock {
+            sent: 0,
+            tx_start: 0,
+            rx_start: 0,
             up,
-            down: flag("sock.down"),
-            tx: count("sock.tx"),
-            rx: count("sock.rx"),
-            cut: flag("sock.cut"),
-            owed: text("sock.owed"),
-            tx_cap: f["caps.tx"].parse().unwrap(),
-            rx_cap: f["caps.rx"].parse().unwrap(),
-        };
-        (pair, sock, text("left"), text("wait"), text("phase"))
+            down: text("down") == "TRUE",
+            tx: count("tx"),
+            rx: count("rx"),
+            cut: text("cut") == "TRUE",
+            owed: text("owed"),
+            tx_cap: 0,
+            rx_cap: 0,
+        }
     }
 
     /// The moment of each pass that the test makes.
@@ -1306,6 +1385,66 @@ mod tests {
         // `rake conform` stops unless a test prints that it held the code
         // to the file.
         println!("{} lines, held to {}", passes.lines().count(), std::path::Path::new(&path).display());
+    }
+
+    /// Returns a connection in a phase that the model names, with a pair
+    /// for the phases that have one.
+    fn planted<P>(name: &str, pair: P) -> Phase<P> {
+        match name {
+            "connecting" => Phase::Connecting { pair, since: Duration::ZERO },
+            "listening" => Phase::Listening { listener: 0, since: Duration::ZERO },
+            "open" => Phase::open(pair),
+            "dead" => Phase::Dead,
+            other => panic!("the model has no phase {other}"),
+        }
+    }
+
+    // The loop does three things to a connection outside a pass, and each
+    // is a function here: forsake when the tunnel closes, finish when the
+    // linger is over, and swept at the end of each turn. TLC writes the
+    // elements of Stack, and the test gives each function a pair and a
+    // socket of the model in each of those states.
+    #[test]
+    fn the_loop_does_what_the_model_says_to_a_connection_outside_a_pass() {
+        let Some(path) = std::env::var_os("SALLYPORT_STACK") else { return };
+        let lines = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+        assert!(lines.lines().count() > 100, "TLC reaches more states than {path:?} has");
+        for line in lines.lines() {
+            let f = fields(line);
+            match f["act"].as_str() {
+                "orphan" => {
+                    // A phase that has no pair leaves the pair of the
+                    // model as it was.
+                    let mut phase = planted(&f["phase"], pair_at(&f, "from"));
+                    forsake(&mut phase);
+                    let pair = match phase {
+                        Phase::Connecting { pair, .. } | Phase::Open(Open { pair, .. }) => pair,
+                        _ => pair_at(&f, "from"),
+                    };
+                    assert_eq!(pair, pair_at(&f, "to"), "orphan leaves the pair otherwise from {line}");
+                }
+                "finish" => {
+                    let mut sock = sock_at(&f, "from");
+                    finish(&planted(&f["phase"], ()), || sock.abort());
+                    assert_eq!(sock, sock_at(&f, "to"), "abort leaves the socket otherwise from {line}");
+                }
+                "sweep" => {
+                    let asked = Cell::new(false);
+                    let owes = || {
+                        asked.set(true);
+                        f["owes"] == "TRUE"
+                    };
+                    let gone = swept(&planted(&f["phase"], ()), owes);
+                    assert_eq!(gone.to_string().to_uppercase(), f["swept"], "sweep goes otherwise from {line}");
+                    assert!(
+                        !asked.get() || f["phase"] == "dead",
+                        "sweep asks the socket of a live connection in {line}"
+                    );
+                }
+                act => panic!("the model has no act {act}"),
+            }
+        }
+        println!("{} lines, held to {}", lines.lines().count(), std::path::Path::new(&path).display());
     }
 
     #[test]

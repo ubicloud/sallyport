@@ -110,10 +110,10 @@ pub enum Hangup {
     Unread,
 }
 
-/// carry and step make these calls on a pair, and no others. Pair has
-/// them for the kernel's socket pair. A test in conn.rs has them for a pair
-/// that is the record of the module "pair", and so holds carry and greet
-/// to the model.
+/// carry, step and forsake make these calls on a pair, and no others.
+/// Pair has them for the kernel's socket pair. A test in conn.rs has them
+/// for a pair that is the record of the module "pair", and so holds those
+/// functions to the model.
 pub trait PairCalls {
     fn say(&self, status: u8) -> bool;
     fn read(&mut self, buf: &mut [u8]) -> Took;
@@ -124,6 +124,7 @@ pub trait PairCalls {
     fn end(&mut self);
     fn told(&self) -> bool;
     fn hangup(&self) -> Hangup;
+    fn shut(&mut self);
 }
 
 /// Our end of the pair, and what it has said so far.
@@ -244,12 +245,6 @@ impl PairCalls for Pair {
             _ => Hangup::No,
         }
     }
-}
-
-impl Pair {
-    pub fn new(fd: OwnedFd) -> Pair {
-        Pair { fd, done: false, deaf: false, told: false }
-    }
 
     // TLA-pair> \* Pair::shut
     // TLA-pair> Shut(p) == [p EXCEPT !.fromShut = TRUE, !.forShut = TRUE]
@@ -258,8 +253,14 @@ impl Pair {
     /// written and then the end, a write is refused, and poll reports a
     /// hangup. Ruby reads what it was given and then the end, and a write
     /// by Ruby fails (`a_pair_that_we_shut_down_is_as_one_that_ruby_closed`).
-    pub fn shut(&self) {
+    fn shut(&mut self) {
         sys::shutdown(self.fd.as_raw_fd(), libc::SHUT_RDWR);
+    }
+}
+
+impl Pair {
+    pub fn new(fd: OwnedFd) -> Pair {
+        Pair { fd, done: false, deaf: false, told: false }
     }
 
     // TLA-pair> \* poll reports that there is something to read when a read would not say

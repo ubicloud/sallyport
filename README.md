@@ -191,7 +191,7 @@ socket.
 | `rake vpp`, then `sudo env "PATH=$PATH" ruby -Ilib -Itest test/test_vpp.rb` | The tests against VPP, which the task fetches as packages for Ubuntu 24.04. | root, ethtool |
 | `rake tla` | TLC on the TLA+ models. The task fetches TLC. | Java |
 | `rake tla:large` | TLC on the large variants of the models, which takes about a quarter of an hour on thirty cores. | Java |
-| `rake conform` | A socket pair of the kernel, in each state of the module `pair` that a test can bring about, and a listener's socket pair, in each state of the module `ctl` that the model `ctls` reaches. Then the code that begins a connection and moves its bytes, in every state that TLC reaches of the model of it. Then the listener of the stack, in each state of the model `listen` that a test can bring about. Then the threads of a tunnel, in each step of the model `wake` that a test can bring about, and Ruby's part of those steps. Then the sockets of the copy of smoltcp, which may do only what TLC says that the model `ack` allows. | Java, Cargo |
+| `rake conform` | A socket pair of the kernel, in each state of the module `pair` that a test can bring about, and a listener's socket pair, in each state of the module `ctl` that the model `ctls` reaches. Then the code that begins a connection and moves its bytes, in every state that TLC reaches of the model of it, and the code that decides what the loop does to a connection outside a pass. Then the listener of the stack, in each state of the model `listen` that a test can bring about. Then the threads of a tunnel, in each step of the model `wake` that a test can bring about, and Ruby's part of those steps. Then the sockets of the copy of smoltcp, which may do only what TLC says that the model `ack` allows. | Java, Cargo |
 | `rake vendored` | The tests that smoltcp and boringtun have of their own, on the copies in `ext/sallyport/vendor`. First `rake deviations` checks that each change of a copy is of a deviation that has a class, and that the copies are laid out as rustfmt lays them out. | Cargo, the whole history |
 
 The tests against another implementation put it in a ring. A test writes
@@ -346,6 +346,16 @@ the socket is reset. In each state of a handshake and of an open
 connection, the test also holds whether `poll` returns for the
 connection. That follows from what the code asks of poll and what `pair`
 says that poll reports, and it must be what the model has.
+
+The loop of the stack does three things to a connection outside a pass,
+and a function decides each of them. When the tunnel closes, `forsake`
+leaves the pair as Ruby leaves one that it closes. When the linger is
+over, `finish` resets the socket of a connection that has not ended. At
+the end of each turn, `swept` says whether the connection goes. `rake
+conform` has TLC write, for each state in which the loop may do one of
+these, what the model says of it. A unit test gives the function a pair
+or a socket that is a record of the model, and the outcome must be the
+one that the model has.
 
 The listener of the stack is held to `listen` by a test of real sockets.
 `rake conform` has TLC write each step that the model has from each

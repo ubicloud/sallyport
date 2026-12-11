@@ -9,7 +9,7 @@
 //! turns each connection. conn.rs has what one connection does in a turn.
 
 use crate::config::Config;
-use crate::conn::{status, step, Open, Phase};
+use crate::conn::{finish, forsake, status, step, swept, Phase};
 use crate::ctl::Ctl;
 use crate::packet::{ends, rst, syn, without_sack};
 use crate::pair::{Pair, PairCalls};
@@ -108,9 +108,10 @@ struct Conn {
     watched: Option<(RawFd, libc::c_short)>,
 }
 
-// The model "conn" is in conn.rs. Some of its lines are in this file,
-// beside what the loop does for each connection: in poll, turn, orphan,
-// abort and sweep.
+// The model "conn" is in conn.rs, with the functions that decide what
+// orphan, abort and sweep do to one connection. Some of its lines are in
+// this file, beside what the loop does for each connection: in poll,
+// turn, orphan, abort and sweep.
 
 /// A SYN to a port meets one of these.
 enum Welcome {
@@ -587,13 +588,11 @@ impl Stack {
         self.sweep();
     }
 
-    // TLA-conn> \* The tunnel is closing. orphan shuts down each pair both ways, and
-    // TLA-conn> \* leaves no listener. The loop turns at once.
+    // TLA-conn> \* The tunnel is closing. orphan leaves no listener, and gives every
+    // TLA-conn> \* connection cause for a pass, so the loop turns at once.
     // TLA-conn> Orphan == /\ s.at = "idle" /\ ~s.closing /\ s.phase # "removed"
     // TLA-conn>           /\ s' = [s EXCEPT !.closing = TRUE, !.kick = TRUE,
-    // TLA-conn>                             !.listens = @ /\ s.phase # "listening",
-    // TLA-conn>                             !.p = IF s.phase \in {"connecting", "open"} /\ Fault # "closes quietly"
-    // TLA-conn>                                   THEN P!Shut(@) ELSE @]
+    // TLA-conn>                             !.listens = @ /\ s.phase # "listening", !.p = Forsaken(s)]
     /// Stops the listening, and leaves every connection as it would be if
     /// Ruby had closed its end. The tunnel is closing.
     pub fn orphan(&mut self) {
@@ -603,11 +602,7 @@ impl Stack {
         self.closing = true;
         for c in &mut self.conns {
             c.cause = true;
-            // To our end, the pair is then what a pair is whose other
-            // end Ruby has closed.
-            if let Phase::Connecting { pair, .. } | Phase::Open(Open { pair, .. }) = &c.phase {
-                pair.shut();
-            }
+            forsake(&mut c.phase);
         }
     }
 
@@ -617,16 +612,15 @@ impl Stack {
         self.conns.is_empty()
     }
 
-    // TLA-conn> \* The linger is over. abort resets a connection that has not ended. The
-    // TLA-conn> \* poll that follows sends what every socket owes, and the thread ends.
+    // TLA-conn> \* The linger is over. The poll that follows abort sends what every
+    // TLA-conn> \* socket owes, and the thread ends.
     // TLA-conn> Finish == /\ s.at = "idle" /\ s.closing /\ s.phase # "removed"
-    // TLA-conn>           /\ LET k == IF s.phase = "dead" THEN s.k ELSE K!Abort(s.k)
-    // TLA-conn>              IN s' = [s EXCEPT !.phase = "removed", !.k = K!Sent(k)]
+    // TLA-conn>           /\ s' = [s EXCEPT !.phase = "removed", !.k = K!Sent(Aborted(s))]
     /// Resets every connection that has not ended. The resets leave at
     /// the next poll.
     pub fn abort(&mut self) {
-        for c in self.conns.iter().filter(|c| !matches!(c.phase, Phase::Dead)) {
-            Sock::abort(self.sockets.get_mut::<Socket>(c.handle));
+        for c in &self.conns {
+            finish(&c.phase, || Sock::abort(self.sockets.get_mut::<Socket>(c.handle)));
         }
     }
 
@@ -705,10 +699,8 @@ impl Stack {
         }
     }
 
-    // TLA-conn> \* sweep removes a dead connection when its socket has sent what it owed.
-    // TLA-conn> \* It does not wait for what the other sockets have to send.
-    // TLA-conn> Sweep == /\ s.phase = "dead" /\ ~K!Owes(s.k) /\ Fault # "waits for the others"
-    // TLA-conn>          /\ s' = [s EXCEPT !.phase = "removed"]
+    // TLA-conn> \* sweep does not wait for what the other sockets have to send.
+    // TLA-conn> Sweep == Swept(s) /\ Fault # "waits for the others" /\ s' = [s EXCEPT !.phase = "removed"]
     /// Removes each dead connection whose socket owes the peer nothing.
     /// The socket has just sent the packet that it owed, if it owed one,
     /// so the socket of a connection that ended in this turn goes in this
@@ -716,7 +708,7 @@ impl Stack {
     fn sweep(&mut self) {
         let (sockets, ports, cx) = (&mut self.sockets, &mut self.local_ports, self.iface.context());
         self.conns.retain(|c| {
-            if !matches!(c.phase, Phase::Dead) || Sock::owes(sockets.get::<Socket>(c.handle), cx) {
+            if !swept(&c.phase, || Sock::owes(sockets.get::<Socket>(c.handle), cx)) {
                 return true;
             }
             sockets.remove(c.handle);
