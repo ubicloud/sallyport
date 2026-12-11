@@ -941,7 +941,11 @@ mod tests {
     // TLA-conn@95>             [] OTHER -> {}
     // TLA-conn@95> \* tools/tla writes the elements of Stack for the tests of what the loop
     // TLA-conn@95> \* does to a connection outside a pass. Each names the act and the phase,
-    // TLA-conn@95> \* with what the act sees of the connection and what it leaves.
+    // TLA-conn@95> \* with what the act sees of the connection and what it leaves. A test
+    // TLA-conn@95> \* in conn.rs holds forsake, finish and swept to the lines of orphan,
+    // TLA-conn@95> \* finish and sweep. One in tcp.rs holds the stack to the lines of
+    // TLA-conn@95> \* dispatch, finish and sweep: the poll of a turn, with the sweep after
+    // TLA-conn@95> \* it, abort, with the poll after it, and the sweep.
     // TLA-conn@95> PairSight(p) == [f \in DOMAIN p \ {"quota"} |-> p[f]]
     // TLA-conn@95> SockSight(k) == [f \in DOMAIN k \ {"quota"} |-> k[f]]
     // TLA-conn@95> Stack ==
@@ -952,7 +956,11 @@ mod tests {
     // TLA-conn@95>         THEN {[act |-> "finish", phase |-> s.phase, from |-> SockSight(s.k), to |-> SockSight(Aborted(s))]}
     // TLA-conn@95>         ELSE {})
     // TLA-conn@95>   \cup (IF s.phase # "removed"
-    // TLA-conn@95>         THEN {[act |-> "sweep", phase |-> s.phase, owes |-> K!Owes(s.k), swept |-> Swept(s)]}
+    // TLA-conn@95>         THEN {[act |-> "sweep", phase |-> s.phase, from |-> SockSight(s.k), swept |-> Swept(s)]}
+    // TLA-conn@95>         ELSE {})
+    // TLA-conn@95>   \cup (IF s.at = "idle" /\ s.phase # "removed" /\ K!Owes(s.k)
+    // TLA-conn@95>         THEN {[act |-> "dispatch", phase |-> s.phase, from |-> SockSight(s.k),
+    // TLA-conn@95>                to |-> SockSight(K!Sent(s.k)), swept |-> Swept([s EXCEPT !.k = K!Sent(@)])]}
     // TLA-conn@95>         ELSE {})
 
     /// Returns the byte at a place in a stream that the test moves. The
@@ -1412,9 +1420,13 @@ mod tests {
         let Some(path) = std::env::var_os("SALLYPORT_STACK") else { return };
         let lines = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
         assert!(lines.lines().count() > 100, "TLC reaches more states than {path:?} has");
+        let mut held = 0;
         for line in lines.lines() {
             let f = fields(line);
+            held += 1;
             match f["act"].as_str() {
+                // A test in tcp.rs holds the stack to these.
+                "dispatch" => held -= 1,
                 "orphan" => {
                     // A phase that has no pair leaves the pair of the
                     // model as it was.
@@ -1435,7 +1447,7 @@ mod tests {
                     let asked = Cell::new(false);
                     let owes = || {
                         asked.set(true);
-                        f["owes"] == "TRUE"
+                        f["from.owed"] != "none"
                     };
                     let gone = swept(&planted(&f["phase"], ()), owes);
                     assert_eq!(gone.to_string().to_uppercase(), f["swept"], "sweep goes otherwise from {line}");
@@ -1447,7 +1459,7 @@ mod tests {
                 act => panic!("the model has no act {act}"),
             }
         }
-        println!("{} lines, held to {}", lines.lines().count(), std::path::Path::new(&path).display());
+        println!("{held} lines of orphan, finish and sweep, held to {}", std::path::Path::new(&path).display());
     }
 
     #[test]

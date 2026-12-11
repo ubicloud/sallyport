@@ -835,7 +835,7 @@ mod tests {
     use super::*;
     use crate::config;
     use crate::conn::{FIN_WAIT, SYN_WAIT};
-    use crate::sock::{RECV_BUF, SEND_BUF, TCP_TIMEOUT};
+    use crate::sock::{Opening, SockCalls, RECV_BUF, SEND_BUF, TCP_TIMEOUT};
     use crate::tlc::fields;
     use smoltcp::socket::tcp;
     use smoltcp::time::Duration as SDuration;
@@ -3125,5 +3125,354 @@ mod tests {
         // `rake conform` stops unless a test prints that it held the stack
         // to the file.
         println!("{} lines, held to {}", text.lines().count(), std::path::Path::new(&path).display());
+    }
+
+    // Each turn of the loop has every socket send what it owes, and then
+    // removes each dead connection whose socket owes nothing. When the
+    // linger is over, abort resets each connection that has not ended,
+    // and the poll after it sends the resets. TLC writes what the model
+    // conn says of each, in each state in which the loop may do it, as
+    // lines of Stack. The test brings a socket of smoltcp to the state of
+    // each such line, with a peer that is another stack, and then has
+    // the stack act.
+
+    /// A stack A with three connections, and its peer, a stack B that made
+    /// them. The test brings the last of A's connections to a state. The
+    /// first is open, and is reset where the stack acts. The second is
+    /// dead, and its socket has sent its reset and owes nothing, so that
+    /// each sweep removes it. So the stack is seen to act on each socket
+    /// that it must act on, and not on one alone. Once the first two are
+    /// open, A takes in packets and sends, but makes no pass, so its
+    /// sockets stay as the test leaves them.
+    struct Shaped {
+        a: Stack,
+        b: Stack,
+        /// Ruby writes on this end of B's last connection, and shuts it.
+        ruby: UnixStream,
+        /// Ruby holds these ends of the first two connections, on B and on
+        /// A.
+        _others: [(UnixStream, UnixStream); 2],
+        _listener: UnixDatagram,
+        /// Holds what Sock::new takes out of a socket in TIME-WAIT, where
+        /// the phase has no tail, so that what the test sees of the socket
+        /// does not change it.
+        spare: VecDeque<u8>,
+    }
+
+    impl Shaped {
+        /// Brings A's last connection to a state of the module "sock", the
+        /// one that a line of Stack has under `at`. Where A has queued its
+        /// FIN and the FIN of the peer has come, `peer_first` has the peer
+        /// end its stream before A does, which leaves A in LAST-ACK and not
+        /// in CLOSING. A then sends its FIN with the ACK that it owes. Where
+        /// the peer has also acknowledged A's FIN, `peer_first` leaves A in
+        /// CLOSED and not in TIME-WAIT.
+        fn new(f: &HashMap<String, String>, at: &str, peer_first: bool) -> Shaped {
+            let text = |name: &str| f[&format!("{at}.{name}")].clone();
+            let flag = |name: &str| text(name) == "TRUE";
+            let count = |name: &str| text(name).parse::<usize>().unwrap();
+            let mut t = Shaped::begin();
+            if flag("pending") {
+                if f["phase"] == "connecting" {
+                    // A makes the connection, and its SYN is lost.
+                    drop(connect(&mut t.a, B, 9));
+                } else {
+                    // B begins the handshake, and the answer of A is lost.
+                    t.b.turn();
+                    t.give_a();
+                }
+                t.send_a(false);
+                return t;
+            }
+            t.handshake();
+            let bytes: Vec<u8> = (0..4).map(byte).collect();
+            if count("rx") > 0 {
+                t.ruby.write_all(&bytes[..count("rx")]).unwrap();
+                t.b.turn();
+                t.give_a();
+                t.send_a(true);
+            }
+            if count("tx") > 0 {
+                // A sends bytes that B never takes.
+                t.socket().send_slice(&bytes[..count("tx")]).unwrap();
+                t.send_a(false);
+            }
+            let peer_fin = |t: &mut Shaped| {
+                t.ruby.shutdown(Shutdown::Write).unwrap();
+                t.b.turn();
+                t.give_a();
+            };
+            let cut = Shaped::cuts(f, at);
+            let peer_first = peer_first && Shaped::crosses(f, at);
+            if peer_first {
+                peer_fin(&mut t);
+            }
+            // A connection that is cut has no stream to end.
+            if !cut {
+                match text("up").as_str() {
+                    // A's FIN is lost.
+                    "ending" => {
+                        t.socket().close();
+                        if !peer_first {
+                            t.send_a(false);
+                        }
+                    }
+                    // B acknowledges A's FIN.
+                    "ended" => {
+                        t.socket().close();
+                        t.send_a(true);
+                        t.b.turn();
+                        t.give_a();
+                    }
+                    _ => {}
+                }
+            }
+            if flag("fin") && !peer_first {
+                peer_fin(&mut t);
+            }
+            if cut {
+                if flag("gone") && text("owed") == "none" {
+                    // B resets the connection.
+                    let handle = t.b.conns.last().unwrap().handle;
+                    Sock::abort(t.b.sockets.get_mut::<Socket>(handle));
+                    t.b.poll();
+                    t.give_a();
+                } else {
+                    // A aborts it, or it times out, which leaves the socket
+                    // as an abort does.
+                    Sock::abort(t.socket());
+                }
+            }
+            if text("owed") == "none" {
+                t.send_a(false);
+            }
+            t
+        }
+
+        /// Says whether the test cuts the connection of a line's socket.
+        /// An abort leaves a socket whose two streams have ended as it
+        /// was, so one that is cut and owes an ACK was left so, and the
+        /// test ends its streams.
+        fn cuts(f: &HashMap<String, String>, at: &str) -> bool {
+            f[&format!("{at}.cut")] == "TRUE" && f[&format!("{at}.owed")] != "ack"
+        }
+
+        /// Says whether the FINs of a line's socket may cross, as
+        /// `peer_first` has them cross: the socket has queued its FIN and
+        /// has taken the FIN of the peer, and the peer has not acknowledged
+        /// the socket's FIN or the socket owes nothing.
+        fn crosses(f: &HashMap<String, String>, at: &str) -> bool {
+            let text = |name: &str| f[&format!("{at}.{name}")].as_str();
+            text("fin") == "TRUE"
+                && !Shaped::cuts(f, at)
+                && (text("up") == "ending" || text("up") == "ended" && text("owed") == "none")
+        }
+
+        /// Makes the two stacks and two connections from B that are open on
+        /// A, and has B begin another. A resets the second, which is then
+        /// dead, and B takes the reset.
+        fn begin() -> Shaped {
+            let (mut a, mut b) = (stack(A), stack(B));
+            let listener = listen(&mut a, 7, 4);
+            assert_eq!(message(&listener), Some(vec![status::OK]));
+            let theirs = [connect(&mut b, A, 7), connect(&mut b, A, 7)];
+            settle(&mut a, &mut b);
+            let _others = theirs.map(|mut theirs| {
+                assert_eq!(read(&mut theirs), (vec![status::OK], false));
+                (theirs, accept(&listener))
+            });
+            let spent = a.conns[1].handle;
+            Sock::abort(a.sockets.get_mut::<Socket>(spent));
+            a.conns[1].phase = Phase::Dead;
+            a.poll();
+            while let Some(packet) = a.transmit() {
+                b.receive(packet);
+            }
+            let ruby = connect(&mut b, A, 7);
+            Shaped { a, b, ruby, _others, _listener: listener, spare: VecDeque::new() }
+        }
+
+        /// Makes the handshake of a connection that B has begun.
+        fn handshake(&mut self) {
+            self.b.turn();
+            self.give_a();
+            self.send_a(true);
+            self.b.turn();
+            self.give_a();
+        }
+
+        /// Gives A what B has sent, and has A take it in.
+        fn give_a(&mut self) {
+            while let Some(packet) = self.b.transmit() {
+                self.a.receive(packet);
+            }
+            self.a.ingress();
+        }
+
+        /// Has A send what it has to send, and gives it to B or loses it.
+        fn send_a(&mut self, delivered: bool) {
+            self.a.poll();
+            while let Some(packet) = self.a.transmit() {
+                if delivered {
+                    self.b.receive(packet);
+                }
+            }
+        }
+
+        fn socket(&mut self) -> &mut Socket {
+            let handle = self.a.conns.last().unwrap().handle;
+            self.a.sockets.get_mut::<Socket>(handle)
+        }
+
+        /// Returns the socket of A's first connection, which is open.
+        fn other(&mut self) -> &mut Socket {
+            let handle = self.a.conns[0].handle;
+            self.a.sockets.get_mut::<Socket>(handle)
+        }
+
+        /// Puts A's last connection in a phase that the model names.
+        fn plant(&mut self, name: &str) {
+            let (ours, _) = sys::socketpair(libc::SOCK_STREAM).unwrap();
+            let clock = self.a.clock;
+            self.a.conns.last_mut().unwrap().phase = match name {
+                "connecting" => Phase::Connecting { pair: Pair::new(ours), since: clock },
+                "listening" => Phase::Listening { listener: self.a.listeners[0].id, since: clock },
+                "open" => Phase::open(Pair::new(ours)),
+                "dead" => Phase::Dead,
+                other => panic!("the model has no phase {other}"),
+            };
+        }
+
+        /// Returns what the module "sock" has of the socket of A's last
+        /// connection, as far as the code can see it. Of a socket whose
+        /// handshake is not over, the code asks only how the handshake
+        /// stands. Of one whose two streams have ended, it asks nothing of
+        /// the peer's FIN. Nor can it tell whether such a connection was
+        /// cut: smoltcp has the socket in CLOSED once the peer acknowledges
+        /// the FIN in LAST-ACK, as it has one that is cut, and an abort
+        /// leaves one in TIME-WAIT as it is. smoltcp keeps what a socket
+        /// that is cut held for the peer, but sends none of it.
+        fn seen(&mut self) -> BTreeMap<&'static str, String> {
+            let flag = |b: bool| b.to_string().to_uppercase();
+            let c = self.a.conns.last_mut().unwrap();
+            let s = self.a.sockets.get_mut::<Socket>(c.handle);
+            let tail = match &mut c.phase {
+                Phase::Open(open) => &mut open.tail,
+                _ => &mut self.spare,
+            };
+            let (up, down) = {
+                let sock = Sock::new(s, tail);
+                (format!("{:?}", sock.up()).to_lowercase(), flag(sock.down_open()))
+            };
+            let state = s.state();
+            let closed = state == tcp::State::Closed;
+            let pending = Sock::opening(s) == Opening::Pending;
+            let owed = match (Sock::owes(s, self.a.iface.context()), closed) {
+                (false, _) => "none",
+                (true, true) => "rst",
+                (true, false) => "ack",
+            };
+            let mut seen = BTreeMap::from([
+                ("pending", flag(pending)),
+                ("owed", owed.to_string()),
+                ("rx", (s.recv_queue() + tail.len()).to_string()),
+                ("tx", if closed { 0 } else { s.send_queue() }.to_string()),
+            ]);
+            if !pending {
+                seen.extend([("up", up), ("down", down)]);
+            }
+            if !pending && !matches!(state, tcp::State::TimeWait | tcp::State::Closed) {
+                let fin = matches!(state, tcp::State::CloseWait | tcp::State::LastAck | tcp::State::Closing);
+                seen.insert("fin", flag(fin));
+            }
+            seen
+        }
+    }
+
+    /// Returns what a line of Stack has under `at` of the fields that a
+    /// socket shows.
+    fn wanted(
+        f: &HashMap<String, String>,
+        at: &str,
+        seen: &BTreeMap<&'static str, String>,
+    ) -> BTreeMap<&'static str, String> {
+        seen.keys().map(|name| (*name, f[&format!("{at}.{name}")].clone())).collect()
+    }
+
+    /// Says whether a packet is a segment that acknowledges, with no
+    /// bytes, and with no flag but ACK or FIN.
+    fn is_ack(packet: &[u8]) -> bool {
+        let header = 20 + 4 * usize::from(packet[32] >> 4);
+        packet[33] & 0x10 != 0 && packet[33] & 0x06 == 0 && packet.len() == header
+    }
+
+    #[test]
+    fn the_stack_sends_and_resets_as_the_model_says_in_every_state_that_tlc_reaches() {
+        // `rake conform` names the file that TLC wrote.
+        let Some(path) = std::env::var_os("SALLYPORT_STACK") else { return };
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+        let mut held = 0;
+        for line in text.lines() {
+            let f = fields(line);
+            let act = f["act"].as_str();
+            if !["dispatch", "finish", "sweep"].contains(&act) {
+                continue;
+            }
+            for peer_first in if Shaped::crosses(&f, "from") { vec![false, true] } else { vec![false] } {
+                let mut t = Shaped::new(&f, "from", peer_first);
+                t.plant(&f["phase"]);
+                let seen = t.seen();
+                assert_eq!(seen, wanted(&f, "from", &seen), "the test brings the socket otherwise to {line}");
+                let (first, spent, last) = (t.a.conns[0].id, t.a.conns[1].id, t.a.conns.last().unwrap().id);
+                let port = Sock::peer(t.other()).unwrap().port;
+                // The first connection has a reset to send where the stack
+                // sweeps, and the sweep does not wait for it. The second is
+                // dead and owes nothing, and the sweep removes it. Where the
+                // stack sends, it sends the reset and what the line has.
+                // The model has the poll after abort send the packet that
+                // the socket then owes.
+                let kept = |a: &Stack, id| a.conns.iter().any(|c| c.id == id);
+                if act == "sweep" {
+                    Sock::abort(t.other());
+                    t.a.sweep();
+                    assert!(kept(&t.a, first), "the stack removes a connection that is open, in {line}");
+                    assert!(!kept(&t.a, spent), "the stack keeps a dead connection that owes nothing, in {line}");
+                    assert_eq!(!kept(&t.a, last), f["swept"] == "TRUE", "the stack sweeps otherwise from {line}");
+                    continue;
+                }
+                let owed = if act == "dispatch" {
+                    Sock::abort(t.other());
+                    t.a.poll();
+                    t.a.sweep();
+                    assert!(!kept(&t.a, spent), "the stack keeps a dead connection that owes nothing, in {line}");
+                    f["from.owed"].clone()
+                } else {
+                    t.a.abort();
+                    t.a.poll();
+                    f["to.owed"].clone()
+                };
+                // The peer's port tells which connection a packet is of.
+                let (other, sent): (Vec<Vec<u8>>, Vec<Vec<u8>>) = std::iter::from_fn(|| t.a.transmit())
+                    .partition(|packet| u16::from_be_bytes([packet[22], packet[23]]) == port);
+                assert!(other.len() == 1 && is_reset(&other[0]), "the stack does not reset the first, from {line}");
+                let right = match owed.as_str() {
+                    "rst" => sent.len() == 1 && is_reset(&sent[0]),
+                    "ack" => sent.len() == 1 && is_ack(&sent[0]),
+                    _ => sent.is_empty(),
+                };
+                assert!(right, "the stack sends {} packets where the socket owes {owed}, from {line}", sent.len());
+                let gone = !kept(&t.a, last);
+                assert_eq!(gone, act == "dispatch" && f["swept"] == "TRUE", "the stack sweeps otherwise from {line}");
+                if !gone {
+                    let seen = t.seen();
+                    let mut want = wanted(&f, "to", &seen);
+                    want.insert("owed", "none".into());
+                    assert_eq!(seen, want, "the socket is left otherwise from {line}");
+                }
+            }
+            held += 1;
+        }
+        assert!(held > 50, "TLC reaches more states than {path:?} has");
+        println!("{held} lines of dispatch, finish and sweep, held to {}", std::path::Path::new(&path).display());
     }
 }

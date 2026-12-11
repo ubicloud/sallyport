@@ -193,7 +193,7 @@ socket.
 | `rake vpp`, then `sudo env "PATH=$PATH" ruby -Ilib -Itest test/test_vpp.rb` | The tests against VPP, which the task fetches as packages for Ubuntu 24.04. | root, ethtool |
 | `rake tla` | TLC on the TLA+ models. The task fetches TLC. | Java |
 | `rake tla:large` | TLC on the large variants of the models, which takes about a quarter of an hour on thirty cores. | Java |
-| `rake conform` | A socket pair of the kernel, in each state of the module `pair` that a test can bring about, and a listener's socket pair, in each state of the module `ctl` that the model `ctls` reaches. Then the code that begins a connection and moves its bytes, in every state that TLC reaches of the model of it, and the code that decides what the loop does to a connection outside a pass. Then the listener of the stack, in each state of the model `listen` that a test can bring about. Then the threads of a tunnel, in each step of the model `wake` that a test can bring about, and Ruby's part of those steps. Then the sockets of the copy of smoltcp, which may do only what TLC says that the model `ack` allows. | Java, Cargo |
+| `rake conform` | A socket pair of the kernel, in each state of the module `pair` that a test can bring about, and a listener's socket pair, in each state of the module `ctl` that the model `ctls` reaches. Then the code that begins a connection and moves its bytes, in every state that TLC reaches of the model of it, and the code that decides what the loop does to a connection outside a pass. Then the stack with sockets of smoltcp, in each state in which the loop sends what a socket owes, removes a connection or resets it. Then the listener of the stack, in each state of the model `listen` that a test can bring about. Then the threads of a tunnel, in each step of the model `wake` that a test can bring about, and Ruby's part of those steps. Then the sockets of the copy of smoltcp, which may do only what TLC says that the model `ack` allows. | Java, Cargo |
 | `rake vendored` | The tests that smoltcp and boringtun have of their own, on the copies in `ext/sallyport/vendor`. First `rake deviations` checks that each change of a copy is of a deviation that has a class, and that the copies are laid out as rustfmt lays them out. | Cargo, the whole history |
 
 The tests against another implementation put it in a ring. A test writes
@@ -358,6 +358,21 @@ conform` has TLC write, for each state in which the loop may do one of
 these, what the model says of it. A unit test gives the function a pair
 or a socket that is a record of the model, and the outcome must be the
 one that the model has.
+
+A test of real sockets holds the stack itself to the lines of `finish`
+and `swept`, and to lines of what `poll` sends at the end of a turn. For
+each line, it brings a socket of smoltcp to the state that the line has,
+with another stack as its peer, and gives the connection the line's
+phase. The stack has two other connections before it: one that is open,
+and one that is dead and whose socket owes nothing. The stack then sends
+what its sockets owe, and sweeps. Or it resets what has not ended, as at
+the end of the linger, and sends. Or it sweeps alone. The packet that
+the stack sends for the connection, the socket afterwards, and whether
+the connection is gone must be what the model has. The open connection
+has a reset to send, which the stack must send, and the sweep must not
+wait for it. The sweep must remove the dead connection. Where the two
+ends may have ended their streams in either order, the test brings the
+socket to the state of smoltcp that each order leaves.
 
 The listener of the stack is held to `listen` by a test of real sockets.
 `rake conform` has TLC write each step that the model has from each
@@ -526,7 +541,8 @@ as the record that smoltcp has of it, and not in the form that it has on
 the wire. TLC takes for granted that a socket which has cause to send is
 dispatched, and that a timer which runs expires. That is the work of
 `Stack::poll` and of the thread that calls it, which the test does not
-reach.
+reach. The test that holds the stack to `conn` shows that `poll` sends
+the ACK or the reset that a socket owes.
 
 A model is written in the source, as comments beside the code that each
 line describes:

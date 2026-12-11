@@ -148,6 +148,12 @@ task conform: %w[tla:tools compile] do
   conform({"SALLYPORT_PASSES" => "tmp/tla/conn.Passes", "SALLYPORT_STACK" => "tmp/tla/conn.Stack", **pairs},
           "cargo", "test", "--release", "--locked", "--manifest-path", "ext/sallyport/Cargo.toml", "conn::tests",
           "--", "--show-output")
+  # A unit test brings a socket of smoltcp to each state in which the
+  # loop sends what the socket owes, sweeps the connection or resets it,
+  # and holds the stack to what the model says that it does then.
+  conform({"SALLYPORT_STACK" => "tmp/tla/conn.Stack"},
+          "cargo", "test", "--release", "--locked", "--manifest-path", "ext/sallyport/Cargo.toml",
+          "tcp::tests::the_stack_", "--", "--show-output")
   # TLC writes each step that the model `listen` has from each state that
   # it reaches, with the states that the step may lead to. A unit test
   # plays peers and Ruby against a stack that listens, and holds it to
