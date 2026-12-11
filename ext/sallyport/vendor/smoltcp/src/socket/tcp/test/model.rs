@@ -31,12 +31,12 @@
 //! its remote has room for. It says of the duplicate ACKs that a socket has
 //! had only whether they are three. So in each part a socket sends with no
 //! cap on its congestion window, and with each cap that leaves room for
-//! fewer octets. An ACK that has no data arrives also as the third
-//! duplicate ACK. In the second part, the transmit buffer of a socket that
-//! sends begins at each place in its storage, since a segment ends where
-//! the storage does. So the second part goes both ways: each outcome that
-//! the model allows at a step must be one that a socket made for the step
-//! comes to.
+//! fewer octets. A segment that has no data and is no reset arrives also
+//! as the third duplicate ACK, with a FIN or without. In the second part,
+//! the transmit buffer of a socket that sends begins at each place in its
+//! storage, since a segment ends where the storage does. So the second part
+//! goes both ways: each outcome that the model allows at a step must be one
+//! that a socket made for the step comes to.
 //!
 //! A line of the file is a record, as TLC prints one. Its field `c` is the
 //! constants of a configuration of the model, and its field `act` names
@@ -1305,15 +1305,16 @@ impl<'a> World<'a> {
 
     /// Says whether the segment that may arrive at the socket of the end
     /// `e` could be a duplicate ACK that the socket has not counted three
-    /// of.
-    /// The model lets any duplicate ACK be the third.
+    /// of. The code counts a segment that has no data, with a FIN or
+    /// without, and so does the model, which lets any duplicate ACK be the
+    /// third. A reset is none.
     fn may_be_third(&self, e: usize, at: usize, g: Option<&Value>) -> bool {
         let s = &self.at(e).socket;
         let empty = match g {
-            Some(g) => g.int("len") == 0 && !(g.has("fin") && g.bool("fin")),
+            Some(g) => g.int("len") == 0 && !(g.has("rst") && g.bool("rst")),
             None => {
                 let next = &self.way[1 - e][at];
-                next.payload.is_empty() && next.control == TcpControl::None
+                next.payload.is_empty() && next.control != TcpControl::Rst
             }
         };
         empty && s.local_rx_dup_acks < 2
