@@ -76,6 +76,85 @@ class TestTunnel < Minitest::Test
     eventually { t.listen(7) }.close
   end
 
+  # What another thread raises in this one.
+  class Raised < StandardError; end
+
+  # Runs the block, and has another thread raise in this one at the end
+  # of the first block in it that holds back interrupts. The exception
+  # waits until that block ends, and is raised then, as one is that
+  # another thread raises at the last check point in the block.
+  def raised_as_a_mask_ends
+    me, armed, kind = Thread.current, true, Thread.singleton_class
+    kind.alias_method(:unwrapped_handle_interrupt, :handle_interrupt)
+    kind.remove_method(:handle_interrupt)
+    kind.define_method(:handle_interrupt) do |mask, &block|
+      return unwrapped_handle_interrupt(mask, &block) unless armed && Thread.current == me
+
+      armed = false
+      unwrapped_handle_interrupt(mask) do
+        given = block.call
+        # Thread#raise returns once the exception is queued.
+        Thread.new { me.raise(Raised, "from another thread") }.join
+        given
+      end
+    end
+    assert_raises(Raised) { yield }
+  ensure
+    kind.remove_method(:handle_interrupt)
+    kind.alias_method(:handle_interrupt, :unwrapped_handle_interrupt)
+    kind.remove_method(:unwrapped_handle_interrupt)
+  end
+
+  # Returns the IOs that would close their descriptors if the collector
+  # took them.
+  def owners
+    ObjectSpace.each_object(IO).select do |io|
+      !io.closed? && io.autoclose?
+    rescue IOError
+      # An IO that was made and never opened has no descriptor.
+      false
+    end
+  end
+
+  # Each call that makes a descriptor or a tunnel holds back an exception
+  # of another thread until what it made has an owner. But the call has
+  # the descriptor in hand only as the value of the masked block, and the
+  # tunnel only in the object that Tunnel.new has not yet returned. An
+  # exception that comes as the block ends is raised before either is
+  # given to anyone, and the collector is the first to close it. This is
+  # the fault: README.md promises that no exception from another thread
+  # leaves a tunnel or a descriptor without an owner.
+  def test_an_exception_at_the_end_of_a_call_leaves_what_the_call_made_open
+    a, b = pair
+    listener = a.listen(9)
+    client = b.connect("10.9.0.1", 9)
+    @closers << -> { [client, listener].each(&:close) }
+    assert IO.select([listener], nil, nil, 5)
+    # The collector would close what a call left, and the test would not
+    # see it.
+    GC.disable
+    calls = {listen: -> { a.listen(7) }, accept: -> { listener.accept }, ask: -> { a.connections },
+             connect: -> { b.connect("10.9.0.1", 9) }}
+    lost = calls.flat_map do |call, made|
+      before = owners
+      raised_as_a_mask_ends(&made)
+      (owners - before).tap { |left| assert_equal 1, left.size, call }
+    end
+    assert_raises(Errno::EADDRINUSE) { a.listen(7) }
+    lost.each(&:close)
+    # Tunnel.new is allocate and initialize. The test keeps what allocate
+    # gave, which a caller would not have.
+    key, = keypair
+    parts = {private_key: key, addresses: ["10.9.0.3"], listen_port: free_udp_port}
+    t = Sallyport::Tunnel.allocate
+    raised_as_a_mask_ends { t.send(:initialize, **parts) }
+    assert_raises(Errno::EADDRINUSE) { Sallyport::Tunnel.new(**parts) }
+    refute t.closed?
+    t.close
+  ensure
+    GC.enable
+  end
+
   # The system gives a signal of the process to a thread that has not
   # blocked it. The tunnel's thread has blocked every signal that can be
   # blocked, so no handler of the program runs on it.
