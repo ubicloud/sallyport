@@ -56,6 +56,7 @@ table of classes follows it.
 | `smoltcp` | `lock` | `build` | `Cargo.lock` names the crates that the tests of smoltcp are built with here. |
 | `boringtun` | `confirmed-session` | `fix` | A tunnel sends in the session that the peer has shown it holds the keys of, and counts the time since a handshake from that one. It took whatever session was in that place of its ring. |
 | `boringtun` | `contributory-dh` | `fix` | A handshake stops at a key exchange with the peer's ephemeral key that gives zeros, as one with a point of small order does. It went on with the zeros, and the keys of the session could then be worked out from the static key of that peer. |
+| `boringtun` | `reject-after-messages` | `fix` | Tests show that a session takes a data message whose counter is REJECT_AFTER_MESSAGES, 2^64 - 2^13 - 1, or more, which WireGuard refuses, and that a counter of 2^64 - 1 has its window against replays count past u64::MAX. They show that a session sends such counters too, and that its counter wraps to 0. The tests call `current_session`, which `confirmed-session` adds, so they rest on that deviation. |
 
 | Class | What a deviation of the class is |
 | --- | --- |

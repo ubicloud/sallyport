@@ -907,6 +907,33 @@ mod tests {
         encapsulate_results_in_handshake(&mut their_tun);
     }
 
+    // This is a fault. A tunnel sends in a session whose counter has come to
+    // REJECT_AFTER_MESSAGES, `2^64 - 2^13 - 1`, and the peer takes what it sends.
+    // WireGuard sends no such counter, and begins a handshake for a new session.
+    #[test]
+    fn data_is_sent_with_counter_from_reject_after_messages() {
+        const REJECT_AFTER_MESSAGES: u64 = u64::MAX - (1 << 13);
+        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
+        my_tun
+            .current_session()
+            .unwrap()
+            .set_sending_key_counter(REJECT_AFTER_MESSAGES);
+        let mut my_dst = [0u8; 1024];
+        let mut their_dst = [0u8; 1024];
+        let data = match my_tun.encapsulate(&create_ipv4_udp_packet(), &mut my_dst) {
+            TunnResult::WriteToNetwork(data) => data,
+            other => panic!("expected a data packet, got {:?}", other),
+        };
+        match Tunn::parse_incoming_packet(data) {
+            Ok(Packet::PacketData(p)) => assert_eq!(p.counter, REJECT_AFTER_MESSAGES),
+            other => panic!("expected a data packet, got {:?}", other),
+        }
+        assert!(matches!(
+            their_tun.decapsulate(None, data, &mut their_dst),
+            TunnResult::WriteToTunnelV4(..)
+        ));
+    }
+
     #[test]
     fn one_ip_packet() {
         let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();

@@ -174,6 +174,13 @@ impl Session {
         self.receiving_index as usize
     }
 
+    /// Sets the counter of the next message to send, so that a test can come to the end
+    /// of it without sending as many messages
+    #[cfg(test)]
+    pub(super) fn set_sending_key_counter(&self, counter: u64) {
+        self.sending_key_counter.store(counter, Ordering::Relaxed);
+    }
+
     /// Returns true if receiving counter is good to use
     fn receiving_counter_quick_check(&self, counter: u64) -> Result<(), WireGuardError> {
         let counter_validator = self.receiving_key_counter.lock();
@@ -325,5 +332,118 @@ mod tests {
         assert!(c.mark_did_receive(N_BITS * 3 + 70).is_err());
         assert!(c.mark_did_receive(N_BITS * 3 + 71).is_err());
         assert!(c.mark_did_receive(N_BITS * 3 + 72).is_err());
+    }
+
+    /// REJECT_AFTER_MESSAGES of the WireGuard paper, `2^64 - 2^13 - 1`
+    const REJECT_AFTER_MESSAGES: u64 = u64::MAX - (1 << 13);
+
+    /// The keys of the two sessions below. Each sends with the key that the other opens
+    /// with, as the two ends of a handshake do.
+    const KEYS: [[u8; 32]; 2] = [[1u8; 32], [2u8; 32]];
+
+    /// A session that sends to `receiver()`
+    fn sender() -> Session {
+        Session::new(1, 2, KEYS[0], KEYS[1])
+    }
+
+    /// A session that takes what `sender()` sends
+    fn receiver() -> Session {
+        Session::new(2, 1, KEYS[1], KEYS[0])
+    }
+
+    /// Seals a data message to `receiver()` with any counter, as a peer seals it
+    fn message(counter: u64, data: &[u8]) -> Vec<u8> {
+        let key = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &KEYS[1]).unwrap());
+        let mut nonce = [0u8; 12];
+        nonce[4..12].copy_from_slice(&counter.to_le_bytes());
+        let mut sealed = data.to_vec();
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(&[]),
+            &mut sealed,
+        )
+        .unwrap();
+        [
+            &super::super::DATA.to_le_bytes()[..],
+            &2u32.to_le_bytes(),
+            &counter.to_le_bytes(),
+            &sealed,
+        ]
+        .concat()
+    }
+
+    /// Opens a message that `receiver` was sent
+    fn open(receiver: &Session, message: &[u8]) -> Result<Vec<u8>, WireGuardError> {
+        let packet = match crate::noise::Tunn::parse_incoming_packet(message) {
+            Ok(crate::noise::Packet::PacketData(packet)) => packet,
+            _ => panic!("not a data message"),
+        };
+        let mut dst = vec![0u8; message.len()];
+        receiver
+            .receive_packet_data(packet, &mut dst)
+            .map(|data| data.to_vec())
+    }
+
+    /// The counter of the next message that `sender` sends
+    fn next_counter(sender: &Session) -> u64 {
+        let mut dst = [0u8; super::super::DATA_OVERHEAD_SZ];
+        let message = sender.format_packet_data(&[], &mut dst);
+        match crate::noise::Tunn::parse_incoming_packet(message) {
+            Ok(crate::noise::Packet::PacketData(packet)) => packet.counter,
+            _ => panic!("not a data message"),
+        }
+    }
+
+    // This is a fault. WireGuard refuses a message whose counter is REJECT_AFTER_MESSAGES
+    // or more, and a session takes it.
+    #[test]
+    fn counter_from_reject_after_messages_is_taken() {
+        let receiver = receiver();
+        let over = message(REJECT_AFTER_MESSAGES, b"over");
+        assert_eq!(open(&receiver, &over).unwrap(), b"over");
+    }
+
+    // This is a fault. A counter of 2^64 - 1 has the window against replays count past
+    // u64::MAX. Where overflow is checked, as in the tests of this crate, that panics.
+    // Where it is not, as in a release build, a sum of the window that passes u64::MAX
+    // starts again from 0. While the counters that the session took are all below 1023,
+    // as here, the next counter that the window waits for wraps to zero, and the session
+    // takes again each message that it took.
+    #[test]
+    fn counter_of_u64_max_wraps_the_replay_window() {
+        let receiver = receiver();
+        let first = message(0, b"first");
+        assert_eq!(open(&receiver, &first).unwrap(), b"first");
+        let last = message(u64::MAX, b"last");
+        let opened =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(&receiver, &last)));
+        match opened {
+            Err(panic) => {
+                let text = panic
+                    .downcast_ref::<&str>()
+                    .map(|text| text.to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_default();
+                assert!(text.contains("overflow"), "the window panics: {}", text);
+            }
+            Ok(opened) => {
+                assert_eq!(opened.unwrap(), b"last");
+                assert_eq!(open(&receiver, &first).unwrap(), b"first");
+            }
+        }
+    }
+
+    // This is a fault. A session sends with any counter, and its counter wraps from
+    // 2^64 - 1 to zero. The message after that has the nonce of the first message of
+    // the session.
+    #[test]
+    fn sending_counter_wraps_to_zero() {
+        let sender = sender();
+        assert_eq!(next_counter(&sender), 0);
+        sender.set_sending_key_counter(REJECT_AFTER_MESSAGES);
+        assert_eq!(next_counter(&sender), REJECT_AFTER_MESSAGES);
+        sender.set_sending_key_counter(u64::MAX);
+        assert_eq!(next_counter(&sender), u64::MAX);
+        assert_eq!(next_counter(&sender), 0);
     }
 }
