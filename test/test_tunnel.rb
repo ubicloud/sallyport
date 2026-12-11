@@ -2,6 +2,9 @@
 
 require_relative "helper"
 require "ipaddr"
+require "open3"
+require "rbconfig"
+require "tmpdir"
 
 class TestTunnel < Minitest::Test
   include Helper
@@ -275,6 +278,59 @@ class TestTunnel < Minitest::Test
     assert_equal 'bad debug knob "loud"', fault(text.sub(/\nColour.*/, ""), debug: "trace=5,loud")
     assert_raises(TypeError) { Sallyport::Tunnel.new(text, debug: 5) }
     assert_raises(ArgumentError) { Sallyport::Tunnel.new(text, private_key: key, addresses: ["10.9.0.1"]) }
+  end
+
+  # Runs Ruby on +script+ in a process whose resolver asks a name server
+  # that is not there, and returns what the process printed. Returns nil
+  # where the system does not let a process put files of its own in
+  # place of /etc/resolv.conf and /etc/nsswitch.conf.
+  def with_a_resolver_that_fails(script)
+    Dir.mktmpdir do |dir|
+      File.write("#{dir}/resolv.conf", "nameserver 127.0.0.9\noptions timeout:1 attempts:1\n")
+      File.write("#{dir}/nsswitch.conf", "hosts: files dns\n")
+      files = ["#{dir}/resolv.conf", "#{dir}/nsswitch.conf"]
+      binds = 'mount --bind "$1" /etc/resolv.conf && mount --bind "$2" /etc/nsswitch.conf'
+      return nil unless system("unshare", "-rm", "sh", "-c", binds, "sh", *files, out: File::NULL, err: File::NULL)
+
+      lib = File.expand_path("../lib", __dir__)
+      Open3.capture2e("unshare", "-rm", "sh", "-c", "#{binds} && exec \"$3\" -w -I\"$4\" -e \"$5\"", "sh", *files,
+                      RbConfig.ruby, lib, script).first
+    end
+  end
+
+  # The resolver reads /etc/hosts, and asks a name server that does not
+  # answer for any other name. getaddrinfo(3) then fails with EAI_AGAIN,
+  # which says that the failure is temporary, and Addrinfo.getaddrinfo
+  # raises SocketError with that code. Ruby gives the code from 3.3 on.
+  # Tunnel.new raises ArgumentError, with the text that it gives a name
+  # which has no address. This is the fault: the caller cannot tell that
+  # the same configuration may give a tunnel later.
+  def test_a_name_that_the_resolver_cannot_look_up_for_now_is_taken_for_a_fault
+    script = <<~RUBY
+      require "sallyport"
+      require "socket"
+      key = Sallyport.private_key
+      ["localhost", "peer.example.net"].each do |host|
+        peer = {public_key: Sallyport.public_key(key), endpoint: "\#{host}:51820"}
+        Sallyport::Tunnel.new(private_key: key, addresses: ["10.9.0.1"], peers: [peer]).close
+        puts "\#{host}: a tunnel"
+      rescue => e
+        puts "\#{host}: \#{e.class}: \#{e.message}"
+      end
+      begin
+        Addrinfo.getaddrinfo("peer.example.net", 51820, nil, :DGRAM)
+      rescue SocketError => e
+        puts "Addrinfo: \#{e.respond_to?(:error_code) ? e.error_code : "no code"}"
+      end
+    RUBY
+    out = with_a_resolver_that_fails(script)
+    skip "the system lets no process have a resolv.conf of its own" unless out
+    code = defined?(Socket::ResolutionError) ? Socket::EAI_AGAIN : "no code"
+    assert_equal <<~OUT, out
+      localhost: a tunnel
+      peer.example.net: ArgumentError: line 6: endpoint has an address that does not resolve
+      Addrinfo: #{code}
+    OUT
   end
 
   def test_the_parts_of_a_configuration
