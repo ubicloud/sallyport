@@ -307,7 +307,8 @@ mod tests {
     // TLA-pairs> \* the two steps that "pair" has of a close. So a close is one step here.
     // TLA-pairs> Closed(q) == UNION {P!Closes(r) : r \in {r \in P!Closes(q) : r.gone = "going"}}
     // TLA-pairs> \* A step is who makes it, how many bytes it moves, what the call said, and
-    // TLA-pairs> \* the pair after it.
+    // TLA-pairs> \* the pair after it. step sends Ruby the status before any bytes, so a
+    // TLA-pairs> \* pair is told the status only while it holds nothing for Ruby.
     // TLA-pairs> Step(name, n, said, q) == [step |-> name, n |-> n, said |-> said, to |-> q]
     // TLA-pairs> Moves(q) ==
     // TLA-pairs>        {Step("ruby writes", 1, "", r) : r \in P!Writes(q)}
@@ -318,6 +319,7 @@ mod tests {
     // TLA-pairs>   \cup {Step("read", n, P!Read(q), P!Took(q, n)) : n \in IF P!Read(q) = "bytes" THEN 1..q.fromRuby ELSE {0}}
     // TLA-pairs>   \cup {Step("write", n, P!Write(q), P!Gave(q, n)) : n \in IF P!Write(q) = "bytes" THEN 1..P!Room(q) ELSE {0}}
     // TLA-pairs>   \cup {Step("stop", 0, "", P!Stop(q)), Step("end", 0, "", P!End(q)), Step("shut", 0, "", P!Shut(q))}
+    // TLA-pairs>   \cup P!When(q.forRuby = 0, Step("say", 0, IF P!Says(q) THEN "took" ELSE "refused", q))
     // TLA-pairs> Init == p = P!New
     // TLA-pairs> Next == \E m \in Moves(p) : p' = m.to
     // TLA-pairs> Spec == Init /\ [][Next]_p
@@ -593,6 +595,19 @@ mod tests {
                             let gave = self.ours.write(&[7; CHUNK]);
                             (gave == want).then_some(()).ok_or(format!("a later write gave {gave:?}"))?;
                         }
+                    }
+                }
+                "say" => {
+                    let took = self.ours.say(5);
+                    (took == (said == "took")).then_some(()).ok_or(format!("say gave {took}"))?;
+                    // The module has no byte for the status. Ruby reads it
+                    // at once, and the pair is then as the module has it.
+                    if took {
+                        let mut status = [0; 2];
+                        let read = self.ruby().read(&mut status).map_err(|e| format!("Ruby could not read: {e}"))?;
+                        (read == 1 && status[0] == 5)
+                            .then_some(())
+                            .ok_or(format!("Ruby read {:?}", &status[..read]))?;
                     }
                 }
                 "stop" => self.ours.stop(),
