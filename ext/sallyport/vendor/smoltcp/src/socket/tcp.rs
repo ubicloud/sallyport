@@ -825,6 +825,18 @@ impl<'a> Socket<'a> {
         Duration::from_millis(self.rtte.initial_rto as u64)
     }
 
+    /// Return the smoothed round-trip time of RFC 6298, or `None` before the
+    /// first measurement.
+    ///
+    /// The socket also forgets its measurements after a third retransmission
+    /// timeout in a row, as RFC 6298 allows, and returns `None` until it
+    /// measures again.
+    pub fn smoothed_rtt(&self) -> Option<Duration> {
+        self.rtte
+            .have_measurement
+            .then(|| Duration::from_millis(self.rtte.srtt as u64))
+    }
+
     /// Return whether Nagle's Algorithm is enabled.
     ///
     /// See also the [set_nagle_enabled](#method.set_nagle_enabled) method.
@@ -13076,6 +13088,25 @@ mod test {
         r.min_rto = 1000;
         r.sample(0);
         assert_eq!(r.retransmission_timeout(), Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn test_smoothed_rtt() {
+        let mut s = socket_established();
+        assert_eq!(s.smoothed_rtt(), None);
+        s.send_slice(b"abcdef").unwrap();
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"abcdef"[..],
+            ..RECV_TEMPL
+        }));
+        send!(s, time 40, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 6),
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.smoothed_rtt(), Some(Duration::from_millis(40)));
     }
 
     #[test]
