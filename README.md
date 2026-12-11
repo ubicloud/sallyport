@@ -97,6 +97,9 @@ thread's answer from it.
   the tunnel waits for the close as well.
 - `connect` takes an IP address, because a tunnel has no resolver. The
   host name of a peer's endpoint is resolved once, when the tunnel starts.
+  If the resolver fails for now, as it can at boot, `Tunnel.new` raises
+  `SocketError`, and the same configuration may give a tunnel later. A
+  name that has no address raises `ArgumentError`.
 - A tunnel does not connect to itself. `connect` raises
   `Errno::ENETUNREACH` at once for an address of the tunnel, and for a
   loopback, multicast, broadcast or unspecified address, since no peer

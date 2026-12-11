@@ -1,7 +1,8 @@
 //! The library reaches the operating system through this module, which
 //! keeps the unsafe calls in one place.
 
-use std::net::{SocketAddr, UdpSocket};
+use std::ffi::CString;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 
@@ -255,6 +256,65 @@ pub fn udp_send(socket: &UdpSocket, v6: bool, datagram: &[u8], to: SocketAddr) {
     let _ = socket.send_to(datagram, to);
 }
 
+/// Why the resolver gave no address for a host name.
+#[derive(Debug, PartialEq)]
+pub enum Unresolved {
+    /// The name has no address, or the resolver says that it will not
+    /// find one.
+    Never,
+    /// The resolver failed for now, and may find an address later.
+    Now,
+    /// A system call failed with this errno.
+    System(libc::c_int),
+}
+
+/// Looks up a host name with getaddrinfo(3), and returns its first
+/// address, with the port.
+pub fn resolve(host: &str, port: u16) -> Result<SocketAddr, Unresolved> {
+    let host = CString::new(host).map_err(|_| Unresolved::Never)?;
+    let hints = libc::addrinfo { ai_socktype: libc::SOCK_DGRAM, ..unsafe { std::mem::zeroed() } };
+    let mut found = std::ptr::null_mut();
+    let code = unsafe { libc::getaddrinfo(host.as_ptr(), std::ptr::null(), &hints, &mut found) };
+    if code != 0 {
+        return Err(unresolved(code, std::io::Error::last_os_error().raw_os_error()));
+    }
+    let mut first = None;
+    let mut at = found;
+    while let (None, Some(info)) = (first, unsafe { at.as_ref() }) {
+        first = match info.ai_family {
+            libc::AF_INET => {
+                let addr = unsafe { &*info.ai_addr.cast::<libc::sockaddr_in>() };
+                Some(SocketAddr::new(Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr)).into(), port))
+            }
+            libc::AF_INET6 => {
+                let addr = unsafe { &*info.ai_addr.cast::<libc::sockaddr_in6>() };
+                let ip = Ipv6Addr::from(addr.sin6_addr.s6_addr);
+                Some(SocketAddrV6::new(ip, port, addr.sin6_flowinfo, addr.sin6_scope_id).into())
+            }
+            _ => None,
+        };
+        at = info.ai_next;
+    }
+    unsafe { libc::freeaddrinfo(found) };
+    first.ok_or(Unresolved::Never)
+}
+
+/// Says what a code of getaddrinfo(3) tells of the name. Three codes
+/// say that the name has no address, or that the resolver will not find
+/// one. EAI_SYSTEM and EAI_MEMORY are failures of the system under the
+/// resolver. EAI_SYSTEM gives errno, or EIO where errno is 0 and so
+/// names no error. Any other code is taken for a failure of the resolver
+/// for now. That is EAI_AGAIN, or a code that the hints given here rule
+/// out.
+fn unresolved(code: libc::c_int, errno: Option<libc::c_int>) -> Unresolved {
+    match code {
+        libc::EAI_NONAME | libc::EAI_NODATA | libc::EAI_FAIL => Unresolved::Never,
+        libc::EAI_SYSTEM => Unresolved::System(errno.filter(|&errno| errno != 0).unwrap_or(libc::EIO)),
+        libc::EAI_MEMORY => Unresolved::System(libc::ENOMEM),
+        _ => Unresolved::Now,
+    }
+}
+
 /// Returns bytes from the system's random number generator.
 pub fn random<const N: usize>() -> [u8; N] {
     let mut bytes = [0; N];
@@ -273,7 +333,6 @@ pub fn random_fill(buf: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv6Addr, SocketAddrV6};
 
     #[test]
     fn a_call_that_found_no_memory_is_one_to_make_again() {
@@ -283,6 +342,29 @@ mod tests {
         };
         assert_eq!([libc::EAGAIN, libc::EINTR, libc::ENOBUFS, libc::ENOMEM].map(failed), [AGAIN; 4]);
         assert_eq!([libc::EPIPE, libc::ECONNRESET, libc::EBADF].map(failed), [PIPE, -1, -1]);
+    }
+
+    #[test]
+    fn a_name_in_the_hosts_file_is_resolved() {
+        let addr = resolve("localhost", 7).unwrap();
+        assert!(addr.ip().is_loopback() && addr.port() == 7, "{addr}");
+    }
+
+    #[test]
+    fn an_ipv6_address_is_resolved_with_its_scope() {
+        assert_eq!(resolve("::1", 7), Ok(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 7, 0, 0).into()));
+        let link = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+        assert_eq!(resolve("fe80::1%1", 7), Ok(SocketAddrV6::new(link, 7, 0, 1).into()));
+    }
+
+    #[test]
+    fn only_three_codes_of_the_resolver_say_that_a_name_has_no_address() {
+        let never = [libc::EAI_NONAME, libc::EAI_NODATA, libc::EAI_FAIL].map(|code| unresolved(code, None));
+        assert_eq!(never, [Unresolved::Never, Unresolved::Never, Unresolved::Never]);
+        assert_eq!(unresolved(libc::EAI_AGAIN, None), Unresolved::Now);
+        assert_eq!(unresolved(libc::EAI_SYSTEM, Some(libc::EMFILE)), Unresolved::System(libc::EMFILE));
+        assert_eq!(unresolved(libc::EAI_SYSTEM, Some(0)), Unresolved::System(libc::EIO));
+        assert_eq!(unresolved(libc::EAI_MEMORY, None), Unresolved::System(libc::ENOMEM));
     }
 
     #[test]

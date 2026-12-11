@@ -1,7 +1,8 @@
 //! A tunnel's configuration, in the format of wg(8) and wg-quick(8).
 
 use crate::keys::{self, Key};
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use crate::sys::{self, Unresolved};
+use std::net::{IpAddr, SocketAddr};
 
 /// A network is an address and the length of its prefix.
 pub type Net = (IpAddr, u8);
@@ -32,6 +33,30 @@ const PASSED_OVER: [&str; 8] = ["dns", "table", "preup", "postup", "predown", "p
 /// The most addresses that a tunnel may have, which is the most that
 /// smoltcp can be built to hold.
 const MAX_ADDRS: usize = 8;
+
+/// A fault is why a configuration gives no tunnel: the code that sp_open
+/// puts in errno, and words to go with it. The code is EINVAL for a
+/// fault of the text. The resolver may fail to look up a host name for
+/// another cause. The code is then EAI_AGAIN of getaddrinfo(3), which no
+/// errno is, if the failure was for now, or the errno of a system call
+/// that failed.
+#[derive(Debug, PartialEq)]
+pub struct Fault {
+    pub code: libc::c_int,
+    pub text: String,
+}
+
+impl From<String> for Fault {
+    fn from(text: String) -> Fault {
+        Fault { code: libc::EINVAL, text }
+    }
+}
+
+impl From<&str> for Fault {
+    fn from(text: &str) -> Fault {
+        text.to_string().into()
+    }
+}
 
 fn net(text: &str) -> Result<Net, String> {
     let (addr, len) = match text.split_once('/') {
@@ -73,7 +98,14 @@ pub fn contains(net: &Net, addr: &IpAddr) -> bool {
     }
 }
 
-pub fn parse(text: &str) -> Result<Config, String> {
+/// Reads a configuration, and resolves the host name of each endpoint.
+pub fn parse(text: &str) -> Result<Config, Fault> {
+    read(text, &sys::resolve)
+}
+
+/// Reads a configuration, and has `resolve` look up the host name of
+/// each endpoint, with its port.
+fn read(text: &str, resolve: &dyn Fn(&str, u16) -> Result<SocketAddr, Unresolved>) -> Result<Config, Fault> {
     let (mut private, mut addrs, mut listen_port, mut mtu) = (None, Vec::new(), 0, 1420);
     let mut peers: Vec<(Option<Key>, PeerCfg)> = Vec::new();
     let mut section = String::new();
@@ -92,7 +124,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
                         PeerCfg { public: [0; 32], psk: None, endpoint: None, allowed: Vec::new(), keepalive: None };
                     peers.push((None, peer));
                 }
-                _ => return Err(at(format!("unknown section{}", word(line)))),
+                _ => return Err(at(format!("unknown section{}", word(line))).into()),
             }
             continue;
         }
@@ -112,7 +144,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
                         IpAddr::V6(a) => !(a.is_unspecified() || a.is_multicast()),
                     };
                     if !unicast {
-                        return Err(at(format!("a tunnel cannot have the address {addr}")));
+                        return Err(at(format!("a tunnel cannot have the address {addr}")).into());
                     }
                     addrs.push(addr);
                 }
@@ -127,20 +159,38 @@ pub fn parse(text: &str) -> Result<Config, String> {
                 peer.keepalive = if value == "off" { None } else { Some(number(value)?).filter(|k| *k > 0) }
             }
             ("[peer]", "endpoint", Some((_, peer))) => {
-                // A host name is resolved here, once.
-                let found = value.to_socket_addrs().ok().and_then(|mut addrs| addrs.next());
-                peer.endpoint = Some(found.ok_or_else(|| of("an address that does not resolve".into()))?);
+                // An address is taken as it is, and a host name is
+                // resolved here, once. The port follows the last colon.
+                let none = || of("an address that does not resolve".into());
+                let endpoint = match value.parse() {
+                    Ok(addr) => addr,
+                    Err(_) => {
+                        let (host, port) = value.rsplit_once(':').ok_or_else(none)?;
+                        let port = port.parse().map_err(|_| none())?;
+                        resolve(host, port).map_err(|failed| match failed {
+                            Unresolved::Never => Fault::from(none()),
+                            Unresolved::Now => Fault {
+                                code: libc::EAI_AGAIN,
+                                text: of("a name that did not resolve, and the failure was temporary".into()),
+                            },
+                            Unresolved::System(errno) => {
+                                Fault { code: errno, text: of("a name that did not resolve".into()) }
+                            }
+                        })?
+                    }
+                };
+                peer.endpoint = Some(endpoint);
             }
-            _ => return Err(at(format!("unknown key{}", word(&name)))),
+            _ => return Err(at(format!("unknown key{}", word(&name))).into()),
         }
     }
     if addrs.is_empty() || addrs.len() > MAX_ADDRS {
-        return Err(format!("a tunnel has from 1 to {MAX_ADDRS} addresses"));
+        return Err(format!("a tunnel has from 1 to {MAX_ADDRS} addresses").into());
     }
     // IPv6 requires of every link an MTU of 1280 at least.
     let least = if addrs.iter().any(IpAddr::is_ipv6) { 1280 } else { 576 };
     if !(least..=9000).contains(&mtu) {
-        return Err(format!("the MTU must be from {least} to 9000"));
+        return Err(format!("the MTU must be from {least} to 9000").into());
     }
     let peers = peers.into_iter().map(|(public, peer)| Some(PeerCfg { public: public?, ..peer }));
     Ok(Config {
@@ -232,7 +282,7 @@ mod tests {
             ("Address = 10.9.0.1".to_string(), "line 1: unknown key address"),
         ];
         for (text, fault) in cases {
-            assert_eq!(parse(&text).unwrap_err(), fault);
+            assert_eq!(parse(&text).unwrap_err(), Fault::from(fault));
         }
     }
 
@@ -255,8 +305,32 @@ mod tests {
             (interface(&format!("Address = 10.9.0.1\n{KEY}")), "line 4: unknown key"),
         ];
         for (text, fault) in cases {
-            assert_eq!(parse(&text).unwrap_err(), fault);
+            assert_eq!(parse(&text).unwrap_err(), Fault::from(fault));
         }
+    }
+
+    #[test]
+    fn an_address_is_taken_as_it_is_and_a_name_is_resolved_with_its_port() {
+        let text = |endpoint: &str| interface(&format!("Address = 10.9.0.1\n[Peer]\nPublicKey = {PEER}\n{endpoint}"));
+        let at = |config: Config| config.peers[0].endpoint.unwrap();
+        let no_name = |_: &str, _| -> Result<SocketAddr, Unresolved> { panic!("an address is not looked up") };
+        assert_eq!(at(read(&text("Endpoint = [fd09::2]:7"), &no_name).unwrap()), "[fd09::2]:7".parse().unwrap());
+        let resolved = read(&text("Endpoint = peer.example.net:51820"), &|host, port| {
+            assert_eq!((host, port), ("peer.example.net", 51820));
+            Ok("192.0.2.1:51820".parse().unwrap())
+        });
+        assert_eq!(at(resolved.unwrap()), "192.0.2.1:51820".parse().unwrap());
+    }
+
+    #[test]
+    fn a_name_that_the_resolver_cannot_look_up_for_now_is_no_fault_of_the_text() {
+        let text = interface("Address = 10.9.0.1\n[Peer]\nEndpoint = peer.example.net:51820");
+        let fault = |failed: fn() -> Unresolved| read(&text, &|_, _| Err(failed())).unwrap_err();
+        assert_eq!(fault(|| Unresolved::Never), Fault::from("line 5: endpoint has an address that does not resolve"));
+        let now = "line 5: endpoint has a name that did not resolve, and the failure was temporary";
+        assert_eq!(fault(|| Unresolved::Now), Fault { code: libc::EAI_AGAIN, text: now.into() });
+        let system = "line 5: endpoint has a name that did not resolve";
+        assert_eq!(fault(|| Unresolved::System(libc::EMFILE)), Fault { code: libc::EMFILE, text: system.into() });
     }
 
     #[test]
@@ -272,7 +346,7 @@ mod tests {
             (interface("Address = 10.9.0.1\n[Peer]\nAllowedIPs = 10.9.0.2/32"), "a peer has no PublicKey"),
         ];
         for (text, fault) in cases {
-            assert_eq!(parse(&text).unwrap_err(), fault);
+            assert_eq!(parse(&text).unwrap_err(), Fault::from(fault));
         }
         assert!(parse(&interface("Address = 10.9.0.1\nMTU = 576")).is_ok());
         assert!(parse(&interface("Address = fd09::1\nMTU = 1280")).is_ok());

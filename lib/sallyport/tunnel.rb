@@ -2,6 +2,7 @@
 
 require "io/wait"
 require "ipaddr"
+require "socket"
 
 module Sallyport
   # A Peer is what a tunnel knows of one of its peers: the peer's public
@@ -48,9 +49,11 @@ module Sallyport
     # packets. Tunnel#dump then returns them, and smoltcp's account of
     # each connection's socket.
     #
-    # Raises ArgumentError for a fault in the configuration, and the
-    # system's error, such as Errno::EADDRINUSE, if the tunnel cannot be
-    # started.
+    # Raises ArgumentError for a fault in the configuration, SocketError
+    # if the resolver failed for now to look up the host name of an
+    # endpoint, and the system's error, such as Errno::EADDRINUSE, if the
+    # tunnel cannot be started. The same configuration may give a tunnel
+    # once the resolver works again.
     def initialize(config = nil, debug: ENV["SALLYPORT_DEBUG"], **parts)
       @lock = Mutex.new
       raise ArgumentError, "a tunnel takes a configuration or its parts, and not both" if config && !parts.empty?
@@ -100,6 +103,9 @@ module Sallyport
 
       reason = reason.to_s.force_encoding(Encoding::UTF_8)
       raise ArgumentError, reason if code == Errno::EINVAL::Errno
+      # The library gives the code of getaddrinfo(3) for a failure of the
+      # resolver for now. No errno has that value.
+      raise SocketError, reason if code == ::Socket::EAI_AGAIN
 
       raise SystemCallError.new(reason, code)
     end

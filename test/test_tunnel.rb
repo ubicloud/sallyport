@@ -302,10 +302,10 @@ class TestTunnel < Minitest::Test
   # answer for any other name. getaddrinfo(3) then fails with EAI_AGAIN,
   # which says that the failure is temporary, and Addrinfo.getaddrinfo
   # raises SocketError with that code. Ruby gives the code from 3.3 on.
-  # Tunnel.new raises ArgumentError, with the text that it gives a name
-  # which has no address. This is the fault: the caller cannot tell that
-  # the same configuration may give a tunnel later.
-  def test_a_name_that_the_resolver_cannot_look_up_for_now_is_taken_for_a_fault
+  # The library gives Tunnel.new the same code, and Tunnel.new raises
+  # SocketError too, so the caller can tell that the same configuration
+  # may give a tunnel later.
+  def test_a_name_that_the_resolver_cannot_look_up_for_now_raises_socket_error
     script = <<~RUBY
       require "sallyport"
       require "socket"
@@ -328,9 +328,25 @@ class TestTunnel < Minitest::Test
     code = defined?(Socket::ResolutionError) ? Socket::EAI_AGAIN : "no code"
     assert_equal <<~OUT, out
       localhost: a tunnel
-      peer.example.net: ArgumentError: line 6: endpoint has an address that does not resolve
+      peer.example.net: SocketError: line 6: endpoint has a name that did not resolve, and the failure was temporary
       Addrinfo: #{code}
     OUT
+  end
+
+  # Some systems let no process have a resolv.conf of its own. There a
+  # stand-in for the library fails as the library does in the test above.
+  def test_a_failure_of_the_resolver_for_now_raises_socket_error
+    reason = "line 6: endpoint has a name that did not resolve, and the failure was temporary"
+    library = Module.new
+    library.const_set(:OPEN, lambda do |_, _, buffer, _|
+      buffer[0, reason.bytesize + 1] = "#{reason}\0"
+      Fiddle.last_error = Socket::EAI_AGAIN
+      Fiddle::NULL
+    end)
+    Sallyport::Tunnel.const_set(:Native, library)
+    assert_equal reason, assert_raises(SocketError) { Sallyport::Tunnel.new("") }.message
+  ensure
+    Sallyport::Tunnel.send(:remove_const, :Native) if Sallyport::Tunnel.const_defined?(:Native, false)
   end
 
   def test_the_parts_of_a_configuration

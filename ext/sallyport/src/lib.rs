@@ -106,12 +106,13 @@ unsafe fn text<'a>(p: *const c_char) -> Option<&'a str> {
 }
 
 /// Starts a tunnel. A failure is an errno and a few words to go with it:
-/// EINVAL and the fault for a fault in the configuration, or the system's
-/// error and what it refused.
+/// what config::Fault says for a configuration that gives no tunnel,
+/// EINVAL and the fault for a fault in the knobs, or the system's error
+/// and what it refused.
 fn open(conf: &str, debug: &str) -> Result<Handle, (c_int, String)> {
     let fault = |e: String| (libc::EINVAL, e);
     let refused = |what: &str, e: std::io::Error| (e.raw_os_error().unwrap_or(libc::EIO), what.to_string());
-    let cfg = config::parse(conf).map_err(fault)?;
+    let cfg = config::parse(conf).map_err(|fault| (fault.code, fault.text))?;
     let knobs = Knobs::parse(debug).map_err(fault)?;
     let what = match cfg.listen_port {
         0 => "a UDP socket".to_string(),
@@ -140,7 +141,9 @@ pub extern "C" fn sp_version() -> *const c_char {
 /// a handle to it. `debug` is NULL, or the knobs that engine.rs lists. If
 /// the tunnel cannot be started, returns NULL, sets errno and writes the
 /// reason into `err`. errno is EINVAL for a fault in the configuration or
-/// in the knobs.
+/// in the knobs. It is EAI_AGAIN of getaddrinfo(3), which no errno is,
+/// for the host name of an endpoint that the resolver could not look up
+/// for now.
 ///
 /// # Safety
 /// `conf` is a C string, and `debug` is one or NULL. `err` has room for
