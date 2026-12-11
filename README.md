@@ -293,11 +293,18 @@ state of an open connection that it reaches: what `poll` is asked there,
 and the state after a whole pass, or after the step that the state is
 at. A unit test gives `carry`, or that step, a pair and a socket that are
 records of the model, in each of those states, and the outcome must be
-the one that the model has. In the model Ruby acts between two steps, so
-each step is run in the states that Ruby can bring about before it. A
-change that makes `carry` do otherwise than the model says fails that
-test. The test holds `shake` to the model in the same way, which is the
-function that decides what has become of a handshake.
+the one that the model has. The model counts bytes, and the test numbers
+them: each byte that the pair or the socket is given must be the next of
+its stream. So the test fails if `carry` loses a byte, moves one twice
+or puts one out of order. The socket of the test keeps each way in a
+ring, as smoltcp's socket does, and gives what it holds, or its room for
+more, only as far as the end of the ring's storage. `carry` has to ask
+again for the rest. The test makes each step with each pair of places in
+the storage where the two rings can begin. In the model Ruby acts
+between two steps, so each step is run in the states that Ruby can bring
+about before it. A change that makes `carry` do otherwise than the model
+says fails that test. The test holds `shake` to the model in the same
+way, which is the function that decides what has become of a handshake.
 
 The copy of smoltcp is held to `ack` by a test of its own, which `rake
 conform` runs too. TLC writes each step that the model allows a socket,

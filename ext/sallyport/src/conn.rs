@@ -847,17 +847,39 @@ mod tests {
     // TLA-conn@95>                  {[at |-> s.at, from |-> Sight(s),
     // TLA-conn@95>                    to |-> Sight(IF s.at = "idle" THEN Pass(s) ELSE Whole(s)),
     // TLA-conn@95>                    asks |-> [read |-> AskIn(s), write |-> AskOut(s), watched |-> Watched(s)],
-    // TLA-conn@95>                    caps |-> [pair |-> PairCap, tx |-> TxCap]]}
+    // TLA-conn@95>                    caps |-> [pair |-> PairCap, tx |-> TxCap, rx |-> RxCap]]}
     // TLA-conn@95>             [] s.phase \in Early ->
     // TLA-conn@95>                  {[at |-> "shake", from |-> Sight(s), listens |-> s.listens, old |-> s.old,
     // TLA-conn@95>                    opening |-> K!Opening(s.k), shake |-> Shake(s),
-    // TLA-conn@95>                    caps |-> [pair |-> PairCap, tx |-> TxCap]]}
+    // TLA-conn@95>                    caps |-> [pair |-> PairCap, tx |-> TxCap, rx |-> RxCap]]}
     // TLA-conn@95>             [] OTHER -> {}
 
+    /// Returns the byte at a place in a stream that the test moves. The
+    /// model counts bytes, and the test numbers them, so that a byte that
+    /// carry loses, moves twice or puts out of its order arrives where
+    /// another is due. No byte is 0, which a buffer that nothing wrote
+    /// holds.
+    fn byte(at: usize) -> u8 {
+        (at % 251) as u8 + 1
+    }
+
+    /// Returns how many of `len` bytes from a place `at` in a stream a
+    /// ring of `cap` bytes holds before it wraps, if the first byte of the
+    /// stream is at `start` in its storage. smoltcp's socket keeps each
+    /// way in such a ring. It gives what the ring holds, or its room for
+    /// more, as far as the end of the storage, and then from its start.
+    fn piece(at: usize, len: usize, cap: usize, start: usize) -> usize {
+        len.min(cap - (at + start) % cap)
+    }
+
     /// A pair that is the record of the module "pair". Each call does
-    /// what the module says of it.
+    /// what the module says of it. What Ruby wrote ends at `wrote`, a
+    /// place in its stream that the model does not have. A read gives the
+    /// next of those bytes, and a write must give the next byte of the
+    /// peer's stream, which is at `for_ruby`.
     #[derive(Debug, PartialEq)]
     struct ModelPair {
+        wrote: usize,
         from_ruby: usize,
         for_ruby: usize,
         from_shut: bool,
@@ -874,6 +896,8 @@ mod tests {
         fn read(&mut self, buf: &mut [u8]) -> Took {
             if self.from_ruby > 0 {
                 let n = self.from_ruby.min(buf.len());
+                let at = self.wrote - self.from_ruby;
+                buf[..n].iter_mut().enumerate().for_each(|(i, b)| *b = byte(at + i));
                 self.from_ruby -= n;
                 Took::Bytes(n)
             } else if self.err {
@@ -901,6 +925,8 @@ mod tests {
                 Gave::Refused
             } else if self.for_ruby < self.cap {
                 let n = buf.len().min(self.cap - self.for_ruby);
+                let due: Vec<u8> = (self.for_ruby..self.for_ruby + n).map(byte).collect();
+                assert_eq!(buf[..n], due[..], "Ruby is given bytes out of the peer's stream");
                 self.for_ruby += n;
                 Gave::Bytes(n)
             } else {
@@ -930,16 +956,27 @@ mod tests {
     }
 
     /// A socket that is the record of the module "sock", as far as carry
-    /// can see it. Each call does what the module says of it.
+    /// can see it. Each call does what the module says of it. What the
+    /// peer sent ends at `sent`, a place in its stream that the model
+    /// does not have. A drain gives the oldest bytes that the socket
+    /// holds, and a fill must give the next byte of Ruby's stream, which
+    /// is at `tx`. Each gives no more than its ring holds before it wraps,
+    /// so carry has to ask again for the rest. The first byte of Ruby's
+    /// stream is at `tx_start` in the storage of its ring, and the first
+    /// of the peer's stream is at `rx_start` in the storage of its own.
     #[derive(Debug, PartialEq)]
     struct ModelSock {
+        sent: usize,
+        tx_start: usize,
+        rx_start: usize,
         up: Up,
         down: bool,
         tx: usize,
         rx: usize,
         cut: bool,
         owed: String,
-        cap: usize,
+        tx_cap: usize,
+        rx_cap: usize,
     }
 
     impl SockCalls for ModelSock {
@@ -952,11 +989,17 @@ mod tests {
         }
 
         fn has_room(&self) -> bool {
-            self.up == Up::Open && self.tx < self.cap
+            self.up == Up::Open && self.tx < self.tx_cap
         }
 
         fn fill<R: Moved>(&mut self, read: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
-            let found = self.has_room().then(|| read(&mut vec![0; self.cap - self.tx]))?;
+            if !self.has_room() {
+                return None;
+            }
+            let mut buf = vec![0; piece(self.tx, self.tx_cap - self.tx, self.tx_cap, self.tx_start)];
+            let found = read(&mut buf);
+            let due: Vec<u8> = (self.tx..self.tx + found.bytes()).map(byte).collect();
+            assert_eq!(buf[..found.bytes()], due[..], "the peer is sent bytes out of Ruby's stream");
             self.tx += found.bytes();
             Some(found)
         }
@@ -974,7 +1017,12 @@ mod tests {
         }
 
         fn drain<R: Moved>(&mut self, write: impl FnOnce(&[u8]) -> R) -> Option<R> {
-            let found = self.holds().then(|| write(&vec![0; self.rx]))?;
+            if !self.holds() {
+                return None;
+            }
+            let at = self.sent - self.rx;
+            let held: Vec<u8> = (at..at + piece(at, self.rx, self.rx_cap, self.rx_start)).map(byte).collect();
+            let found = write(&held);
             self.rx -= found.bytes();
             Some(found)
         }
@@ -994,12 +1042,26 @@ mod tests {
     /// model names them.
     type Sight = (ModelPair, ModelSock, String, String, String);
 
-    /// Returns the half of a line of Passes that is under `side`.
-    fn sight(f: &HashMap<String, String>, side: &str) -> Sight {
+    /// Returns what the model has of a Sight, which is all of it but the
+    /// places where the two streams end.
+    fn counts((mut pair, mut sock, left, wait, phase): Sight) -> Sight {
+        (pair.wrote, sock.sent) = (0, 0);
+        (pair, sock, left, wait, phase)
+    }
+
+    /// Returns the half of a line of Passes that is under `side`. Each
+    /// stream begins at the first byte that the socket or the pair holds
+    /// of it: Ruby's at the first that the socket holds, which the peer
+    /// has yet to acknowledge, and the peer's at the first that the pair
+    /// holds, which Ruby has yet to read. In the storage of the ring that
+    /// sends, Ruby's stream begins at `tx_start`, and in the storage of the
+    /// ring that receives, the peer's stream begins at `rx_start`.
+    fn sight(f: &HashMap<String, String>, side: &str, (tx_start, rx_start): (usize, usize)) -> Sight {
         let text = |name: &str| f[&format!("{side}.{name}")].clone();
         let flag = |name: &str| text(name) == "TRUE";
         let count = |name: &str| text(name).parse::<usize>().unwrap();
         let pair = ModelPair {
+            wrote: count("sock.tx") + count("pair.fromRuby"),
             from_ruby: count("pair.fromRuby"),
             for_ruby: count("pair.forRuby"),
             from_shut: flag("pair.fromShut"),
@@ -1017,13 +1079,17 @@ mod tests {
             _ => Up::Ended,
         };
         let sock = ModelSock {
+            sent: count("pair.forRuby") + count("sock.rx"),
+            tx_start,
+            rx_start,
             up,
             down: flag("sock.down"),
             tx: count("sock.tx"),
             rx: count("sock.rx"),
             cut: flag("sock.cut"),
             owed: text("sock.owed"),
-            cap: f["caps.tx"].parse().unwrap(),
+            tx_cap: f["caps.tx"].parse().unwrap(),
+            rx_cap: f["caps.rx"].parse().unwrap(),
         };
         (pair, sock, text("left"), text("wait"), text("phase"))
     }
@@ -1060,8 +1126,8 @@ mod tests {
         assert!(passes.lines().count() > 1000, "TLC reaches more states than {path:?} has");
         for line in passes.lines() {
             let f = fields(line);
-            let (mut pair, mut sock, left, wait, phase) = sight(&f, "from");
             if f["at"] == "shake" {
+                let (pair, _, _, _, phase) = sight(&f, "from", (0, 0));
                 let left = if phase == "connecting" { pair.hangup() != Hangup::No } else { f["listens"] == "FALSE" };
                 let opening = match f["opening"].as_str() {
                     "pending" => Opening::Pending,
@@ -1072,39 +1138,48 @@ mod tests {
                 assert_eq!(said, f["shake"], "shake says otherwise in {line}");
                 continue;
             }
-            let asked = asks(&pair, sock.has_room(), sock.holds(), left != "no");
-            let ask = |name: &str, event| if f[&format!("asks.{name}")] == "TRUE" { event } else { 0 };
-            let watched =
-                (f["asks.watched"] == "TRUE").then_some(ask("read", libc::POLLIN) | ask("write", libc::POLLOUT));
-            assert_eq!(asked, watched, "poll is asked otherwise in {line}");
+            // Each ring of the socket may begin at any place in its
+            // storage, wherever the other begins. Each pair of places gives
+            // carry the bytes in other pieces, and the outcome must be the
+            // same.
+            let cap = |name: &str| f[&format!("caps.{name}")].parse::<usize>().unwrap();
+            for at in (0..cap("tx")).flat_map(|tx| (0..cap("rx")).map(move |rx| (tx, rx))) {
+                let (mut pair, mut sock, left, wait, _) = sight(&f, "from", at);
+                let asked = asks(&pair, sock.has_room(), sock.holds(), left != "no");
+                let ask = |name: &str, event| if f[&format!("asks.{name}")] == "TRUE" { event } else { 0 };
+                let watched =
+                    (f["asks.watched"] == "TRUE").then_some(ask("read", libc::POLLIN) | ask("write", libc::POLLOUT));
+                assert_eq!(asked, watched, "poll is asked otherwise in {line}");
 
-            let (mut left, mut wait) = (since(&left, TCP_TIMEOUT), since(&wait, FIN_WAIT));
-            let closing = f["from.closing"] == "TRUE";
-            let fate = match f["at"].as_str() {
-                "idle" => carry(&mut pair, &mut sock, &mut left, &mut wait, NOW, closing),
-                "take" => take(&mut pair, &mut sock).unwrap_or(Fate::Rest),
-                "give" => {
-                    give(&mut pair, &mut sock);
-                    Fate::Rest
-                }
-                "end" => {
-                    end(&mut pair, &sock);
-                    Fate::Rest
-                }
-                "judge" => judge(&pair, &sock, &mut left, &mut wait, NOW, closing),
-                at => panic!("the model has no step {at}"),
-            };
-            // step resets the socket of a connection that carry aborts.
-            let phase = match fate {
-                Fate::Rest => "open",
-                Fate::Close => "dead",
-                Fate::Abort => {
-                    sock.abort();
-                    "dead"
-                }
-            };
-            let after = (pair, sock, named(left, TCP_TIMEOUT).into(), named(wait, FIN_WAIT).into(), phase.into());
-            assert_eq!(after, sight(&f, "to"), "the code goes otherwise from {line}");
+                let (mut left, mut wait) = (since(&left, TCP_TIMEOUT), since(&wait, FIN_WAIT));
+                let closing = f["from.closing"] == "TRUE";
+                let fate = match f["at"].as_str() {
+                    "idle" => carry(&mut pair, &mut sock, &mut left, &mut wait, NOW, closing),
+                    "take" => take(&mut pair, &mut sock).unwrap_or(Fate::Rest),
+                    "give" => {
+                        give(&mut pair, &mut sock);
+                        Fate::Rest
+                    }
+                    "end" => {
+                        end(&mut pair, &sock);
+                        Fate::Rest
+                    }
+                    "judge" => judge(&pair, &sock, &mut left, &mut wait, NOW, closing),
+                    at => panic!("the model has no step {at}"),
+                };
+                // step resets the socket of a connection that carry aborts.
+                let phase = match fate {
+                    Fate::Rest => "open",
+                    Fate::Close => "dead",
+                    Fate::Abort => {
+                        sock.abort();
+                        "dead"
+                    }
+                };
+                let after = (pair, sock, named(left, TCP_TIMEOUT).into(), named(wait, FIN_WAIT).into(), phase.into());
+                let want = counts(sight(&f, "to", at));
+                assert_eq!(counts(after), want, "the code goes otherwise from {line}, with rings from {at:?}");
+            }
         }
         // `rake conform` stops unless a test prints that it held the code
         // to the file.
