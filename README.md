@@ -183,7 +183,7 @@ socket.
 
 | Command | What it runs | What it takes |
 | --- | --- | --- |
-| `rake test` | The unit tests of the library, and the Ruby tests, in which two tunnels of one process are each other's peer. | Cargo |
+| `rake test` | The unit tests of the library, and the Ruby tests, in which two tunnels of one process are each other's peer, and a test of Ruby's part of the model `wake`, against a stand-in for the library. | Cargo |
 | `rake slow` | The unit tests that wait for a timer of WireGuard or of TCP to run out. | Cargo |
 | `rake fixtures` | Builds Wireproxy, an SSH server and `kernelpeer` into `tmp/bin`. The tests that need them are skipped without them. | Go |
 | `rake test TEST=test/test_ring.rb` | The tests against Wireproxy, which is wireguard-go with the netstack of gVisor. | `rake fixtures` |
@@ -191,7 +191,7 @@ socket.
 | `rake vpp`, then `sudo env "PATH=$PATH" ruby -Ilib -Itest test/test_vpp.rb` | The tests against VPP, which the task fetches as packages for Ubuntu 24.04. | root, ethtool |
 | `rake tla` | TLC on the TLA+ models. The task fetches TLC. | Java |
 | `rake tla:large` | TLC on the large variants of the models, which takes about a quarter of an hour on thirty cores. | Java |
-| `rake conform` | A socket pair of the kernel, in each state of the module `pair` that a test can bring about, and a listener's socket pair, in each state of the module `ctl` that the model `ctls` reaches. Then the code that begins a connection and moves its bytes, in every state that TLC reaches of the model of it. Then the listener of the stack, in each state of the model `listen` that a test can bring about. Then the threads of a tunnel, in each step of the model `wake` that a test can bring about. Then the sockets of the copy of smoltcp, which may do only what TLC says that the model `ack` allows. | Java, Cargo |
+| `rake conform` | A socket pair of the kernel, in each state of the module `pair` that a test can bring about, and a listener's socket pair, in each state of the module `ctl` that the model `ctls` reaches. Then the code that begins a connection and moves its bytes, in every state that TLC reaches of the model of it. Then the listener of the stack, in each state of the model `listen` that a test can bring about. Then the threads of a tunnel, in each step of the model `wake` that a test can bring about, and Ruby's part of those steps. Then the sockets of the copy of smoltcp, which may do only what TLC says that the model `ack` allows. | Java, Cargo |
 | `rake vendored` | The tests that smoltcp and boringtun have of their own, on the copies in `ext/sallyport/vendor`. First `rake deviations` checks that each change of a copy is of a deviation that has a class, and that the copies are laid out as rustfmt lays them out. | Cargo, the whole history |
 
 The tests against another implementation put it in a ring. A test writes
@@ -418,6 +418,22 @@ a step. A caller that tests `dead` before it takes the lock of the
 commands passes it, and so does a thread that sets `dead` after it has
 let the lock go. A tunnel that the test closes has no connections, so
 the test shows nothing of a thread that lingers to serve them.
+
+Ruby's part of `wake` is held to it by a Ruby test, in which a stand-in
+for the library, and the holder of the handle, stop each thread where a
+step of the model begins. Two or three threads call the library: one
+connects, one listens and one asks how many connections the tunnel has.
+Another thread closes the tunnel. The test takes the threads along each
+step that the model has for them. After each step, each thread must be
+where the model has it, and so must the lock, the handle, and whether
+the library freed it. Where the model has a thread wait for the lock,
+the thread must wait. A call on a closed tunnel must raise IOError and
+not reach the library, and a thread that holds the lock must not take it
+again. The closing thread raises in itself once it has taken the handle,
+and the exception must wait until the library has freed the handle.
+`rake test` runs the test on steps of its own. `rake conform` runs it
+with the steps that TLC wrote, and the test first checks that its steps
+are those of the model, as Ruby's threads see the model.
 
 The copy of smoltcp is held to `ack` by a test of its own, which `rake
 conform` runs too. TLC writes each step that the model allows a socket,

@@ -122,7 +122,7 @@ task tla: "tla:tools" do
 end
 
 desc "Hold the kernel and the code to what TLC writes of the models (needs Java)"
-task conform: "tla:tools" do
+task conform: %w[tla:tools compile] do
   # TLC writes each step that the module `pair` allows, in each state
   # that the model `pairs` reaches. A unit test makes each step on a
   # socket pair of the kernel.
@@ -161,6 +161,10 @@ task conform: "tla:tools" do
   conform({"SALLYPORT_WAKE_STEPS" => "tmp/tla/wake.Steps"},
           "cargo", "test", "--release", "--locked", "--manifest-path", "ext/sallyport/Cargo.toml",
           "engine::tests::the_threads_of_a_tunnel_take_each_step_of_the_model_wake", "--", "--show-output")
+  # A Ruby test holds Tunnel#close and the calls that ask something of
+  # the thread to Ruby's part of those steps, with a stand-in for the
+  # library.
+  conform({"SALLYPORT_WAKE_STEPS" => "tmp/tla/wake.Steps"}, "ruby", "-w", "-Ilib", "-Itest", "test/test_wake.rb")
   # TLC writes each step that the model `ack` allows a socket, in each
   # state that it reaches. A test in the copy of smoltcp holds sockets
   # to those steps: two that a path joins, and one that it makes for
@@ -189,24 +193,24 @@ def smoltcp_features
   default + ["--features", found[0].fetch("features").join(",")]
 end
 
-# Runs tests of cargo with files that TLC wrote, each of which a
-# variable names. Stops unless a test printed that it held what it tests
-# to each file, which cargo is told to show. cargo ends well when its
-# filter finds no test, and a test can pass that read no file. Nothing
+# Runs tests with files that TLC wrote, each of which a variable names.
+# Stops unless a test printed that it held what it tests to each file.
+# cargo is told to show what its tests print. A test can pass that read
+# no file, and cargo ends well when its filter finds no test. Nothing
 # has then been held to the model.
-def conform(files, *cargo)
+def conform(files, *command)
   files = files.transform_values { |file| File.expand_path(file, __dir__) }
   # Each line is printed when it comes, also to a pipe.
   $stdout.sync = true
-  puts "#{files.map { |variable, file| "#{variable}=#{file}" }.join(" ")} #{cargo.join(" ")}"
+  puts "#{files.map { |variable, file| "#{variable}=#{file}" }.join(" ")} #{command.join(" ")}"
   held = []
-  IO.popen(files, cargo, err: [:child, :out]) do |out|
+  IO.popen(files, command, err: [:child, :out]) do |out|
     out.each_line do |line|
       print line
       held |= files.values.select { |file| line.chomp.end_with?("held to #{file}") }
     end
   end
-  abort "#{cargo.first(2).join(" ")} failed" unless $?.success?
+  abort "#{command.first(2).join(" ")} failed" unless $?.success?
   (files.values - held).each { |file| abort "no test printed that it held what it tests to #{file}" }
 end
 
