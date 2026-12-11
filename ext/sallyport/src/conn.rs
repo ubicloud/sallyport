@@ -856,7 +856,7 @@ mod tests {
     use crate::sock::Moved;
     use crate::tlc::fields;
     use std::cell::Cell;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     // The model says what carry does, and this test holds carry to it. For
     // each state of an open connection, the model gives what poll is
@@ -1276,5 +1276,38 @@ mod tests {
         // `rake conform` stops unless a test prints that it held the code
         // to the file.
         println!("{} lines, held to {}", passes.lines().count(), std::path::Path::new(&path).display());
+    }
+
+    #[test]
+    fn the_kernel_is_held_in_each_state_of_the_pair_that_the_model_reaches() {
+        // A test in pair.rs makes each step of the module "pair" on a pair
+        // of the kernel, in each state that the model "pairs" reaches, but
+        // those inside a close. Each state of the pair in Passes must be
+        // one of them, unless it is inside a close. `rake conform` names
+        // both files.
+        let names = ("SALLYPORT_PASSES", "SALLYPORT_PAIR_STEPS");
+        let (Some(passes), Some(steps)) = (std::env::var_os(names.0), std::env::var_os(names.1)) else { return };
+        let read =
+            |path: &std::ffi::OsString| std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+        let fields_of_pair = ["fromRuby", "forRuby", "fromShut", "forShut", "gone", "err", "done", "deaf", "told"];
+        let state = |f: &HashMap<String, String>, cap: &str, side: &str| {
+            let mut state = vec![f[cap].clone()];
+            state.extend(fields_of_pair.iter().map(|name| f[&format!("{side}{name}")].clone()));
+            state.join(" ")
+        };
+        let held: HashSet<String> = read(&steps).lines().map(|line| state(&fields(line), "cap", "from.")).collect();
+        let mut reached = HashSet::new();
+        for line in read(&passes).lines() {
+            let f = fields(line);
+            for side in ["from.pair.", "to.pair."] {
+                if f[&format!("{side}gone")] != "going" {
+                    reached.insert(state(&f, "caps.pair", side));
+                }
+            }
+        }
+        for state in &reached {
+            assert!(held.contains(state), "the kernel is held in no state {state} of the pair");
+        }
+        println!("{} states of the pair, held to {}", reached.len(), std::path::Path::new(&steps).display());
     }
 }

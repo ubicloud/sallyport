@@ -118,15 +118,25 @@ desc "Check the TLA+ models with TLC (needs Java)"
 task tla: "tla:tools" do
   # The models are named, so that one that the tool no longer finds is
   # missed.
-  sh "tools/tla", "check", "wake", "conn", "listen", "ack"
+  sh "tools/tla", "check", "wake", "pairs", "conn", "listen", "ack"
 end
 
-desc "Hold the code to the models `conn` and `ack` (needs Java)"
+desc "Hold the kernel and the code to what TLC writes of the models (needs Java)"
 task conform: "tla:tools" do
+  # TLC writes each step that the module `pair` allows, in each state
+  # that the model `pairs` reaches. A unit test makes each step on a
+  # socket pair of the kernel.
+  sh "tools/tla", "values", "pairs", "Steps"
+  pairs = {"SALLYPORT_PAIR_STEPS" => "tmp/tla/pairs.Steps"}
+  conform(pairs, "cargo", "test", "--release", "--locked", "--manifest-path", "ext/sallyport/Cargo.toml",
+          "pair::tests", "--", "--show-output")
   # TLC writes what the model makes of each state that it reaches, and a
-  # unit test gives the code each of those states.
+  # unit test gives the code each of those states. Another test takes
+  # each state of the pair that the model reaches before our end of the
+  # pair is closed. Each must be one that the kernel was held in, unless
+  # it is inside a close.
   sh "tools/tla", "values", "conn", "Passes"
-  conform("SALLYPORT_PASSES", "tmp/tla/conn.Passes",
+  conform({"SALLYPORT_PASSES" => "tmp/tla/conn.Passes", **pairs},
           "cargo", "test", "--release", "--locked", "--manifest-path", "ext/sallyport/Cargo.toml", "conn::tests",
           "--", "--show-output")
   # TLC writes each step that the model `ack` allows a socket, in each
@@ -137,7 +147,7 @@ task conform: "tla:tools" do
   # library runs. It is built without --release, as the other tests of
   # the copy are.
   sh "tools/tla", "values", "ack", "Steps"
-  conform("TCP_MODEL_STEPS", "tmp/tla/ack.Steps",
+  conform({"TCP_MODEL_STEPS" => "tmp/tla/ack.Steps"},
           "cargo", "test", "--lib", *smoltcp_features, "--manifest-path", "ext/sallyport/vendor/smoltcp/Cargo.toml",
           "--locked", "--target-dir", "ext/sallyport/target/vendored", "socket::tcp::test::model",
           "--", "--ignored", "--show-output")
@@ -157,25 +167,25 @@ def smoltcp_features
   default + ["--features", found[0].fetch("features").join(",")]
 end
 
-# Runs tests of cargo with a file that TLC wrote, which a variable
-# names. Stops unless a test printed that it held the code to that file,
-# which cargo is told to show. cargo ends well when its filter finds no
-# test, and a test can pass that read no file. Nothing has then held the
-# code to the model.
-def conform(variable, file, *cargo)
-  file = File.expand_path(file, __dir__)
+# Runs tests of cargo with files that TLC wrote, each of which a
+# variable names. Stops unless a test printed that it held what it tests
+# to each file, which cargo is told to show. cargo ends well when its
+# filter finds no test, and a test can pass that read no file. Nothing
+# has then been held to the model.
+def conform(files, *cargo)
+  files = files.transform_values { |file| File.expand_path(file, __dir__) }
   # Each line is printed when it comes, also to a pipe.
   $stdout.sync = true
-  puts "#{variable}=#{file} #{cargo.join(" ")}"
-  held = false
-  IO.popen({variable => file}, cargo, err: [:child, :out]) do |out|
+  puts "#{files.map { |variable, file| "#{variable}=#{file}" }.join(" ")} #{cargo.join(" ")}"
+  held = []
+  IO.popen(files, cargo, err: [:child, :out]) do |out|
     out.each_line do |line|
       print line
-      held ||= line.chomp.end_with?("held to #{file}")
+      held |= files.values.select { |file| line.chomp.end_with?("held to #{file}") }
     end
   end
   abort "#{cargo.first(2).join(" ")} failed" unless $?.success?
-  abort "no test printed that it held the code to #{file}" unless held
+  (files.values - held).each { |file| abort "no test printed that it held what it tests to #{file}" }
 end
 
 namespace :tla do

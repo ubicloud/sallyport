@@ -72,9 +72,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ethtool libunwind8
       - run: bundle exec rake compile vpp
       - run: sudo env "PATH=$PATH" SALLYPORT_NO_SKIP=1 ruby -w -Ilib -Itest test/test_vpp.rb
-  # TLC checks the TLA+ models that are in the source. Two tests then
-  # hold code to what TLC writes of a model: the code of an open
-  # connection, and the sockets of the copy of smoltcp.
+  # TLC checks the TLA+ models that are in the source. Tests then hold
+  # the kernel and the code to what TLC writes of the models.
   # TLC takes about a quarter of an hour over the large variants of the
   # models on thirty cores, so they have a runner of their own, and
   # twice that time before the job is stopped. Holding the code to the

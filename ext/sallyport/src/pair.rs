@@ -286,9 +286,58 @@ impl Pair {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tlc::fields;
+    use std::collections::{BTreeSet, HashMap, VecDeque};
     use std::io::{ErrorKind, Read, Write};
     use std::net::Shutdown;
     use std::os::unix::net::UnixStream;
+
+    // The module "pair" has no configuration: the model "conn" is checked
+    // with it. The model "pairs" lets Ruby and the stack make every move
+    // and call that "pair" has, in any order, so that TLC reaches each
+    // state that the module allows. `rake conform` has TLC write each step
+    // in each of those states, and the last test below makes each step on
+    // a pair of the kernel.
+    //
+    // TLA-pairs> EXTENDS Naturals
+    // TLA-pairs> CONSTANTS PairCap, Budget
+    // TLA-pairs> P == INSTANCE pair
+    // TLA-pairs> VARIABLE p
+    // TLA-pairs> \* Linux closes Ruby's end in one call, and a test cannot stop it between
+    // TLA-pairs> \* the two steps that "pair" has of a close. So a close is one step here.
+    // TLA-pairs> Closed(q) == UNION {P!Closes(r) : r \in {r \in P!Closes(q) : r.gone = "going"}}
+    // TLA-pairs> \* A step is who makes it, how many bytes it moves, what the call said, and
+    // TLA-pairs> \* the pair after it.
+    // TLA-pairs> Step(name, n, said, q) == [step |-> name, n |-> n, said |-> said, to |-> q]
+    // TLA-pairs> Moves(q) ==
+    // TLA-pairs>        {Step("ruby writes", 1, "", r) : r \in P!Writes(q)}
+    // TLA-pairs>   \cup {Step("ruby reads", 1, "", r) : r \in P!Reads(q)}
+    // TLA-pairs>   \cup {Step(IF r.fromShut # q.fromShut THEN "ruby shuts its writing" ELSE "ruby shuts its reading",
+    // TLA-pairs>              0, "", r) : r \in P!Shuts(q)}
+    // TLA-pairs>   \cup {Step("ruby closes", 0, "", r) : r \in Closed(q)}
+    // TLA-pairs>   \cup {Step("read", n, P!Read(q), P!Took(q, n)) : n \in IF P!Read(q) = "bytes" THEN 1..q.fromRuby ELSE {0}}
+    // TLA-pairs>   \cup {Step("write", n, P!Write(q), P!Gave(q, n)) : n \in IF P!Write(q) = "bytes" THEN 1..P!Room(q) ELSE {0}}
+    // TLA-pairs>   \cup {Step("stop", 0, "", P!Stop(q)), Step("end", 0, "", P!End(q)), Step("shut", 0, "", P!Shut(q))}
+    // TLA-pairs> Init == p = P!New
+    // TLA-pairs> Next == \E m \in Moves(p) : p' = m.to
+    // TLA-pairs> Spec == Init /\ [][Next]_p
+    // TLA-pairs> \* What the test can see of a pair. Ruby's budget is the test's to keep,
+    // TLA-pairs> \* and the kernel does not keep it.
+    // TLA-pairs> Seen(q) == [fromRuby |-> q.fromRuby, forRuby |-> q.forRuby, fromShut |-> q.fromShut,
+    // TLA-pairs>             forShut |-> q.forShut, gone |-> q.gone, err |-> q.err,
+    // TLA-pairs>             done |-> q.done, deaf |-> q.deaf, told |-> q.told,
+    // TLA-pairs>             readable |-> P!Readable(q), writable |-> P!Writable(q),
+    // TLA-pairs>             hungup |-> P!HungUp(q), unread |-> P!Unread(q),
+    // TLA-pairs>             writes |-> P!Writes([q EXCEPT !.quota = 1]) # {}, reads |-> P!Reads(q) # {}]
+    // TLA-pairs> \* tools/tla writes the elements of Steps for the test below. A step from a
+    // TLA-pairs> \* new pair says so, and the test finds its way to each state from there.
+    // TLA-pairs> Steps == {[cap |-> PairCap, new |-> Seen(p) = Seen(P!New), from |-> Seen(p), step |-> m.step,
+    // TLA-pairs>            n |-> m.n, said |-> m.said, to |-> Seen(m.to)] : m \in Moves(p)}
+    //
+    // TLA-pairs.cfg> SPECIFICATION Spec
+    // TLA-pairs.cfg> CONSTANTS PairCap = 2
+    // TLA-pairs.cfg>   Budget = 2
+    // TLA-pairs.cfg/one> PairCap = 1
 
     /// Makes a pair, and returns our end and Ruby's end.
     fn pair() -> (Pair, UnixStream) {
@@ -443,5 +492,249 @@ mod tests {
         assert!(ours.read(buf) == Took::Bytes(6) && ours.read(buf) == Took::End);
         assert_eq!(ours.write(b"abc"), Gave::Refused);
         assert!(ruby.read(buf).unwrap() == 3 && ruby.read(buf).unwrap() == 0);
+    }
+
+    /// The size of each write and read of the test that moves bytes. The
+    /// kernel keeps each write in a buffer of its own, so a pair holds a
+    /// number of them that does not depend on the order of the writes.
+    const CHUNK: usize = 1024;
+
+    /// A pair of the kernel that the test drives as the model "pairs"
+    /// says, with Ruby's end, or none once Ruby has closed it. A count of
+    /// the model is a number of chunks: the pair is full at the cap, and
+    /// each count below it is that many parts of the pair.
+    struct Kernel {
+        ours: Pair,
+        ruby: Option<UnixStream>,
+        cap: usize,
+        full: usize,
+    }
+
+    impl Kernel {
+        fn new(cap: usize, full: usize) -> Kernel {
+            let (ours, ruby) = pair();
+            Kernel { ours, ruby: Some(ruby), cap, full }
+        }
+
+        /// Returns how many chunks a count of the model is.
+        fn chunks(&self, count: usize) -> usize {
+            if count == self.cap {
+                self.full
+            } else {
+                count * (self.full / self.cap)
+            }
+        }
+
+        /// Returns the count of the model that a number of bytes is.
+        fn count(&self, bytes: usize) -> Result<usize, String> {
+            (0..=self.cap)
+                .find(|&count| self.chunks(count) * CHUNK == bytes)
+                .ok_or_else(|| format!("{bytes} bytes are no count of the model"))
+        }
+
+        /// Returns how many chunks that Ruby wrote wait for our end.
+        fn written(&self) -> usize {
+            sys::readable(self.ours.raw()) / CHUNK
+        }
+
+        /// Returns how many chunks that our end wrote wait for Ruby.
+        fn unread(&self) -> usize {
+            self.ruby.as_ref().map_or(0, |ruby| sys::readable(ruby.as_raw_fd()) / CHUNK)
+        }
+
+        fn ruby(&mut self) -> &mut UnixStream {
+            self.ruby.as_mut().expect("Ruby's end is open")
+        }
+
+        /// Makes the step of a line of Steps, and says what came of it
+        /// that the line does not say.
+        fn step(&mut self, f: &HashMap<String, String>) -> Result<(), String> {
+            let count = |name: &str| f[name].parse::<usize>().unwrap();
+            let said = f["said"].as_str();
+            match f["step"].as_str() {
+                "ruby writes" => {
+                    for _ in self.written()..self.chunks(count("from.fromRuby") + 1) {
+                        let wrote = self.ruby().write(&[1; CHUNK]).map_err(|e| format!("Ruby could not write: {e}"))?;
+                        (wrote == CHUNK).then_some(()).ok_or(format!("Ruby wrote {wrote} bytes"))?;
+                    }
+                }
+                "ruby reads" => {
+                    let want = (self.unread() - self.chunks(count("from.forRuby") - 1)) * CHUNK;
+                    let read = self.ruby().read(&mut vec![0; want]).map_err(|e| format!("Ruby could not read: {e}"))?;
+                    (read == want).then_some(()).ok_or(format!("Ruby read {read} of {want} bytes"))?;
+                }
+                "ruby shuts its writing" => self.ruby().shutdown(Shutdown::Write).map_err(|e| e.to_string())?,
+                "ruby shuts its reading" => self.ruby().shutdown(Shutdown::Read).map_err(|e| e.to_string())?,
+                "ruby closes" => self.ruby = None,
+                "read" => {
+                    let (took, want) = if said == "bytes" {
+                        let want = (self.written() - self.chunks(count("from.fromRuby") - count("n"))) * CHUNK;
+                        (self.ours.read(&mut vec![0; want]), Took::Bytes(want))
+                    } else {
+                        let want = match said {
+                            "nothing" => Took::Nothing,
+                            "end" => Took::End,
+                            _ => Took::Reset,
+                        };
+                        (self.ours.read(&mut [0; CHUNK]), want)
+                    };
+                    (took == want).then_some(()).ok_or(format!("a read gave {took:?}"))?;
+                }
+                "write" => {
+                    let gave = self.ours.write(&[7; CHUNK]);
+                    let want = match said {
+                        "bytes" => Gave::Bytes(CHUNK),
+                        "full" => Gave::Full,
+                        _ => Gave::Refused,
+                    };
+                    (gave == want).then_some(()).ok_or(format!("a write gave {gave:?}"))?;
+                    if said == "bytes" {
+                        for _ in self.unread()..self.chunks(count("from.forRuby") + count("n")) {
+                            let gave = self.ours.write(&[7; CHUNK]);
+                            (gave == want).then_some(()).ok_or(format!("a later write gave {gave:?}"))?;
+                        }
+                    }
+                }
+                "stop" => self.ours.stop(),
+                "end" => self.ours.end(),
+                "shut" => self.ours.shut(),
+                step => panic!("the model has no step {step}"),
+            }
+            Ok(())
+        }
+
+        /// Says whether the pair is what the half of a line of Steps
+        /// under `side` says that it is.
+        fn is(&mut self, f: &HashMap<String, String>, side: &str) -> Result<(), String> {
+            let ours = self.ours.raw();
+            let events = sys::revents(ours, libc::POLLIN | libc::POLLOUT | libc::POLLRDHUP);
+            let has = |event| (events & event != 0).to_string().to_uppercase();
+            let hangup = match self.ours.hangup() {
+                Hangup::No => ("FALSE", "FALSE"),
+                Hangup::Yes => ("TRUE", "FALSE"),
+                Hangup::Unread => ("TRUE", "TRUE"),
+            };
+            let for_shut = self
+                .ruby
+                .as_ref()
+                .is_none_or(|ruby| sys::revents(ruby.as_raw_fd(), libc::POLLRDHUP) & libc::POLLRDHUP != 0);
+            let flag = |b: bool| b.to_string().to_uppercase();
+            let seen = [
+                ("fromRuby", self.count(sys::readable(ours))?.to_string()),
+                ("forRuby", self.count(self.unread() * CHUNK)?.to_string()),
+                ("fromShut", has(libc::POLLRDHUP)),
+                ("forShut", flag(for_shut)),
+                ("gone", if self.ruby.is_some() { "no" } else { "yes" }.to_string()),
+                ("err", has(libc::POLLERR)),
+                ("done", flag(self.ours.done())),
+                ("deaf", flag(self.ours.deaf())),
+                ("told", flag(self.ours.told())),
+                ("readable", has(libc::POLLIN)),
+                ("writable", has(libc::POLLOUT)),
+                ("hungup", hangup.0.to_string()),
+                ("unread", hangup.1.to_string()),
+            ];
+            for (name, value) in seen {
+                let want = &f[&format!("{side}.{name}")];
+                if *want != value {
+                    return Err(format!("{name} is {value}, and the model has {want}"));
+                }
+            }
+            // Where the model has no write by Ruby, the kernel refuses a
+            // write by Ruby. Where it has no read by Ruby, a read by Ruby
+            // gives no bytes.
+            if let Some(ruby) = self.ruby.as_mut() {
+                if f[&format!("{side}.writes")] == "FALSE" {
+                    if let Ok(n) = ruby.write(&[1; CHUNK]) {
+                        return Err(format!("Ruby wrote {n} bytes where the model has no write"));
+                    }
+                }
+                if f[&format!("{side}.reads")] == "FALSE" {
+                    if let Ok(n @ 1..) = ruby.read(&mut [0; CHUNK]) {
+                        return Err(format!("Ruby read {n} bytes where the model has no read"));
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Returns the half of a line of Steps that is under `side`, as one
+    /// text that names a state of the model.
+    fn state(f: &HashMap<String, String>, side: &str) -> String {
+        let mut fields: Vec<String> = f
+            .iter()
+            .filter_map(|(name, value)| Some(format!("{}={value}", name.strip_prefix(&format!("{side}."))?)))
+            .collect();
+        fields.sort();
+        fields.join(" ")
+    }
+
+    #[test]
+    fn the_kernel_does_what_the_module_pair_says_in_every_state_that_tlc_reaches() {
+        // `rake conform` names the file that TLC wrote.
+        let Some(path) = std::env::var_os("SALLYPORT_PAIR_STEPS") else { return };
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines.len() > 1000, "TLC reaches more steps than {path:?} has");
+        // A pair holds as many chunks one way as the other.
+        let full = {
+            let (mut ours, mut ruby) = pair();
+            let ours_full =
+                std::iter::from_fn(|| (ours.write(&[7; CHUNK]) == Gave::Bytes(CHUNK)).then_some(())).count();
+            let ruby_full = std::iter::from_fn(|| ruby.write(&[1; CHUNK]).ok().filter(|&n| n == CHUNK)).count();
+            assert_eq!(ours_full, ruby_full);
+            ours_full
+        };
+        let mut steps = 0;
+        let caps: BTreeSet<usize> = lines.iter().map(|line| fields(line)["cap"].parse().unwrap()).collect();
+        for cap in caps {
+            let edges: Vec<HashMap<String, String>> =
+                lines.iter().map(|line| fields(line)).filter(|f| f["cap"] == cap.to_string()).collect();
+            let new = edges.iter().find(|f| f["new"] == "TRUE").map(|f| state(f, "from")).expect("a new pair");
+            // For each state, this keeps the first step that reaches it and
+            // the state before that step. They give the shortest way to the
+            // state from a new pair.
+            let mut before: HashMap<String, (String, usize)> = HashMap::new();
+            let mut queue = VecDeque::from([new.clone()]);
+            let mut out: HashMap<String, Vec<usize>> = HashMap::new();
+            for (at, f) in edges.iter().enumerate() {
+                out.entry(state(f, "from")).or_default().push(at);
+            }
+            while let Some(s) = queue.pop_front() {
+                for &at in out.get(&s).into_iter().flatten() {
+                    let to = state(&edges[at], "to");
+                    if to != new && !before.contains_key(&to) {
+                        before.insert(to.clone(), (s.clone(), at));
+                        queue.push_back(to);
+                    }
+                }
+            }
+            for (at, f) in edges.iter().enumerate() {
+                let mut way = vec![at];
+                let mut s = state(f, "from");
+                while s != new {
+                    let (prior, step) = before.get(&s).unwrap_or_else(|| panic!("no way to {s}")).clone();
+                    way.push(step);
+                    s = prior;
+                }
+                let mut kernel = Kernel::new(cap, full);
+                kernel.is(&edges[way[way.len() - 1]], "from").unwrap_or_else(|e| panic!("a new pair: {e}"));
+                for &at in way.iter().rev() {
+                    let f = &edges[at];
+                    let line = format!("{} {} {} from {}", f["step"], f["n"], f["said"], state(f, "from"));
+                    kernel.step(f).unwrap_or_else(|e| panic!("{e} in {line}"));
+                    kernel.is(f, "to").unwrap_or_else(|e| panic!("{e} after {line}"));
+                    steps += 1;
+                }
+            }
+        }
+        // `rake conform` stops unless a test prints that it held the kernel
+        // to the file.
+        println!(
+            "{} lines in {full} chunks of {CHUNK} bytes, {steps} steps, held to {}",
+            lines.len(),
+            std::path::Path::new(&path).display()
+        );
     }
 }

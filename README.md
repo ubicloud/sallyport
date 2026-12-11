@@ -191,7 +191,7 @@ socket.
 | `rake vpp`, then `sudo env "PATH=$PATH" ruby -Ilib -Itest test/test_vpp.rb` | The tests against VPP, which the task fetches as packages for Ubuntu 24.04. | root, ethtool |
 | `rake tla` | TLC on the TLA+ models. The task fetches TLC. | Java |
 | `rake tla:large` | TLC on the large variants of the models, which takes about a quarter of an hour on thirty cores. | Java |
-| `rake conform` | The code that begins a connection and moves its bytes, in every state that TLC reaches of the model of it. Then the sockets of the copy of smoltcp, which may do only what TLC says that the model `ack` allows. | Java, Cargo |
+| `rake conform` | A socket pair of the kernel, in each state of the module `pair` that a test can bring about. Then the code that begins a connection and moves its bytes, in every state that TLC reaches of the model of it. Then the sockets of the copy of smoltcp, which may do only what TLC says that the model `ack` allows. | Java, Cargo |
 | `rake vendored` | The tests that smoltcp and boringtun have of their own, on the copies in `ext/sallyport/vendor`. First `rake deviations` checks that each change of a copy is of a deviation that has a class, and that the copies are laid out as rustfmt lays them out. | Cargo, the whole history |
 
 The tests against another implementation put it in a ring. A test writes
@@ -285,7 +285,27 @@ variant has sizes that a socket of the library can have, and one end
 has the buffer of the library, so that a test can begin with a
 handshake.
 
-The code is held to `conn` as the kernel is held to `pair`. `carry` is
+The kernel is held to `pair` by a test of each step. The model `pairs`
+lets Ruby and the stack make each move and call that `pair` has, in any
+order, with a pair that holds a byte each way and with one that holds
+two. `rake conform` has TLC write each step in each state that it
+reaches. For each step, a test makes a socket pair of the kernel, brings
+it to the state of the step by the steps that lead there from a new
+pair, and then makes the step. What the call says, and the pair
+afterwards as poll and the kernel's counts show it, must be what TLC
+wrote. Where the model has no write by Ruby, the kernel must refuse a
+write by Ruby. Where it has no read by Ruby, a read by Ruby must give no
+bytes. A byte of the model is a part of what the kernel's pair holds: a
+pair of the model that is full is one of the kernel that is full, and
+one that holds a byte of two holds about half as much. Linux closes an
+end in one call, and a test cannot stop it between the two steps that
+`pair` has of a close. So a close is one step in `pairs`, and the test
+shows nothing of the states between those two steps, where a write is
+refused and poll does not yet report the hangup. `conn` reaches such
+states of its pair. A test checks that it reaches no other that `pairs`
+does not, until our end of the pair is closed.
+
+The code is held to `conn` in the same way, state by state. `carry` is
 the function that moves the bytes of an open connection and decides how
 the connection ends. It makes a pass in four steps, and the model has
 the same four. `rake conform` has TLC write what the model says of each
