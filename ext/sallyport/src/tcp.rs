@@ -136,7 +136,7 @@ enum Welcome {
 // TLA-listen@0> C == INSTANCE ctl
 // TLA-listen@0> \* The state is one record, so that a step says what it changes and no more.
 // TLA-listen@0> VARIABLE s
-// TLA-listen@0> Init == s = [
+// TLA-listen@0> Start == [
 // TLA-listen@0>   c          |-> C!New,  \* Listener.ctl
 // TLA-listen@0>   listening  |-> 0,      \* the sockets that listen, and have no connection yet
 // TLA-listen@0>   shaking    |-> [p \in Peers |-> 0],      \* the sockets that have answered a SYN of the peer
@@ -144,6 +144,7 @@ enum Welcome {
 // TLA-listen@0>   reset      |-> 0,      \* those that the peer then reset, which step has yet to remove
 // TLA-listen@0>   given      |-> [p \in Peers |-> 0],      \* those that Ruby was sent
 // TLA-listen@0>   refused    |-> [p \in Peers |-> FALSE]]  \* a SYN of the peer was reset
+// TLA-listen@0> Init == s = Start
 // TLA-listen@0> \* Each step is written as the set of the states that it may lead to, so
 // TLA-listen@0> \* that a test can ask the model what may follow a state.
 // TLA-listen@0> When(cond, x) == IF cond THEN {x} ELSE {}
@@ -765,6 +766,26 @@ impl Stack {
 // TLA-listen@90> Shaken == \A p \in Peers : s.shaking[p] > 0 ~> s.shaking[p] = 0
 // TLA-listen@90> Handed == \A p \in Peers : s.made[p] > 0 ~> s.made[p] = 0
 // TLA-listen@90> Counted == s.c.answers > 0 ~> s.c.answers = 0 \/ ~s.c.open
+// TLA-listen@90>
+// TLA-listen@90> \* tools/tla writes the elements of Moves for the last test in this file,
+// TLA-listen@90> \* which holds the stack to the model. An element is a step that the model
+// TLA-listen@90> \* has from the state, and a state that the step may lead to. Each has the
+// TLA-listen@90> \* constants of its configuration, so one file holds the elements of them
+// TLA-listen@90> \* all. The step "init" is the stack as it begins.
+// TLA-listen@90> Move(act, p, good, to) ==
+// TLA-listen@90>   {[backlog |-> Backlog, holds |-> Holds, peers |-> Sum([q \in Peers |-> 1], Peers),
+// TLA-listen@90>     act |-> act, p |-> p, good |-> good, from |-> s, to |-> t] : t \in to}
+// TLA-listen@90> Moves == UNION ({Move("syn", p, g, SynTo(s, p, g)) : p \in Peers, g \in BOOLEAN}
+// TLA-listen@90>                 \cup {Move("rst", p, FALSE, RstTo(s, p)) : p \in Peers}
+// TLA-listen@90>                 \cup {Move("ack", p, FALSE, AckTo(s, p)) : p \in Peers}
+// TLA-listen@90>                 \cup {Move("givesup", p, FALSE, GivesUpTo(s, p)) : p \in Peers}
+// TLA-listen@90>                 \cup {Move("hand", p, FALSE, HandTo(s, p)) : p \in Peers}
+// TLA-listen@90>                 \cup {Move("ends", p, FALSE, EndsTo(s, p)) : p \in Peers}
+// TLA-listen@90>                 \cup {Move("counts", "none", FALSE, CountsTo(s)),
+// TLA-listen@90>                        Move("clears", "none", FALSE, ClearsTo(s)),
+// TLA-listen@90>                        Move("accept", "none", FALSE, AcceptTo(s)),
+// TLA-listen@90>                        Move("close", "none", FALSE, CloseTo(s)),
+// TLA-listen@90>                        Move("init", "none", FALSE, When(s = Start, s))})
 //
 // TLA-listen.cfg> SPECIFICATION Spec
 // TLA-listen.cfg> CONSTANTS Peers = {"p1", "p2"}
@@ -821,8 +842,10 @@ mod tests {
     use crate::config;
     use crate::conn::{FIN_WAIT, SYN_WAIT};
     use crate::sock::{RECV_BUF, SEND_BUF, TCP_TIMEOUT};
+    use crate::tlc::fields;
     use smoltcp::socket::tcp;
     use smoltcp::time::Duration as SDuration;
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::io::{Read, Write};
     use std::net::Shutdown;
     use std::os::fd::{AsRawFd, FromRawFd, RawFd};
@@ -2634,5 +2657,447 @@ mod tests {
         settle(&mut a, &mut b);
         assert!(a.conns.is_empty() && b.conns.is_empty());
         assert!(server.write_all(b"anyone?").is_err(), "the peer was reset");
+    }
+
+    // The model "listen" says what the stack does with the SYNs to a
+    // port, and this test holds the stack to it. `rake conform` has TLC
+    // write each step that the model has from each state that it reaches,
+    // and the states that the step may lead to. The test plays the peers
+    // and Ruby against a stack that listens. It begins with the stack as
+    // it is made, and from each state that it brings the stack to, it has
+    // each step happen that the model has there: a SYN arrives, to an
+    // address of the stack or to another, a reset or the ACK of a
+    // handshake arrives, a handshake is SYN_WAIT old, Ruby takes a
+    // connection or closes the listener, or the loop turns. A turn may
+    // take several steps of the model, which are those of the loop. The
+    // state that the stack is then in must be one that the model allows.
+    // In the end the stack must have been in each state that TLC reached.
+
+    /// A state of the model "listen", as a line of TLC's file has it or as
+    /// the test reads it of a stack.
+    #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+    struct Listen {
+        open: bool,
+        queued: usize,
+        answers: usize,
+        unaccepted: usize,
+        listening: usize,
+        shaking: Vec<usize>,
+        made: Vec<usize>,
+        reset: usize,
+        given: Vec<usize>,
+        refused: Vec<bool>,
+    }
+
+    /// Reads the state under `side` of a line of TLC's file.
+    fn listen_state(f: &HashMap<String, String>, side: &str, peers: usize) -> Listen {
+        let text = |name: &str| f[&format!("{side}.{name}")].clone();
+        let count = |name: &str| text(name).parse::<usize>().unwrap();
+        let each = |name: &str| (1..=peers).map(|p| count(&format!("{name}.p{p}"))).collect();
+        Listen {
+            open: text("c.open") == "TRUE",
+            queued: count("c.queued"),
+            answers: count("c.answers"),
+            unaccepted: count("c.unaccepted"),
+            listening: count("listening"),
+            shaking: each("shaking"),
+            made: each("made"),
+            reset: count("reset"),
+            given: each("given"),
+            refused: (1..=peers).map(|p| text(&format!("refused.p{p}")) == "TRUE").collect(),
+        }
+    }
+
+    /// What the test has happen to the stack.
+    #[derive(Clone, Copy, Debug)]
+    enum Event {
+        /// A SYN of the peer arrives, at an address of the stack or at
+        /// another.
+        Syn(usize, bool),
+        Rst(usize),
+        Ack(usize),
+        /// The handshake of the peer is SYN_WAIT old, and the loop turns.
+        Age(usize),
+        Turn,
+        Accept,
+        Close,
+    }
+
+    /// The sequence number of each SYN of a peer.
+    fn isn(p: usize) -> u32 {
+        (p as u32 + 1) * 1_000_000
+    }
+
+    /// Makes an IPv4 packet with no data from a peer to port 7 of an
+    /// address. Peer p sends from port 1001 + p of A.
+    fn segment(p: usize, to: &str, seq: u32, ack: u32, flags: u8) -> Vec<u8> {
+        let mut packet = vec![0u8; 40];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&40u16.to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 6;
+        packet[12..16].copy_from_slice(&A.parse::<Ipv4Addr>().unwrap().octets());
+        packet[16..20].copy_from_slice(&to.parse::<Ipv4Addr>().unwrap().octets());
+        let sum = checksum(&packet[..20]);
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
+        packet[20..22].copy_from_slice(&(1001 + p as u16).to_be_bytes());
+        packet[22..24].copy_from_slice(&7u16.to_be_bytes());
+        packet[24..28].copy_from_slice(&seq.to_be_bytes());
+        packet[28..32].copy_from_slice(&ack.to_be_bytes());
+        packet[32] = 5 << 4;
+        packet[33] = flags;
+        packet[34..36].copy_from_slice(&65535u16.to_be_bytes());
+        let sum = checksum(&[&packet[12..20], &[0, 6][..], &20u16.to_be_bytes()[..], &packet[20..]].concat());
+        packet[36..38].copy_from_slice(&sum.to_be_bytes());
+        packet
+    }
+
+    /// A stack that listens on port 7, with the peers and Ruby as the test
+    /// plays them.
+    struct Run {
+        b: Stack,
+        peers: usize,
+        ruby: Option<UnixDatagram>,
+        taken: Vec<UnixStream>,
+        /// The stack answers each peer's SYN with this sequence number.
+        answer: Vec<Option<u32>>,
+        /// The peer of each connection that waits for the listener, and of
+        /// each that the listener was sent, by its number.
+        waits: HashMap<u64, usize>,
+        given: HashMap<u64, usize>,
+        /// How many connections Ruby was sent, and how many it took.
+        sent: usize,
+        took: usize,
+        refused: Vec<bool>,
+        /// The listener's count as it was when Ruby closed the listener.
+        closed: Option<(usize, usize)>,
+    }
+
+    impl Run {
+        fn new(peers: usize, backlog: usize) -> Run {
+            let mut b = stack(B);
+            // A handshake can be made SYN_WAIT old from the first.
+            b.clock = SYN_WAIT * 2;
+            b.checked = b.clock;
+            let ruby = listen(&mut b, 7, backlog);
+            assert_eq!(message(&ruby), Some(vec![status::OK]));
+            Run {
+                b,
+                peers,
+                ruby: Some(ruby),
+                taken: Vec::new(),
+                answer: vec![None; peers],
+                waits: HashMap::new(),
+                given: HashMap::new(),
+                sent: 0,
+                took: 0,
+                refused: vec![false; peers],
+                closed: None,
+            }
+        }
+
+        fn packet(&mut self, packet: Vec<u8>) {
+            self.b.receive(packet);
+            self.b.ingress();
+        }
+
+        fn act(&mut self, e: Event) {
+            match e {
+                Event::Syn(p, good) => self.packet(segment(p, if good { B } else { "10.9.0.3" }, isn(p), 0, 0x02)),
+                Event::Rst(p) => self.packet(segment(p, B, isn(p) + 1, 0, 0x04)),
+                Event::Ack(p) => {
+                    let answer = self.answer[p].expect("the stack answered the SYN");
+                    self.packet(segment(p, B, isn(p) + 1, answer.wrapping_add(1), 0x10));
+                }
+                Event::Age(p) => {
+                    let clock = self.b.clock;
+                    for c in &mut self.b.conns {
+                        if let (Phase::Listening { since, .. }, Some(&q)) = (&mut c.phase, self.waits.get(&c.id)) {
+                            if q == p {
+                                *since = clock - SYN_WAIT;
+                            }
+                        }
+                    }
+                    // The loop finds an old handshake when it looks at
+                    // every connection, which it does each CHECK.
+                    self.b.checked = clock - CHECK;
+                    self.b.turn();
+                }
+                Event::Turn => self.b.turn(),
+                Event::Accept => {
+                    self.taken.push(accept(self.ruby.as_ref().unwrap()));
+                    self.took += 1;
+                }
+                Event::Close => {
+                    let l = &self.b.listeners[0];
+                    self.closed = Some((l.ctl.unaccepted(), self.sent));
+                    self.ruby = None;
+                }
+            }
+            // The stack may have sent the answer to a SYN, or a reset.
+            self.b.poll();
+            while let Some(packet) = self.b.transmit() {
+                let (_, to) = ends(&packet).unwrap();
+                let p = (to.port() - 1001) as usize;
+                let flags = packet[33];
+                if flags & 0x12 == 0x12 {
+                    self.answer[p] = Some(u32::from_be_bytes(packet[24..28].try_into().unwrap()));
+                }
+                if flags & 0x04 != 0 && matches!(e, Event::Syn(q, _) if q == p) {
+                    self.refused[p] = true;
+                }
+            }
+            // Which connections wait for the listener, and which it was
+            // sent. A connection is open only once the listener's pair took
+            // it.
+            for c in &self.b.conns {
+                let s = self.b.sockets.get::<Socket>(c.handle);
+                match &c.phase {
+                    Phase::Listening { .. } => {
+                        if let Some(peer) = s.remote_endpoint() {
+                            self.waits.insert(c.id, (peer.port - 1001) as usize);
+                        }
+                    }
+                    Phase::Open(_) => {
+                        if let Some(&p) = self.waits.get(&c.id) {
+                            if self.given.insert(c.id, p).is_none() {
+                                self.sent += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        /// Returns what the stack holds of each connection, which the model
+        /// does not say all of: its phase, the state of its socket, and its
+        /// peer. Their order does not matter, as no socket listens between
+        /// two packets, and no two have the connection of one peer.
+        fn inside(&self) -> Vec<(u8, String, Option<u16>)> {
+            let phase = |phase: &Phase| match phase {
+                Phase::Connecting { .. } => 0,
+                Phase::Listening { .. } => 1,
+                Phase::Open(_) => 2,
+                Phase::Dead => 3,
+            };
+            let conns = self.b.conns.iter();
+            conns
+                .map(|c| {
+                    let s = self.b.sockets.get::<Socket>(c.handle);
+                    (phase(&c.phase), s.state().to_string(), self.waits.get(&c.id).map(|p| *p as u16))
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        }
+
+        /// Returns the state of the model that the stack is in.
+        fn state(&self) -> Listen {
+            let n = self.peers;
+            let mut l = Listen {
+                shaking: vec![0; n],
+                made: vec![0; n],
+                given: vec![0; n],
+                refused: self.refused.clone(),
+                ..Listen::default()
+            };
+            // Once Ruby has closed the listener, the model keeps its count
+            // as it was.
+            let (unaccepted, sent) = match (self.closed, self.b.listeners.first()) {
+                (Some(closed), _) => closed,
+                (None, Some(listener)) => (listener.ctl.unaccepted(), self.sent),
+                (None, None) => panic!("the stack has no listener, and Ruby has not closed it"),
+            };
+            l.open = self.ruby.is_some();
+            l.unaccepted = unaccepted;
+            l.queued = sent - self.took.min(sent);
+            l.answers = self.took - (sent - unaccepted);
+            for c in &self.b.conns {
+                let s = self.b.sockets.get::<Socket>(c.handle);
+                match &c.phase {
+                    Phase::Listening { .. } if Sock::listens(s) => l.listening += 1,
+                    Phase::Listening { .. } => match (s.state(), s.remote_endpoint()) {
+                        (tcp::State::SynReceived, Some(peer)) => l.shaking[(peer.port - 1001) as usize] += 1,
+                        (_, Some(peer)) => l.made[(peer.port - 1001) as usize] += 1,
+                        // The peer reset it, and step has yet to see that.
+                        (_, None) => l.reset += 1,
+                    },
+                    _ => {
+                        // One that the peer has reset is the listener's no
+                        // more.
+                        if let (Some(&p), Some(_)) = (self.given.get(&c.id), s.remote_endpoint()) {
+                            l.given[p] += 1;
+                        }
+                    }
+                }
+            }
+            l
+        }
+    }
+
+    /// The steps of the model from one state, by the name of the step and
+    /// the peer, with the states that each may lead to.
+    type Moves = HashMap<Listen, Vec<(String, Option<usize>, bool, Listen)>>;
+
+    /// Returns each state that steps of these kinds lead to from a state,
+    /// the state itself too. `peer` is a peer whose handshake may be given
+    /// up as well.
+    fn reached(moves: &Moves, from: &Listen, kinds: &[&str], peer: Option<usize>) -> HashSet<Listen> {
+        let mut all = HashSet::from([from.clone()]);
+        let mut next = vec![from.clone()];
+        while let Some(at) = next.pop() {
+            for (act, p, _, to) in moves.get(&at).into_iter().flatten() {
+                let ok = kinds.contains(&act.as_str()) || (act == "givesup" && peer.is_some() && *p == peer);
+                if ok && all.insert(to.clone()) {
+                    next.push(to.clone());
+                }
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn a_listener_does_what_the_model_says_in_every_state_that_tlc_reaches() {
+        // `rake conform` names the file that TLC wrote.
+        let Some(path) = std::env::var_os("SALLYPORT_LISTEN_MOVES") else { return };
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+        let mut runs: BTreeMap<(usize, usize, usize), Moves> = BTreeMap::new();
+        for line in text.lines() {
+            let f = fields(line);
+            let size = |name: &str| f[name].parse::<usize>().unwrap();
+            let (peers, backlog, holds) = (size("peers"), size("backlog"), size("holds"));
+            let p = f["p"].strip_prefix('p').map(|n| n.parse::<usize>().unwrap() - 1);
+            let step = (f["act"].clone(), p, f["good"] == "TRUE", listen_state(&f, "to", peers));
+            runs.entry((peers, backlog, holds))
+                .or_default()
+                .entry(listen_state(&f, "from", peers))
+                .or_default()
+                .push(step);
+        }
+        let mut held = 0;
+        for (&(peers, backlog, holds), moves) in &runs {
+            // A pair of the kernel holds more connections than the
+            // largest backlog, and none waits for room in it.
+            let of = format!("{peers} peers, a backlog of {backlog} and a pair that holds {holds}");
+            if holds < backlog {
+                println!("{of}: left out, as a pair of the kernel holds more");
+                continue;
+            }
+            let start = Run::new(peers, backlog).state();
+            assert!(moves[&start].iter().any(|(act, ..)| act == "init"), "the stack begins otherwise: {start:?}");
+            // The test goes on from each state of the stack that it comes
+            // to, and the model may have one state for two of them.
+            let first = Run::new(peers, backlog);
+            let mut seen: HashMap<Listen, Vec<Event>> = HashMap::from([(start.clone(), Vec::new())]);
+            let mut came = HashSet::from([(start.clone(), first.inside())]);
+            let mut queue = VecDeque::from([Vec::new()]);
+            let replay = |path: &[Event]| {
+                let mut run = Run::new(peers, backlog);
+                path.iter().for_each(|e| run.act(*e));
+                run
+            };
+            let mut tried = 0;
+            // The model may take the steps of a turn in another order than
+            // the stack takes them. Where some order of the steps that the
+            // model has for a turn passes through a state on the way to
+            // where the turn of the stack ends, the test takes that state as
+            // reached, though the stack need not have been in it.
+            let mut inside = HashSet::new();
+            while let Some(path) = queue.pop_front() {
+                assert!(came.len() <= 200_000, "too many states of the stack, after {path:?}");
+                let here = replay(&path).state();
+                let steps = moves.get(&here).unwrap_or_else(|| panic!("TLC did not reach {here:?}, after {path:?}"));
+                let has = |name: &str, p: Option<usize>| steps.iter().any(|(act, q, ..)| act == name && *q == p);
+                let mut events = vec![Event::Turn];
+                for p in 0..peers {
+                    events.extend([Event::Syn(p, true), Event::Syn(p, false), Event::Rst(p)]);
+                    if has("ack", Some(p)) {
+                        events.push(Event::Ack(p));
+                    }
+                    if has("givesup", Some(p)) {
+                        events.push(Event::Age(p));
+                    }
+                }
+                if has("accept", None) {
+                    events.push(Event::Accept);
+                }
+                if has("close", None) {
+                    events.push(Event::Close);
+                }
+                for e in events {
+                    let mut run = replay(&path);
+                    run.act(e);
+                    let there = run.state();
+                    let loops = ["counts", "hand", "clears", "ends"];
+                    let allowed = match e {
+                        Event::Turn => reached(moves, &here, &loops, None),
+                        Event::Age(p) => reached(moves, &here, &loops, Some(p)),
+                        _ => {
+                            let (name, p, good) = match e {
+                                Event::Syn(p, good) => ("syn", Some(p), good),
+                                Event::Rst(p) => ("rst", Some(p), false),
+                                Event::Ack(p) => ("ack", Some(p), false),
+                                Event::Accept => ("accept", None, false),
+                                _ => ("close", None, false),
+                            };
+                            steps
+                                .iter()
+                                .filter(|(a, q, g, _)| a == name && *q == p && *g == good)
+                                .map(|s| s.3.clone())
+                                .collect()
+                        }
+                    };
+                    tried += 1;
+                    assert!(allowed.contains(&there), "after {path:?}, {e:?} leads from {here:?} to {there:?}");
+                    if let Event::Turn | Event::Age(_) = e {
+                        let peer = if let Event::Age(p) = e { Some(p) } else { None };
+                        // A turn takes each step that the loop has: it
+                        // counts Ruby's answers, hands Ruby what is made,
+                        // removes what was reset, and gives up the
+                        // handshake that is old.
+                        let left = moves[&there].iter().find(|(act, p, ..)| {
+                            ["counts", "hand", "clears"].contains(&act.as_str()) || (act == "givesup" && *p == peer)
+                        });
+                        assert!(left.is_none(), "after {path:?}, {e:?} leaves {there:?} with {left:?} to do");
+                        for between in &allowed {
+                            if reached(moves, between, &loops, peer).contains(&there) {
+                                inside.insert(between.clone());
+                            }
+                        }
+                    }
+                    let mut longer = path.clone();
+                    longer.push(e);
+                    if came.insert((there.clone(), run.inside())) {
+                        seen.entry(there).or_insert(longer.clone());
+                        queue.push_back(longer);
+                    }
+                }
+            }
+            let missed: Vec<&Listen> =
+                moves.keys().filter(|state| !seen.contains_key(*state) && !inside.contains(*state)).collect();
+            println!(
+                "{of}: {} states of the stack, {} of the model and {} inside a turn, {tried} steps, {} missed",
+                came.len(),
+                seen.len(),
+                inside.iter().filter(|state| !seen.contains_key(*state)).count(),
+                missed.len()
+            );
+            // The model lets a turn hand Ruby a connection before step
+            // removes an older one that its peer reset, and lets Ruby take
+            // a connection or close the listener between the two. pump
+            // steps connections in the order they were made, so the stack
+            // removes the older one first, and never comes to the states
+            // that follow. In each of them a connection that its peer reset
+            // is still there, and every peer has been given one.
+            let missed: Vec<&Listen> =
+                missed.into_iter().filter(|state| state.reset == 0 || state.given.contains(&0)).collect();
+            assert!(missed.is_empty(), "the stack never came to {:?}", missed[0]);
+            held += 1;
+        }
+        assert!(held > 0, "no configuration of the model was one that the test can make");
+        // `rake conform` stops unless a test prints that it held the stack
+        // to the file.
+        println!("{} lines, held to {}", text.lines().count(), std::path::Path::new(&path).display());
     }
 }

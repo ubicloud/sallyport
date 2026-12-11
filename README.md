@@ -191,7 +191,7 @@ socket.
 | `rake vpp`, then `sudo env "PATH=$PATH" ruby -Ilib -Itest test/test_vpp.rb` | The tests against VPP, which the task fetches as packages for Ubuntu 24.04. | root, ethtool |
 | `rake tla` | TLC on the TLA+ models. The task fetches TLC. | Java |
 | `rake tla:large` | TLC on the large variants of the models, which takes about a quarter of an hour on thirty cores. | Java |
-| `rake conform` | A socket pair of the kernel, in each state of the module `pair` that a test can bring about. Then the code that begins a connection and moves its bytes, in every state that TLC reaches of the model of it. Then the sockets of the copy of smoltcp, which may do only what TLC says that the model `ack` allows. | Java, Cargo |
+| `rake conform` | A socket pair of the kernel, in each state of the module `pair` that a test can bring about. Then the code that begins a connection and moves its bytes, in every state that TLC reaches of the model of it. Then the listener of the stack, in each state of the model `listen` that a test can bring about. Then the sockets of the copy of smoltcp, which may do only what TLC says that the model `ack` allows. | Java, Cargo |
 | `rake vendored` | The tests that smoltcp and boringtun have of their own, on the copies in `ext/sallyport/vendor`. First `rake deviations` checks that each change of a copy is of a deviation that has a class, and that the copies are laid out as rustfmt lays them out. | Cargo, the whole history |
 
 The tests against another implementation put it in a ring. A test writes
@@ -331,6 +331,29 @@ the socket is reset. In each state of a handshake and of an open
 connection, the test also holds whether `poll` returns for the
 connection. That follows from what the code asks of poll and what `pair`
 says that poll reports, and it must be what the model has.
+
+The listener of the stack is held to `listen` by a test of real sockets.
+`rake conform` has TLC write each step that the model has from each
+state that it reaches, with the states that the step may lead to. The
+test plays two or three peers and Ruby against a stack that listens.
+From each state that it brings the stack to, it has each event happen
+that the model has there: a SYN to an address of the tunnel or to
+another, a reset, the ACK that ends a handshake, a turn of the loop, a
+turn once a handshake is old enough to give up, and Ruby taking a
+connection or closing the listener. The state of the stack afterwards
+must be one that the model allows, and a turn must leave no step of the
+loop undone. In the end the stack must have been in each state that TLC
+reached. The model may take the steps of a turn in another order than
+the stack does. So where some order of them passes through a state on
+the way to where a turn of the stack ends, the test takes the state as
+reached. In the model a turn may also hand Ruby a connection before step
+removes an older one that its peer reset, and Ruby may act between the
+two. The stack steps connections in the order they were made, so it
+never comes to the few states that follow. In each of them a connection
+that its peer reset is still there, and every peer has been given one.
+The test does not require the stack to come to such a state. The variant
+`small-pair` is left out, as a pair of the kernel holds more connections
+than the largest backlog.
 
 The copy of smoltcp is held to `ack` by a test of its own, which `rake
 conform` runs too. TLC writes each step that the model allows a socket,
