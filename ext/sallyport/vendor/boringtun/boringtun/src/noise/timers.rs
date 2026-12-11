@@ -56,8 +56,10 @@ pub struct Timers {
     time_started: Instant,
     timers: [Duration; TimerName::Top as usize],
     pub(super) session_timers: [Duration; super::N_SESSIONS],
-    /// Did we receive data without sending anything back?
-    want_keepalive: bool,
+    /// When did the first data packet come that we have not answered? It is set by a data
+    /// packet that arrives and cleared by any packet that we send, so it keeps their order,
+    /// which two stamps of one call of update_timers do not.
+    want_keepalive_since: Option<Duration>,
     /// Did we send data without hearing back?
     want_handshake: bool,
     persistent_keepalive: usize,
@@ -72,7 +74,7 @@ impl Timers {
             time_started: Instant::now(),
             timers: Default::default(),
             session_timers: Default::default(),
-            want_keepalive: Default::default(),
+            want_keepalive_since: Default::default(),
             want_handshake: Default::default(),
             persistent_keepalive: usize::from(persistent_keepalive.unwrap_or(0)),
             should_reset_rr: reset_rr,
@@ -91,7 +93,7 @@ impl Timers {
             *t = now;
         }
         self.want_handshake = false;
-        self.want_keepalive = false;
+        self.want_keepalive_since = None;
     }
 }
 
@@ -112,12 +114,15 @@ impl Tunn {
     pub(super) fn timer_tick(&mut self, timer_name: TimerName) {
         match timer_name {
             TimeLastPacketReceived => {
-                self.timers.want_keepalive = true;
                 self.timers.want_handshake = false;
+            }
+            TimeLastDataPacketReceived => {
+                let time = self.timers[TimeCurrent];
+                self.timers.want_keepalive_since.get_or_insert(time);
             }
             TimeLastPacketSent => {
                 self.timers.want_handshake = true;
-                self.timers.want_keepalive = false;
+                self.timers.want_keepalive_since = None;
             }
             _ => {}
         }
@@ -186,7 +191,6 @@ impl Tunn {
         let session_established = self.timers[TimeSessionEstablished];
         let handshake_started = self.timers[TimeLastHandshakeStarted];
         let aut_packet_received = self.timers[TimeLastPacketReceived];
-        let aut_packet_sent = self.timers[TimeLastPacketSent];
         let data_packet_received = self.timers[TimeLastDataPacketReceived];
         let data_packet_sent = self.timers[TimeLastDataPacketSent];
         let persistent_keepalive = self.timers.persistent_keepalive;
@@ -277,12 +281,15 @@ impl Tunn {
                 }
 
                 if !handshake_initiation_required {
-                    // If a packet has been received from a given peer, but we have not sent one back
-                    // to the given peer in KEEPALIVE ms, we send an empty packet.
-                    if data_packet_received > aut_packet_sent
-                        && now - aut_packet_sent >= KEEPALIVE_TIMEOUT
-                        && mem::replace(&mut self.timers.want_keepalive, false)
+                    // If a data packet has been received from a given peer, and we have sent
+                    // nothing back to the given peer in the KEEPALIVE ms since, we send an empty
+                    // packet.
+                    if self
+                        .timers
+                        .want_keepalive_since
+                        .is_some_and(|since| now - since >= KEEPALIVE_TIMEOUT)
                     {
+                        self.timers.want_keepalive_since = None;
                         tracing::debug!("KEEPALIVE(KEEPALIVE_TIMEOUT)");
                         keepalive_required = true;
                     }

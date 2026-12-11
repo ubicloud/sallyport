@@ -1151,12 +1151,11 @@ mod tests {
             )
     }
 
-    // This is a fault. Our answer reaches them 5 s after their data. They owe a keepalive
-    // KEEPALIVE_TIMEOUT after our answer, and send it KEEPALIVE_TIMEOUT after their data,
-    // 5 s after our answer.
+    // Our answer reaches them 5 s after their data, and they send a keepalive
+    // KEEPALIVE_TIMEOUT after our answer.
     #[test]
     #[cfg(feature = "mock-instant")]
-    fn a_keepalive_comes_keepalive_timeout_after_the_last_send() {
+    fn a_keepalive_comes_keepalive_timeout_after_the_data() {
         let (_my_tun, mut their_tun, answer) = data_and_an_answer();
         let mut their_dst = [0u8; 2048];
         assert!(tick_for(&mut their_tun, 5).is_empty());
@@ -1164,7 +1163,7 @@ mod tests {
             their_tun.decapsulate(None, &answer, &mut their_dst),
             TunnResult::WriteToTunnelV4(..)
         ));
-        assert!(tick_for(&mut their_tun, 4).is_empty());
+        assert!(tick_for(&mut their_tun, 9).is_empty());
         let keepalives = tick_for(&mut their_tun, 2);
         assert_eq!(keepalives.len(), 1);
         assert!(is_keepalive(&keepalives[0]));
@@ -1187,12 +1186,11 @@ mod tests {
         assert!(is_keepalive(&keepalives[0]));
     }
 
-    // This is a fault. Our answer reaches them before their next call of update_timers,
-    // which is where their data and our answer have the same stamp. They then owe a
-    // keepalive, and send none.
+    // Our answer reaches them before their next call of update_timers, so that their data
+    // and our answer have the same stamp. They send a keepalive all the same.
     #[test]
     #[cfg(feature = "mock-instant")]
-    fn data_after_the_last_send_in_one_tick_is_not_answered() {
+    fn data_after_the_last_send_in_one_tick_is_answered_with_a_keepalive() {
         let (_my_tun, mut their_tun, answer) = data_and_an_answer();
         let mut their_dst = [0u8; 2048];
         mock_instant::MockClock::advance(Duration::from_millis(50));
@@ -1200,7 +1198,9 @@ mod tests {
             their_tun.decapsulate(None, &answer, &mut their_dst),
             TunnResult::WriteToTunnelV4(..)
         ));
-        assert!(tick_for(&mut their_tun, 12).is_empty());
+        let keepalives = tick_for(&mut their_tun, 12);
+        assert_eq!(keepalives.len(), 1);
+        assert!(is_keepalive(&keepalives[0]));
     }
 
     #[test]
