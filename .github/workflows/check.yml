@@ -14,12 +14,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {runner: ubicloud-standard-2-ubuntu-2404, seed: 201, outage: 15, hostile: 60}
-          - {runner: ubicloud-standard-2-ubuntu-2404, seed: 202, outage: 15, hostile: 60}
+          # The kernel's windows small, with a window scale of 0.
+          - {runner: ubicloud-standard-2-ubuntu-2404, seed: 301, env: "KERNELPEER_BUF=4096"}
           # Outages past the keep-alive and the longest retransmission
           # timeouts of both ends.
-          - {runner: ubicloud-standard-2-ubuntu-2404, seed: 203, outage: 110, hostile: 150}
-          - {runner: ubicloud-standard-2-arm-ubuntu-2404, seed: 204, outage: 15, hostile: 60}
+          - {runner: ubicloud-standard-2-ubuntu-2404, seed: 302,
+             env: "LOSSY_OUTAGE_MAX=110 LOSSY_HOSTILE_MAX=150"}
+          # Closes of the tunnel on a path that has turned clean, with an
+          # MTU below the fixture's.
+          - {runner: ubicloud-standard-2-ubuntu-2404, seed: 303,
+             env: "LOSSY_ABRUPT=0.5 LOSSY_CLOSE_AFTER_CLEAN=1 LOSSY_MTU=1280"}
+          - {runner: ubicloud-standard-2-arm-ubuntu-2404, seed: 304, env: "KERNELPEER_BUF=8192 LOSSY_MTU=9000"}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -36,8 +41,7 @@ jobs:
       - run: go build -C test/support/kernelpeer -o "$PWD/tmp/bin/kernelpeer" .
       # The kernel's ring is in a network namespace, which takes root.
       - run: >-
-          sudo env "PATH=$PATH" LOSSY_PRINT=1 LOSSY_BUDGET=1700
-          LOSSY_OUTAGE_MAX=${{ matrix.outage }} LOSSY_HOSTILE_MAX=${{ matrix.hostile }}
+          sudo env "PATH=$PATH" LOSSY_PRINT=1 LOSSY_BUDGET=1500 ${{ matrix.env }}
           timeout 2300 ruby -w -Ilib test/lossy/kernel.rb ${{ matrix.seed }} 100 tmp/lossy
       - if: always()
         uses: actions/upload-artifact@v4

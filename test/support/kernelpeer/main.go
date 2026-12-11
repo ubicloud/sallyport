@@ -19,6 +19,7 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -28,6 +29,7 @@ import (
 	"os"
 	"runtime"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -119,7 +121,8 @@ func enter(made chan<- inside) {
 			log.Fatalf("route: %v", err)
 		}
 	}
-	listener, err := net.Listen(map[int]string{4: "tcp4", 6: "tcp6"}[family], ":7000")
+	listener, err := (&net.ListenConfig{Control: buffers}).Listen(context.Background(),
+		map[int]string{4: "tcp4", 6: "tcp6"}[family], ":7000")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -144,13 +147,34 @@ func enter(made chan<- inside) {
 			if err := unix.Setns(namespace, unix.CLONE_NEWNET); err != nil {
 				log.Fatalf("setns: %v", err)
 			}
-			conn, err := net.DialTimeout("tcp", d.address, timeout)
+			conn, err := (&net.Dialer{Timeout: timeout, Control: buffers}).Dial("tcp", d.address)
 			if err != nil {
 				conn = nil
 			}
 			d.done <- conn
 		}(d)
 	}
+}
+
+// buffers gives a socket the buffers that KERNELPEER_BUF names, in
+// bytes, before it listens or connects, so that its window scale and its
+// windows are small. Without it the kernel sizes them.
+func buffers(network, address string, raw syscall.RawConn) error {
+	size, err := strconv.Atoi(os.Getenv("KERNELPEER_BUF"))
+	if err != nil || size <= 0 {
+		return nil
+	}
+	var set error
+	err = raw.Control(func(fd uintptr) {
+		set = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF, size)
+		if set == nil {
+			set = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF, size)
+		}
+	})
+	if err != nil {
+		return err
+	}
+	return set
 }
 
 // forward carries a connection that arrived to port 7001 at the other

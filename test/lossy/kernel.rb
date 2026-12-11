@@ -431,7 +431,9 @@ class Round
   def start_world
     key, their_key = Sallyport.private_key, Sallyport.private_key
     peer = {public_key: Sallyport.public_key(their_key), allowed_ips: ["10.7.0.2/32", "fd07::2/128"]}
-    @t = Sallyport::Tunnel.new(private_key: key, addresses: ["10.7.0.1", "fd07::1"], peers: [peer],
+    # LOSSY_MTU gives the tunnel an MTU other than the fixture's 1420.
+    mtu = ENV["LOSSY_MTU"] && Integer(ENV["LOSSY_MTU"])
+    @t = Sallyport::Tunnel.new(private_key: key, addresses: ["10.7.0.1", "fd07::1"], peers: [peer], mtu: mtu,
                                debug: ENV.fetch("LOSSY_DEBUG", "trace=3000"))
     @relay_log = File.join(@dir, "relay.log")
     @relay = IO.popen(["ruby", RELAY, @seed.to_s, @t.listen_port.to_s], "r+", err: [@relay_log, "w"])
