@@ -4,6 +4,7 @@
 use super::{HandshakeInit, HandshakeResponse, PacketCookieReply};
 use crate::noise::errors::WireGuardError;
 use crate::noise::session::Session;
+use crate::noise::timers::REKEY_TIMEOUT;
 #[cfg(not(feature = "mock-instant"))]
 use crate::sleepyinstant::Instant;
 use crate::x25519;
@@ -318,6 +319,8 @@ pub struct Handshake {
     // TODO: make TimeStamper a singleton
     stamper: TimeStamper,
     pub(super) last_rtt: Option<u32>,
+    /// When we last sent a handshake initiation. We send at most one per REKEY_TIMEOUT.
+    last_initiation: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -442,6 +445,7 @@ impl Handshake {
             stamper: TimeStamper::new(),
             cookies: Default::default(),
             last_rtt: None,
+            last_initiation: None,
         }
     }
 
@@ -495,7 +499,20 @@ impl Handshake {
         private_key: x25519::StaticSecret,
         public_key: x25519::PublicKey,
     ) {
-        self.params.set_static_private(private_key, public_key)
+        self.params.set_static_private(private_key, public_key);
+        self.last_initiation = None;
+    }
+
+    /// Forgets when we last sent an initiation, so that a test can send another at once.
+    #[cfg(test)]
+    pub(crate) fn forget_last_initiation(&mut self) {
+        self.last_initiation = None;
+    }
+
+    /// Says whether an initiation sent now would follow the last one within REKEY_TIMEOUT.
+    pub(crate) fn initiation_too_soon(&self) -> bool {
+        self.last_initiation
+            .is_some_and(|sent| sent.elapsed() < REKEY_TIMEOUT)
     }
 
     pub(super) fn receive_handshake_initialization<'a>(
@@ -783,6 +800,7 @@ impl Handshake {
         hash = b2s_hash(&hash, encrypted_timestamp);
 
         let time_now = Instant::now();
+        self.last_initiation = Some(time_now);
         self.previous = std::mem::replace(
             &mut self.state,
             HandshakeState::InitSent(HandshakeInitSentState {

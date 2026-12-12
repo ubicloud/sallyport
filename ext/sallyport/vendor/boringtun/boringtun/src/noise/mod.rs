@@ -594,12 +594,21 @@ impl Tunn {
     // TLA-wg@40>             key |-> <<e, n>>, ka |-> FALSE, late |-> FALSE]} >>
     /// Formats a new handshake initiation message and store it in dst. If force_resend is true will send
     /// a new handshake, even if a handshake is already in progress (for example when a handshake times out)
+    ///
+    /// No initiation is sent within REKEY_TIMEOUT of the last one, and the result is then Done.
     pub fn format_handshake_initiation<'a>(
         &mut self,
         dst: &'a mut [u8],
         force_resend: bool,
     ) -> TunnResult<'a> {
         if self.handshake.is_in_progress() && !force_resend {
+            return TunnResult::Done;
+        }
+
+        // WireGuard sends at most one initiation per REKEY_TIMEOUT, so that a peer that
+        // loses its session, or a tunnel that has a burst of packets, does not bring a
+        // burst of handshakes.
+        if self.handshake.initiation_too_soon() {
             return TunnResult::Done;
         }
 
@@ -773,7 +782,14 @@ mod tests {
         (my_tun, their_tun)
     }
 
+    /// Lets `tun` send a handshake initiation at once. WireGuard sends one per
+    /// REKEY_TIMEOUT at the most, and a test that is not about that skips the wait.
+    fn skip_initiation_wait(tun: &mut Tunn) {
+        tun.handshake.forget_last_initiation();
+    }
+
     fn create_handshake_init(tun: &mut Tunn) -> Vec<u8> {
+        skip_initiation_wait(tun);
         let mut dst = vec![0u8; 2048];
         let handshake_init = tun.format_handshake_initiation(&mut dst, false);
         assert!(matches!(handshake_init, TunnResult::WriteToNetwork(_)));
@@ -837,6 +853,7 @@ mod tests {
         // that of the one before.
         #[cfg(feature = "mock-instant")]
         mock_instant::MockClock::advance(Duration::from_millis(1));
+        skip_initiation_wait(initiator);
         let mut dst = vec![0u8; 2048];
         let init = initiator.format_handshake_initiation(&mut dst, true);
         let init = if let TunnResult::WriteToNetwork(sent) = init {
@@ -1075,6 +1092,7 @@ mod tests {
         // that of the one before.
         #[cfg(feature = "mock-instant")]
         mock_instant::MockClock::advance(Duration::from_millis(1));
+        skip_initiation_wait(&mut my_tun);
         let mut my_dst = [0u8; 1024];
         let mut their_dst = [0u8; 1024];
         let init = match my_tun.encapsulate(&create_ipv4_udp_packet(), &mut my_dst) {
@@ -1498,11 +1516,11 @@ mod tests {
 
     // Our handshake initiation is lost, and we answer an initiation of the peer, which the
     // peer confirms. That ends our handshake. The peer sends more initiations, and their
-    // responses are lost. Their sessions push the confirmed one out of the ring. This is a
-    // fault. The next packet begins an initiation at once, within REKEY_TIMEOUT of ours.
-    // WireGuard sends at most one initiation per REKEY_TIMEOUT.
+    // responses are lost. Their sessions push the confirmed one out of the ring. The next
+    // packet waits, and begins no initiation until ours is REKEY_TIMEOUT old.
     #[test]
-    fn initiation_follows_a_stopped_one_at_once() {
+    #[cfg(feature = "mock-instant")]
+    fn initiation_waits_for_rekey_timeout_after_a_stopped_one() {
         let (mut my_tun, mut their_tun) = create_two_tuns();
         encapsulate_results_in_handshake(&mut my_tun);
         let init = create_handshake_init(&mut their_tun);
@@ -1514,6 +1532,18 @@ mod tests {
             handshake_without_confirmation(&mut their_tun, &mut my_tun);
         }
         assert!(my_tun.current_session().is_none());
+        let mut my_dst = [0u8; 2048];
+        let packet = create_ipv4_udp_packet();
+        assert!(matches!(
+            my_tun.encapsulate(&packet, &mut my_dst),
+            TunnResult::Done
+        ));
+        mock_instant::MockClock::advance(REKEY_TIMEOUT - Duration::from_millis(9));
+        assert!(matches!(
+            my_tun.encapsulate(&packet, &mut my_dst),
+            TunnResult::Done
+        ));
+        mock_instant::MockClock::advance(Duration::from_millis(1));
         encapsulate_results_in_handshake(&mut my_tun);
     }
 }
