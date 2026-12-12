@@ -73,9 +73,11 @@ use std::time::{Duration, Instant};
 // TLA-wg@10>              \* With "role", the end rekeys the current session for its age only if
 // TLA-wg@10>              \*   it began that session. Without it, it rekeys if it began the last
 // TLA-wg@10>              \*   handshake that it completed or answered.
-// TLA-wg@10>              \* The copy has all six: the deviations passive-keepalive,
-// TLA-wg@10>              \*   unanswered-send, reject-after-time, crossed-initiations and
-// TLA-wg@10>              \*   session-role.
+// TLA-wg@10>              \* With "limit", the end makes no initiation within REKEY_TIMEOUT of its
+// TLA-wg@10>              \*   last, forced or not.
+// TLA-wg@10>              \* The copy has all seven: the deviations passive-keepalive,
+// TLA-wg@10>              \*   unanswered-send, reject-after-time, crossed-initiations,
+// TLA-wg@10>              \*   session-role and initiation-limit.
 // TLA-wg@10>   EPa, EPb,  \* whether the configuration gives a, and b, the endpoint of the other
 // TLA-wg@10>   WgGo,      \* the ends that keep the rules of wireguard-go where they differ
 // TLA-wg@10>   Restarter, \* this end may be closed and made again with its key, and "-" is none
@@ -93,18 +95,21 @@ use std::time::{Duration, Instant};
 // TLA-wg@10>    timersDataReceived; expiredNewHandshake, timersDataSent and
 // TLA-wg@10>    timersAnyAuthenticatedPacketReceived; SendStagedPackets), "confirm"
 // TLA-wg@10>    (ReceivedWithKeypair), "role" (keepKeyFreshSending and
-// TLA-wg@10>    keepKeyFreshReceiving), and "keyfresh": an end that sends in a session
-// TLA-wg@10>    that it began REKEY_AFTER_TIME ago, a keepalive too, begins a handshake
+// TLA-wg@10>    keepKeyFreshReceiving), "limit" (SendHandshakeInitiation), and
+// TLA-wg@10>    "keyfresh": an end that sends in a session that it began
+// TLA-wg@10>    REKEY_AFTER_TIME ago, a keepalive too, begins a handshake
 // TLA-wg@10>    (keepKeyFreshSending). It drops its own handshake when it answers an
-// TLA-wg@10>    initiation (ConsumeMessageInitiation). Its check of the timestamp is
-// TLA-wg@10>    the copy's. Its limit of one initiation in 20 ms, and its cookies
-// TLA-wg@10>    under load, take less than a tick and are left out. Its persistent
-// TLA-wg@10>    keepalive counts from the last packet that passed, and the copy's from
-// TLA-wg@10>    the last keepalive, and in a silence the two agree. Where data comes
-// TLA-wg@10>    while a keepalive is owed, it sends a second keepalive
+// TLA-wg@10>    initiation (ConsumeMessageInitiation). It counts the responses that
+// TLA-wg@10>    it sends in its limit too (SendHandshakeResponse), which is left out.
+// TLA-wg@10>    Its check of the timestamp is the copy's. It refuses an initiation
+// TLA-wg@10>    that comes within 20 ms of the last one that it took, and its
+// TLA-wg@10>    cookies under load take less than a tick; both are left out. Its
+// TLA-wg@10>    persistent keepalive counts from the last packet that passed, and the
+// TLA-wg@10>    copy's from the last keepalive, and in a silence the two agree. Where
+// TLA-wg@10>    data comes while a keepalive is owed, it sends a second keepalive
 // TLA-wg@10>    KEEPALIVE_TIMEOUT after the first (needAnotherKeepalive in
 // TLA-wg@10>    expiredSendKeepalive), which is left out. *)
-// TLA-wg@10> WgRules == {"passive", "unreplied", "age", "confirm", "role", "keyfresh"}
+// TLA-wg@10> WgRules == {"passive", "unreplied", "age", "confirm", "role", "limit", "keyfresh"}
 // TLA-wg@10> FixOf(e) == IF e \in WgGo THEN WgRules ELSE Fix
 // TLA-wg@10> EP(e) == IF e = "a" THEN EPa ELSE EPb
 // TLA-wg@10> Other(e) == IF e = "a" THEN "b" ELSE "a"
@@ -848,7 +853,7 @@ impl Peers {
 // TLA-wg.cfg>   MaxRestarts = 1
 // TLA-wg.cfg>   RestartBy = 2
 // TLA-wg.cfg>   SameProcess = TRUE
-// TLA-wg.cfg>   Fix = {"passive", "unreplied", "age", "cross", "confirm", "role"}
+// TLA-wg.cfg>   Fix = {"passive", "unreplied", "age", "cross", "confirm", "role", "limit"}
 // TLA-wg.cfg> CONSTRAINT Bounded Unsettled Early
 // TLA-wg.cfg> INVARIANTS NoStall
 //
@@ -946,14 +951,15 @@ impl Peers {
 // TLA-wg.cfg/crossed> CONSTRAINT Bounded Early
 // TLA-wg.cfg/crossed> INVARIANTS NoOrphan NoLateSend NoLateRecv NoSpurious NoResponderRekey FlushHasSession PassiveKeepalive NoFastInit QueueDrains NoLostResponse
 //
-// Without each of four rules of Fix, TLC finds the fault that it mends:
+// Without each of five rules of Fix, TLC finds the fault that it mends:
 // the keepalive owed for data, a handshake begun though each packet was
-// answered, a session used past REJECT_AFTER_TIME, and a session rekeyed
-// by the end that answered its handshake.
+// answered, a session used past REJECT_AFTER_TIME, a session rekeyed by
+// the end that answered its handshake, and an initiation sooner than
+// REKEY_TIMEOUT after the last.
 //
 // TLA-wg.cfg/no-passive!PassiveKeepalive> Senders = {"a", "b"}
 // TLA-wg.cfg/no-passive!PassiveKeepalive> AppBy = 3
-// TLA-wg.cfg/no-passive!PassiveKeepalive> Fix = {"unreplied", "age", "cross", "confirm", "role"}
+// TLA-wg.cfg/no-passive!PassiveKeepalive> Fix = {"unreplied", "age", "cross", "confirm", "role", "limit"}
 // TLA-wg.cfg/no-passive!PassiveKeepalive> Bound = 6
 // TLA-wg.cfg/no-passive!PassiveKeepalive> WgGo = {}
 // TLA-wg.cfg/no-passive!PassiveKeepalive> Restarter = "-"
@@ -962,7 +968,7 @@ impl Peers {
 // TLA-wg.cfg/no-passive!PassiveKeepalive> CONSTRAINT Bounded Early
 // TLA-wg.cfg/no-unreplied!NoSpurious> Senders = {"a", "b"}
 // TLA-wg.cfg/no-unreplied!NoSpurious> AppBy = 3
-// TLA-wg.cfg/no-unreplied!NoSpurious> Fix = {"passive", "age", "cross", "confirm", "role"}
+// TLA-wg.cfg/no-unreplied!NoSpurious> Fix = {"passive", "age", "cross", "confirm", "role", "limit"}
 // TLA-wg.cfg/no-unreplied!NoSpurious> Bound = 6
 // TLA-wg.cfg/no-unreplied!NoSpurious> WgGo = {}
 // TLA-wg.cfg/no-unreplied!NoSpurious> Restarter = "-"
@@ -973,7 +979,7 @@ impl Peers {
 // TLA-wg.cfg/no-age!NoLateSend> AppBy = 5
 // TLA-wg.cfg/no-age!NoLateSend> Start = "old"
 // TLA-wg.cfg/no-age!NoLateSend> Old = 12
-// TLA-wg.cfg/no-age!NoLateSend> Fix = {"passive", "unreplied", "cross", "confirm", "role"}
+// TLA-wg.cfg/no-age!NoLateSend> Fix = {"passive", "unreplied", "cross", "confirm", "role", "limit"}
 // TLA-wg.cfg/no-age!NoLateSend> Bound = 6
 // TLA-wg.cfg/no-age!NoLateSend> WgGo = {}
 // TLA-wg.cfg/no-age!NoLateSend> Restarter = "-"
@@ -986,12 +992,43 @@ impl Peers {
 // TLA-wg.cfg/no-role!NoResponderRekey> Bound = 4
 // TLA-wg.cfg/no-role!NoResponderRekey> MaxInits = 1
 // TLA-wg.cfg/no-role!NoResponderRekey> PKa = 0
-// TLA-wg.cfg/no-role!NoResponderRekey> Fix = {"passive", "unreplied", "age", "cross", "confirm"}
+// TLA-wg.cfg/no-role!NoResponderRekey> Fix = {"passive", "unreplied", "age", "cross", "confirm", "limit"}
 // TLA-wg.cfg/no-role!NoResponderRekey> WgGo = {}
 // TLA-wg.cfg/no-role!NoResponderRekey> Restarter = "-"
 // TLA-wg.cfg/no-role!NoResponderRekey> MaxRestarts = 0
 // TLA-wg.cfg/no-role!NoResponderRekey> RestartBy = 0
 // TLA-wg.cfg/no-role!NoResponderRekey> CONSTRAINT Bounded Early
+//
+// In no-limit, neither end has a session, both have a persistent
+// keepalive, and the program at b sends once in the first three ticks.
+// The initiations of the two ends cross, and data in a session that the
+// peer began stops b's initiation. The peer's next initiation pushes that
+// session out of the ring, and b's packet then begins an initiation at
+// once. The large variant limit is the same with the rule, and checks
+// every rule of the timers.
+//
+// TLA-wg.cfg/no-limit!NoFastInit> Start = "none"
+// TLA-wg.cfg/no-limit!NoFastInit> Senders = {"b"}
+// TLA-wg.cfg/no-limit!NoFastInit> PKb = 6
+// TLA-wg.cfg/no-limit!NoFastInit> AppBy = 3
+// TLA-wg.cfg/no-limit!NoFastInit> Bound = 3
+// TLA-wg.cfg/no-limit!NoFastInit> Fix = {"passive", "unreplied", "age", "cross", "confirm", "role"}
+// TLA-wg.cfg/no-limit!NoFastInit> WgGo = {}
+// TLA-wg.cfg/no-limit!NoFastInit> Restarter = "-"
+// TLA-wg.cfg/no-limit!NoFastInit> MaxRestarts = 0
+// TLA-wg.cfg/no-limit!NoFastInit> RestartBy = 0
+// TLA-wg.cfg/no-limit!NoFastInit> CONSTRAINT Bounded Early
+// TLA-wg.large/limit> Start = "none"
+// TLA-wg.large/limit> Senders = {"b"}
+// TLA-wg.large/limit> PKb = 6
+// TLA-wg.large/limit> AppBy = 3
+// TLA-wg.large/limit> Bound = 3
+// TLA-wg.large/limit> WgGo = {}
+// TLA-wg.large/limit> Restarter = "-"
+// TLA-wg.large/limit> MaxRestarts = 0
+// TLA-wg.large/limit> RestartBy = 0
+// TLA-wg.large/limit> CONSTRAINT Bounded Early
+// TLA-wg.large/limit> INVARIANTS NoOrphan NoLateSend NoLateRecv NoSpurious NoResponderRekey FlushHasSession PassiveKeepalive NoFastInit QueueDrains NoLostResponse
 impl Drop for Peers {
     fn drop(&mut self) {
         self.remember();

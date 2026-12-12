@@ -578,6 +578,7 @@ impl Tunn {
     // TLA-wg@40>    says whether it runs in update_timers, at the tick itself. *)
     // TLA-wg@40> FmtInit(x, e, force, st, upd) ==
     // TLA-wg@40>   IF x.hs.st = "sent" /\ ~force THEN <<x, {}>>
+    // TLA-wg@40>   ELSE IF "limit" \in FixOf(e) /\ x.lia < RT THEN <<x, {}>>
     // TLA-wg@40>   ELSE
     // TLA-wg@40>     LET t1 == IF x.hs.st = "expired" THEN TClear(x.tm, st) ELSE x.tm
     // TLA-wg@40>         t2 == IF x.hs.st # "sent" THEN [t1 EXCEPT !.hst = st] ELSE t1

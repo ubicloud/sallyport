@@ -690,9 +690,12 @@ answered, a keepalive answers data, no session is used once it is
 REJECT_AFTER_TIME old, only the end that began a session rekeys it for
 its age, and no initiation follows the last sooner than REKEY_TIMEOUT.
 In the fourth, `crossed`, the two ends begin with no session and send
-at once, so that their initiations cross. Four fixes of the copy's
-timers are each left out of a variant, and TLC finds the fault that each
-mends.
+at once, so that their initiations cross. Each of five fixes of the
+copy's timers is left out of a variant, and TLC finds the fault that it
+mends. The fifth fix keeps an initiation from following the last sooner
+than REKEY_TIMEOUT. Its variant, `no-limit`, has a configuration of its
+own, and the large variant `limit` checks every rule of the timers in
+that configuration.
 
 A model is written in the source, as comments beside the code that each
 line describes:
@@ -710,14 +713,16 @@ variants, and most of them have a fault that the code avoids. TLC must
 find the fault in each, which shows that the model can.
 
 The configurations that `rake tla` checks are small, so that a laptop
-checks them in a few minutes. `conn` and `ack` also have large variants,
-in lines that begin `TLA-conn.large/` or `TLA-ack.large/`. That of
-`conn` has the sizes of its variant `roomy`, and checks every property,
-where `roomy` checks two. Each of those of `ack` has a few of the things
-that its small variants have one at a time, and the comment beside it in
-`ext/sallyport/src/sock.rs` says which. None of them has a path that
-carries a segment past an older one, a keep-alive, an end that is any
-TCP, ends of different sizes, or the sizes of a socket of the library.
+checks them in a few minutes. `conn`, `ack` and `wg` also have large
+variants, in lines that begin `TLA-conn.large/`, `TLA-ack.large/` or
+`TLA-wg.large/`. That of `conn` has the sizes of its variant `roomy`,
+and checks every property, where `roomy` checks two. That of `wg` is
+`no-limit` with the limit kept. Each of those of `ack` has a few of the
+things that its small variants have one at a time, and the comment
+beside it in `ext/sallyport/src/sock.rs` says which. None of those of
+`ack` has a path that carries a segment past an older one, a keep-alive,
+an end that is any TCP, ends of different sizes, or the sizes of a
+socket of the library.
 None has a program that closes its stream while a timer can expire with
 a segment on its way, or an abort or a timeout on a path that can lose a
 segment.
