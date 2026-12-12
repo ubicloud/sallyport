@@ -254,6 +254,19 @@ mod tests {
         assert_eq!(config.peers, [first, second]);
     }
 
+    // A configuration's Debug prints its private key and the preshared key of a peer, each as
+    // its 32 numbers, so a panic or a log that shows a configuration shows the keys. This is
+    // the fault.
+    #[test]
+    fn the_debug_of_a_configuration_shows_its_keys() {
+        let text = interface(&format!(
+            "Address = 10.9.0.1\n[Peer]\nPublicKey = {PEER}\nPresharedKey = {KEY}\nAllowedIPs = 10.9.0.2/32"
+        ));
+        let config = parse(&text).unwrap();
+        let key = format!("{:?}", keys::decode(KEY).unwrap());
+        assert_eq!(format!("{config:?}").matches(&key).count(), 2);
+    }
+
     #[test]
     fn what_is_left_out_has_a_default() {
         let config = parse(&interface("Address = 10.9.0.1")).unwrap();
