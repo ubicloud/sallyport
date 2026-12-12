@@ -70,8 +70,12 @@ use std::time::{Duration, Instant};
 // TLA-wg@10>              \*   as it was.
 // TLA-wg@10>              \* With "confirm", data that makes a session current ends the end's
 // TLA-wg@10>              \*   handshake, as a response does.
-// TLA-wg@10>              \* The copy has all five: the deviations passive-keepalive,
-// TLA-wg@10>              \*   unanswered-send, reject-after-time and crossed-initiations.
+// TLA-wg@10>              \* With "role", the end rekeys the current session for its age only if
+// TLA-wg@10>              \*   it began that session. Without it, it rekeys if it began the last
+// TLA-wg@10>              \*   handshake that it completed or answered.
+// TLA-wg@10>              \* The copy has all six: the deviations passive-keepalive,
+// TLA-wg@10>              \*   unanswered-send, reject-after-time, crossed-initiations and
+// TLA-wg@10>              \*   session-role.
 // TLA-wg@10>   EPa, EPb,  \* whether the configuration gives a, and b, the endpoint of the other
 // TLA-wg@10>   WgGo,      \* the ends that keep the rules of wireguard-go where they differ
 // TLA-wg@10>   Restarter, \* this end may be closed and made again with its key, and "-" is none
@@ -87,7 +91,8 @@ use std::time::{Duration, Instant};
 // TLA-wg@10>    "passive", "unreplied" and "age" (expiredSendKeepalive and
 // TLA-wg@10>    timersDataReceived; expiredNewHandshake, timersDataSent and
 // TLA-wg@10>    timersAnyAuthenticatedPacketReceived; SendStagedPackets), "confirm"
-// TLA-wg@10>    (ReceivedWithKeypair), and "keyfresh": an end that sends in a session
+// TLA-wg@10>    (ReceivedWithKeypair), "role" (keepKeyFreshSending and
+// TLA-wg@10>    keepKeyFreshReceiving), and "keyfresh": an end that sends in a session
 // TLA-wg@10>    that it began REKEY_AFTER_TIME ago, a keepalive too, begins a handshake
 // TLA-wg@10>    (keepKeyFreshSending). It drops its own handshake when it answers an
 // TLA-wg@10>    initiation (ConsumeMessageInitiation). Its check of the timestamp is
@@ -98,7 +103,7 @@ use std::time::{Duration, Instant};
 // TLA-wg@10>    while a keepalive is owed, it sends a second keepalive
 // TLA-wg@10>    KEEPALIVE_TIMEOUT after the first (needAnotherKeepalive in
 // TLA-wg@10>    expiredSendKeepalive), which is left out. *)
-// TLA-wg@10> WgRules == {"passive", "unreplied", "age", "confirm", "keyfresh"}
+// TLA-wg@10> WgRules == {"passive", "unreplied", "age", "confirm", "role", "keyfresh"}
 // TLA-wg@10> FixOf(e) == IF e \in WgGo THEN WgRules ELSE Fix
 // TLA-wg@10> EP(e) == IF e = "a" THEN EPa ELSE EPb
 // TLA-wg@10> Other(e) == IF e = "a" THEN "b" ELSE "a"
@@ -756,7 +761,7 @@ impl Peers {
 // TLA-wg.cfg>   Restarter = "b"
 // TLA-wg.cfg>   MaxRestarts = 1
 // TLA-wg.cfg>   RestartBy = 2
-// TLA-wg.cfg>   Fix = {"passive", "unreplied", "age", "cross", "confirm"}
+// TLA-wg.cfg>   Fix = {"passive", "unreplied", "age", "cross", "confirm", "role"}
 // TLA-wg.cfg> CONSTRAINT Bounded Unsettled Early
 // TLA-wg.cfg> INVARIANTS NoStall
 //
@@ -819,13 +824,33 @@ impl Peers {
 // TLA-wg.cfg/old-a> CONSTRAINT Bounded Early
 // TLA-wg.cfg/old-a> INVARIANTS NoOrphan NoLateSend NoLateRecv NoSpurious NoResponderRekey FlushHasSession PassiveKeepalive NoFastInit QueueDrains NoLostResponse
 //
-// Without each of three rules of Fix, TLC finds the fault that it mends:
+// In crossed, neither end has a session, and each program sends once in
+// the first tick, so that the initiations of the two ends cross. Each end
+// answers the initiation of the other, and data in either session can
+// make it current at either end. An end sends one initiation at the most,
+// and a has no persistent keepalive.
+//
+// TLA-wg.cfg/crossed> Start = "none"
+// TLA-wg.cfg/crossed> Senders = {"a", "b"}
+// TLA-wg.cfg/crossed> AppBy = 1
+// TLA-wg.cfg/crossed> Bound = 4
+// TLA-wg.cfg/crossed> MaxInits = 1
+// TLA-wg.cfg/crossed> PKa = 0
+// TLA-wg.cfg/crossed> WgGo = {}
+// TLA-wg.cfg/crossed> Restarter = "-"
+// TLA-wg.cfg/crossed> MaxRestarts = 0
+// TLA-wg.cfg/crossed> RestartBy = 0
+// TLA-wg.cfg/crossed> CONSTRAINT Bounded Early
+// TLA-wg.cfg/crossed> INVARIANTS NoOrphan NoLateSend NoLateRecv NoSpurious NoResponderRekey FlushHasSession PassiveKeepalive NoFastInit QueueDrains NoLostResponse
+//
+// Without each of four rules of Fix, TLC finds the fault that it mends:
 // the keepalive owed for data, a handshake begun though each packet was
-// answered, and a session used past REJECT_AFTER_TIME.
+// answered, a session used past REJECT_AFTER_TIME, and a session rekeyed
+// by the end that answered its handshake.
 //
 // TLA-wg.cfg/no-passive!PassiveKeepalive> Senders = {"a", "b"}
 // TLA-wg.cfg/no-passive!PassiveKeepalive> AppBy = 3
-// TLA-wg.cfg/no-passive!PassiveKeepalive> Fix = {"unreplied", "age", "cross", "confirm"}
+// TLA-wg.cfg/no-passive!PassiveKeepalive> Fix = {"unreplied", "age", "cross", "confirm", "role"}
 // TLA-wg.cfg/no-passive!PassiveKeepalive> Bound = 6
 // TLA-wg.cfg/no-passive!PassiveKeepalive> WgGo = {}
 // TLA-wg.cfg/no-passive!PassiveKeepalive> Restarter = "-"
@@ -834,7 +859,7 @@ impl Peers {
 // TLA-wg.cfg/no-passive!PassiveKeepalive> CONSTRAINT Bounded Early
 // TLA-wg.cfg/no-unreplied!NoSpurious> Senders = {"a", "b"}
 // TLA-wg.cfg/no-unreplied!NoSpurious> AppBy = 3
-// TLA-wg.cfg/no-unreplied!NoSpurious> Fix = {"passive", "age", "cross", "confirm"}
+// TLA-wg.cfg/no-unreplied!NoSpurious> Fix = {"passive", "age", "cross", "confirm", "role"}
 // TLA-wg.cfg/no-unreplied!NoSpurious> Bound = 6
 // TLA-wg.cfg/no-unreplied!NoSpurious> WgGo = {}
 // TLA-wg.cfg/no-unreplied!NoSpurious> Restarter = "-"
@@ -845,13 +870,25 @@ impl Peers {
 // TLA-wg.cfg/no-age!NoLateSend> AppBy = 5
 // TLA-wg.cfg/no-age!NoLateSend> Start = "old"
 // TLA-wg.cfg/no-age!NoLateSend> Old = 12
-// TLA-wg.cfg/no-age!NoLateSend> Fix = {"passive", "unreplied", "cross", "confirm"}
+// TLA-wg.cfg/no-age!NoLateSend> Fix = {"passive", "unreplied", "cross", "confirm", "role"}
 // TLA-wg.cfg/no-age!NoLateSend> Bound = 6
 // TLA-wg.cfg/no-age!NoLateSend> WgGo = {}
 // TLA-wg.cfg/no-age!NoLateSend> Restarter = "-"
 // TLA-wg.cfg/no-age!NoLateSend> MaxRestarts = 0
 // TLA-wg.cfg/no-age!NoLateSend> RestartBy = 0
 // TLA-wg.cfg/no-age!NoLateSend> CONSTRAINT Bounded Early
+// TLA-wg.cfg/no-role!NoResponderRekey> Start = "none"
+// TLA-wg.cfg/no-role!NoResponderRekey> Senders = {"a", "b"}
+// TLA-wg.cfg/no-role!NoResponderRekey> AppBy = 1
+// TLA-wg.cfg/no-role!NoResponderRekey> Bound = 4
+// TLA-wg.cfg/no-role!NoResponderRekey> MaxInits = 1
+// TLA-wg.cfg/no-role!NoResponderRekey> PKa = 0
+// TLA-wg.cfg/no-role!NoResponderRekey> Fix = {"passive", "unreplied", "age", "cross", "confirm"}
+// TLA-wg.cfg/no-role!NoResponderRekey> WgGo = {}
+// TLA-wg.cfg/no-role!NoResponderRekey> Restarter = "-"
+// TLA-wg.cfg/no-role!NoResponderRekey> MaxRestarts = 0
+// TLA-wg.cfg/no-role!NoResponderRekey> RestartBy = 0
+// TLA-wg.cfg/no-role!NoResponderRekey> CONSTRAINT Bounded Early
 #[cfg(test)]
 mod tests {
     use super::*;

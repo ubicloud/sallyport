@@ -236,8 +236,9 @@ impl Tunn {
     // TLA-wg@48>       LET r == FmtInit(x0, e, TRUE, 0, TRUE) IN << r[1], r[2], {} >>
     // TLA-wg@48>     ELSE << x0, {}, {} >>
     // TLA-wg@48>   ELSE
-    // TLA-wg@48>     LET h1 == t.isI /\ t.est > t.dsnt /\ t.est >= RKA
-    // TLA-wg@48>         h2 == t.isI /\ t.est > t.drcv /\ t.est >= RJ - KA - RT
+    // TLA-wg@48>     LET ini == IF "role" \in FixOf(e) THEN HasCur(x0) /\ CurS(x0).ini ELSE t.isI
+    // TLA-wg@48>         h1 == ini /\ t.est > t.dsnt /\ t.est >= RKA
+    // TLA-wg@48>         h2 == ini /\ t.est > t.drcv /\ t.est >= RJ - KA - RT
     // TLA-wg@48>         c3 == IF "unreplied" \in FixOf(e) THEN t.whsince >= KA + RT
     // TLA-wg@48>               ELSE t.dsnt < t.rcv /\ t.rcv >= KA + RT
     // TLA-wg@48>         h3 == c3 /\ ("unreplied" \in FixOf(e) \/ t.whs)

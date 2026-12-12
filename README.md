@@ -669,13 +669,15 @@ tunnel is given the endpoint of the peer, it reaches the peer. The
 variants `unheard` and `unheard-copy` give it none, and TLC finds the
 fault that "What it does not do" tells of, with wireguard-go and the
 copy as the peer: the tunnel hears nothing that it can read until the
-peer's session is old enough to rekey. Three more variants check rules
+peer's session is old enough to rekey. Four more variants check rules
 of the timers, with the copy at both ends and a path that loses
 nothing: no handshake comes while each packet is answered, a keepalive
-answers data, no session is used once it is REJECT_AFTER_TIME old, and
-no initiation follows the last sooner than REKEY_TIMEOUT. Three fixes
-of the copy's timers are each left out of a variant, and TLC finds the
-fault that each mends.
+answers data, no session is used once it is REJECT_AFTER_TIME old, only
+the end that began a session rekeys it for its age, and no initiation
+follows the last sooner than REKEY_TIMEOUT. In the fourth, `crossed`,
+the two ends begin with no session and send at once, so that their
+initiations cross. Four fixes of the copy's timers are each left out of
+a variant, and TLC finds the fault that each mends.
 
 A model is written in the source, as comments beside the code that each
 line describes:
