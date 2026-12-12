@@ -132,6 +132,15 @@ thread's answer from it.
   and a peer at an IPv6 endpoint is not reached. Nothing says so: the
   tunnel starts and lists the endpoint, no handshake comes, and a
   connection to the peer times out.
+- A peer that the configuration gives no endpoint for is reached only
+  once it has spoken. A tunnel that is closed and started again with the
+  same key holds no session, and has no endpoint for such a peer. The
+  peer may still hold its session, and send only keepalives in it, which
+  the new tunnel cannot read. The kernel's WireGuard and wireguard-go
+  begin a handshake when data that they sent has had no answer for 15
+  seconds, and a keepalive is not data. So if the old tunnel sent the
+  last packet, the new one is not reached until the peer's session is two
+  minutes old, or three if the old tunnel had begun it.
 - A `Sallyport::Socket` is a `UNIXSocket`. Its `remote_address` is the
   peer's address and port. Its `local_address` is not an address of the
   tunnel, and a TCP option that is set on it has no effect.

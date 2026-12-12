@@ -557,6 +557,34 @@ mod tests {
         assert!(sent.iter().filter(|at| **at > 95).count() >= 2, "initiations left at {sent:?}");
     }
 
+    // A is closed and started again with the same key, after it sent the
+    // last packet. The new A holds no session, and has no endpoint for B,
+    // which it had only heard from. B still holds the session, and sends a
+    // keepalive in it, as WireGuard does ten seconds after data that it
+    // did not answer and at each PersistentKeepalive. This is the fault: A
+    // drops the keepalive and sends nothing, and it cannot send first. A
+    // peer begins a new handshake when data that it sent has had no answer
+    // for 15 seconds, and a keepalive is not data. So wireguard-go and the
+    // kernel's WireGuard wait until the session is two minutes old.
+    #[test]
+    fn a_tunnel_started_again_is_silent_to_the_session_that_its_peer_kept() {
+        let (mut a, mut b) = pair();
+        let mut datagrams = sent(&mut b, &ip(B, A));
+        settle(&mut a, &mut b, &mut datagrams, 2);
+        let mut last = sent(&mut a, &ip(A, B));
+        assert_eq!(b.receive(&last.pop_front().unwrap(), at(1), &mut |_, _| ()), Some(ip(A, B)));
+        let (mut a, _) = pair();
+        let mut buf = [0; 256];
+        let TunnResult::WriteToNetwork(keepalive) = b.list[0].tunn.encapsulate(&[], &mut buf) else {
+            panic!("B sends in the session that it holds");
+        };
+        let mut answers = Vec::new();
+        assert_eq!(a.receive(keepalive, at(2), &mut |d, to| answers.push((d[0], to))), None);
+        assert_eq!(answers, []);
+        assert_eq!(a.dropped, Dropped { unknown: 0, refused: 1, disallowed: 0, foreign: 0 });
+        assert!(sent(&mut a, &ip(A, B)).is_empty(), "A cannot reach B");
+    }
+
     #[test]
     fn a_handshake_with_a_bad_mac_is_dropped() {
         let (mut a, mut b) = pair();
