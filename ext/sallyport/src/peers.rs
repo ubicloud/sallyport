@@ -155,6 +155,11 @@ const SOURCES: usize = 4096;
 /// A packet is padded to a multiple of this many bytes.
 const PADDING: usize = 16;
 
+/// A peer that has no endpoint is sent an initiation for its data this
+/// often at the most, which is as often as WireGuard retries one
+/// (REKEY_TIMEOUT).
+const HINT_EVERY: Duration = Duration::from_secs(5);
+
 /// The kinds of message that WireGuard has.
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -170,6 +175,9 @@ struct Peer {
     allowed: Vec<Net>,
     endpoint: Option<SocketAddr>,
     keepalive: bool,
+    /// When the peer was last sent an initiation for data of a session
+    /// that this tunnel does not hold.
+    hinted: Option<Instant>,
 }
 
 /// What each source may still send while the tunnel is under load. The
@@ -260,7 +268,8 @@ impl Peers {
     // TLA-wg@60>            isI |-> (Start \in {"est", "old"} /\ e = "a")],
     // TLA-wg@60>    q |-> 0, qk |-> FALSE, qage |-> -1, ser |-> 0, lastTs |-> 0,
     // TLA-wg@60>    owe |-> -1, unans |-> -1, lia |-> CAP, fast |-> FALSE, apps |-> 0, gone |-> {}, expd |-> {},
-    // TLA-wg@60>    lostOk |-> {}, ep |-> EP(e) \/ Start \in {"est", "old"}, stall |-> -1, lost |-> {}]
+    // TLA-wg@60>    lostOk |-> {}, ep |-> EP(e) \/ Start \in {"est", "old"}, hint |-> -1, stall |-> -1,
+    // TLA-wg@60>    lost |-> {}]
     pub fn new(cfg: &Config) -> Result<Peers, String> {
         let secret = StaticSecret::from(cfg.private);
         let public = PublicKey::from(&secret);
@@ -286,7 +295,7 @@ impl Peers {
             }
             let tunn = Tunn::new(secret.clone(), theirs, p.psk, p.keepalive, i as u32, limiter);
             let (allowed, keepalive) = (p.allowed.clone(), p.keepalive.is_some());
-            list.push(Peer { tunn, public: p.public, allowed, endpoint: p.endpoint, keepalive });
+            list.push(Peer { tunn, public: p.public, allowed, endpoint: p.endpoint, keepalive, hinted: None });
         }
         Ok(Peers {
             secret,
@@ -369,9 +378,15 @@ impl Peers {
     // TLA-wg@44>     IN << [x EXCEPT !.tm = t2, !.q = 0, !.qk = FALSE, !.qage = -1, !.owe = -1,
     // TLA-wg@44>                     !.unans = IF x.q > 0 /\ x.unans < 0 THEN 0 ELSE x.unans],
     // TLA-wg@44>           ms, DataFlags(e, S, y) >>
-    // TLA-wg@44> (* What receive does with data in a session that boringtun does not hold:
-    // TLA-wg@44>    it counts the datagram as refused, and that is all. *)
-    // TLA-wg@44> Unknown(x, e, st) == << x, {}, {} >>
+    // TLA-wg@44> (* What receive does with data in a session that boringtun does not hold.
+    // TLA-wg@44>    It counts the datagram as refused. Where the end has no endpoint for
+    // TLA-wg@44>    the peer, it also sends an initiation to where the data came from, once
+    // TLA-wg@44>    in HINT_EVERY at the most, which is REKEY_TIMEOUT. hint is the age of
+    // TLA-wg@44>    the last, and the end still has no endpoint. *)
+    // TLA-wg@44> Unknown(x, e, st) ==
+    // TLA-wg@44>   IF ~x.ep /\ (x.hint < 0 \/ x.hint >= RT)
+    // TLA-wg@44>   THEN LET r == FmtInit([x EXCEPT !.hint = 0], e, TRUE, st, FALSE) IN << r[1], r[2], {} >>
+    // TLA-wg@44>   ELSE << x, {}, {} >>
     // TLA-wg@62> Process(e, m) ==
     // TLA-wg@62>   LET x == s[e]
     // TLA-wg@62>       y == s[Other(e)]
@@ -453,6 +468,25 @@ impl Peers {
         match peer.tunn.decapsulate(Some(from.ip()), datagram, &mut self.buf) {
             TunnResult::Err(_) => {
                 self.dropped.refused += 1;
+                // Data that names a peer of no endpoint is in a session
+                // that the peer holds and this tunnel does not: one of a
+                // tunnel that had the key before. The peer begins a new
+                // handshake only once data that it sent goes unanswered, or
+                // once the session is two minutes old. So it is sent an
+                // initiation, at the address that the data came from. That
+                // address does not become its endpoint, since nothing
+                // vouches for it, and the initiation is of use only to the
+                // holder of the peer's key.
+                let now = Instant::now();
+                if kind == Kind::Data
+                    && peer.endpoint.is_none()
+                    && peer.hinted.is_none_or(|at| now.saturating_duration_since(at) >= HINT_EVERY)
+                {
+                    peer.hinted = Some(now);
+                    if let TunnResult::WriteToNetwork(b) = peer.tunn.format_handshake_initiation(&mut self.buf, true) {
+                        send(b, from);
+                    }
+                }
                 return None;
             }
             TunnResult::Done => {
@@ -603,7 +637,7 @@ impl Peers {
     // TLA-wg@62>             !.ring = [sl \in Slots |-> AgeS(x.ring[sl])],
     // TLA-wg@62>             !.hs = IF x.hs.st = "sent" THEN [x.hs EXCEPT !.age = Inc(@)] ELSE x.hs,
     // TLA-wg@62>             !.owe = IncG(x.owe), !.unans = IncG(x.unans), !.qage = IncG(x.qage),
-    // TLA-wg@62>             !.lia = Inc(x.lia)]
+    // TLA-wg@62>             !.lia = Inc(x.lia), !.hint = IncG(x.hint)]
     // TLA-wg@62>
     // TLA-wg@62> (* Time passes once both ends have run their timers, and no message is
     // TLA-wg@62>    older than a tick. A wait, and the calm of the path, are counted only
@@ -672,7 +706,7 @@ impl Peers {
 // TLA-wg@64>                 q |-> 0, qk |-> FALSE, qage |-> -1, ser |-> o.ser, lastTs |-> 0,
 // TLA-wg@64>                 owe |-> -1, unans |-> -1, lia |-> CAP, fast |-> FALSE, apps |-> o.apps,
 // TLA-wg@64>                 gone |-> {}, expd |-> {}, lostOk |-> {}, ep |-> EP(e),
-// TLA-wg@64>                 stall |-> o.stall,
+// TLA-wg@64>                 hint |-> -1, stall |-> o.stall,
 // TLA-wg@64>                 lost |-> o.lost \cup o.gone \cup o.expd \cup
 // TLA-wg@64>                          {o.ring[sl].key : sl \in {d \in Slots : o.ring[d].id # -1}}]
 // TLA-wg@64>          r == IF Greets(e, x0) THEN FmtInit(x0, e, FALSE, Stamp(e), FALSE) ELSE << x0, {} >>
@@ -768,12 +802,19 @@ impl Peers {
 // it from what the peer sends in a session. A tunnel that is made again
 // learns nothing from data in the session that the peer kept. A peer that
 // keeps the rules of wireguard-go sends only keepalives in it until the
-// session is REKEY_AFTER_TIME old. TLC finds that the program at b waits,
-// with wireguard-go as the peer and with the copy:
+// session is REKEY_AFTER_TIME old. receive answers such data with an
+// initiation, so the program at b reaches a, with wireguard-go as the peer
+// and with the copy:
 //
-// TLA-wg.cfg/unheard!NoStall> EPb = FALSE
-// TLA-wg.cfg/unheard-copy!NoStall> EPb = FALSE
-// TLA-wg.cfg/unheard-copy!NoStall> WgGo = {}
+// TLA-wg.cfg/unheard> EPb = FALSE
+// TLA-wg.cfg/unheard-copy> EPb = FALSE
+// TLA-wg.cfg/unheard-copy> WgGo = {}
+//
+// A peer that sends nothing is not answered, and TLC finds that the
+// program at b waits where a has no persistent keepalive:
+//
+// TLA-wg.cfg/silent!NoStall> EPb = FALSE
+// TLA-wg.cfg/silent!NoStall> PKa = 0
 //
 // The rules of the timers are checked with the copy at both ends, and with
 // no restart. The path loses nothing. In timers, the session is new, and
@@ -1019,13 +1060,12 @@ mod tests {
     // last packet. The new A holds no session, and has no endpoint for B,
     // which it had only heard from. B still holds the session, and sends a
     // keepalive in it, as WireGuard does ten seconds after data that it
-    // did not answer and at each PersistentKeepalive. This is the fault: A
-    // drops the keepalive and sends nothing, and it cannot send first. A
-    // peer begins a new handshake when data that it sent has had no answer
-    // for 15 seconds, and a keepalive is not data. So wireguard-go and the
-    // kernel's WireGuard wait until the session is two minutes old.
+    // did not answer and at each PersistentKeepalive. A peer begins a new
+    // handshake when data that it sent has had no answer for 15 seconds,
+    // and a keepalive is not data. So A answers with an initiation, to the
+    // address that the keepalive came from, and B answers that.
     #[test]
-    fn a_tunnel_started_again_is_silent_to_the_session_that_its_peer_kept() {
+    fn a_tunnel_started_again_greets_the_peer_that_kept_its_session() {
         let (mut a, mut b) = pair();
         let mut datagrams = sent(&mut b, &ip(B, A));
         settle(&mut a, &mut b, &mut datagrams, 2);
@@ -1036,11 +1076,39 @@ mod tests {
         let TunnResult::WriteToNetwork(keepalive) = b.list[0].tunn.encapsulate(&[], &mut buf) else {
             panic!("B sends in the session that it holds");
         };
-        let mut answers = Vec::new();
-        assert_eq!(a.receive(keepalive, at(2), &mut |d, to| answers.push((d[0], to))), None);
-        assert_eq!(answers, []);
+        let keepalive = keepalive.to_vec();
+        let mut greeting = Vec::new();
+        assert_eq!(a.receive(&keepalive, at(2), &mut |d, to| greeting.push((d.to_vec(), to))), None);
+        assert_eq!(greeting.iter().map(|(d, to)| (d[0], *to)).collect::<Vec<_>>(), [(1, at(2))]);
         assert_eq!(a.dropped, Dropped { unknown: 0, refused: 1, disallowed: 0, foreign: 0 });
-        assert!(sent(&mut a, &ip(A, B)).is_empty(), "A cannot reach B");
+        assert_eq!(a.list[0].endpoint, None, "nothing vouches for the address yet");
+        // Another message in the old session gets no initiation for five
+        // seconds.
+        a.receive(&keepalive, at(2), &mut |_, _| panic!("a second initiation"));
+        let mut to_a = VecDeque::new();
+        b.receive(&greeting[0].0, at(1), &mut |d, _| to_a.push_back(d.to_vec()));
+        let (_, _, types) = settle(&mut a, &mut b, &mut to_a, 2);
+        assert_eq!(types, [2, 4], "a response, and A's keepalive in the new session");
+        assert_eq!(a.list[0].endpoint, Some(at(2)));
+        let mut datagrams = sent(&mut a, &ip(A, B));
+        assert_eq!(b.receive(&datagrams.pop_front().unwrap(), at(1), &mut |_, _| ()), Some(ip(A, B)));
+    }
+
+    // A tunnel that has an endpoint for the peer begins a handshake itself
+    // when it has a packet to send, and is sent no initiation for data that
+    // it cannot read.
+    #[test]
+    fn data_of_an_unknown_session_gets_no_initiation_where_the_endpoint_is_known() {
+        let (mut a, mut b) = pair();
+        let mut datagrams = sent(&mut b, &ip(B, A));
+        settle(&mut a, &mut b, &mut datagrams, 2);
+        let (_, mut b2) = pair();
+        let mut buf = [0; 256];
+        let TunnResult::WriteToNetwork(keepalive) = a.list[0].tunn.encapsulate(&[], &mut buf) else {
+            panic!("A sends in the session that it holds");
+        };
+        assert_eq!(b2.receive(keepalive, at(1), &mut |_, _| panic!("an initiation")), None);
+        assert_eq!(b2.dropped.refused, 1);
     }
 
     #[test]

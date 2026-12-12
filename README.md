@@ -135,12 +135,15 @@ thread's answer from it.
 - A peer that the configuration gives no endpoint for is reached only
   once it has spoken. A tunnel that is closed and started again with the
   same key holds no session, and has no endpoint for such a peer. The
-  peer may still hold its session, and send only keepalives in it, which
-  the new tunnel cannot read. The kernel's WireGuard and wireguard-go
-  begin a handshake when data that they sent has had no answer for 15
-  seconds, and a keepalive is not data. So if the old tunnel sent the
-  last packet, the new one is not reached until the peer's session is two
-  minutes old, or three if the old tunnel had begun it.
+  peer may still hold its session, and send in it. The new tunnel cannot
+  read what it sends, and answers with a handshake initiation, to the
+  address that the message came from, once in five seconds at the most.
+  It does not take that address for the peer's endpoint, since nothing
+  vouches for it. The kernel's WireGuard and wireguard-go send a
+  keepalive ten seconds after the last data that they read, and begin a
+  handshake 15 seconds after data that they sent had no answer. So after
+  a close that ends connections, the new tunnel is reached within 15
+  seconds. Otherwise it is reached at the peer's next keepalive or packet.
 - A `Sallyport::Socket` is a `UNIXSocket`. Its `remote_address` is the
   peer's address and port. Its `local_address` is not an address of the
   tunnel, and a TCP option that is set on it has no effect.
@@ -666,16 +669,17 @@ checks that a program which has a packet for the other end reaches it
 within ten ticks once the path is calm. The tunnel is made again in its
 first two ticks, and its program sends once in the first ten. Where the
 tunnel is given the endpoint of the peer, it reaches the peer. The
-variants `unheard` and `unheard-copy` give it none, and TLC finds the
-fault that "What it does not do" tells of, with wireguard-go and the
-copy as the peer: the tunnel hears nothing that it can read until the
-peer's session is old enough to rekey. Three more variants check rules
-of the timers, with the copy at both ends and a path that loses
-nothing: no handshake comes while each packet is answered, a keepalive
-answers data, no session is used once it is REJECT_AFTER_TIME old, and
-no initiation follows the last sooner than REKEY_TIMEOUT. Three fixes
-of the copy's timers are each left out of a variant, and TLC finds the
-fault that each mends.
+variants `unheard` and `unheard-copy` give it none, with wireguard-go
+and the copy as the peer. The tunnel answers the peer's keepalive in the
+old session with an initiation, and reaches the peer too. In the variant
+`silent` the peer has no persistent keepalive, and TLC finds that the
+tunnel then hears nothing from it, as "What it does not do" says. Three
+more variants check rules of the timers, with the copy at both ends and
+a path that loses nothing: no handshake comes while each packet is
+answered, a keepalive answers data, no session is used once it is
+REJECT_AFTER_TIME old, and no initiation follows the last sooner than
+REKEY_TIMEOUT. Three fixes of the copy's timers are each left out of a
+variant, and TLC finds the fault that each mends.
 
 A model is written in the source, as comments beside the code that each
 line describes:
