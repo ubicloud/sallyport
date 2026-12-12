@@ -12,7 +12,7 @@ use boringtun::x25519::{PublicKey, StaticSecret};
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // TLA-wg@10> (* The sessions and timers of WireGuard, as the copy of boringtun keeps
@@ -155,6 +155,26 @@ const SOURCES: usize = 4096;
 /// A packet is padded to a multiple of this many bytes.
 const PADDING: usize = 16;
 
+/// The endpoint that each peer had when a tunnel of the process closed,
+/// by the public key of the tunnel and that of the peer. The tests run in
+/// threads of their own, with the same keys, so each thread of a test
+/// keeps its own.
+type Learned = std::collections::HashMap<(Key, Key), SocketAddr>;
+#[cfg(not(test))]
+static LEARNED: Mutex<Option<Learned>> = Mutex::new(None);
+#[cfg(test)]
+thread_local! {
+    static LEARNED: Mutex<Option<Learned>> = const { Mutex::new(None) };
+}
+
+fn learned<R>(f: impl FnOnce(&mut Learned) -> R) -> R {
+    let with = |m: &Mutex<Option<Learned>>| f(m.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default());
+    #[cfg(not(test))]
+    return with(&LEARNED);
+    #[cfg(test)]
+    return LEARNED.with(with);
+}
+
 /// The kinds of message that WireGuard has.
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -170,6 +190,9 @@ struct Peer {
     allowed: Vec<Net>,
     endpoint: Option<SocketAddr>,
     keepalive: bool,
+    /// The configuration gave no endpoint, and the peer has the one that
+    /// it had when the last tunnel of the process with these keys closed.
+    remembered: bool,
 }
 
 /// What each source may still send while the tunnel is under load. The
@@ -286,7 +309,15 @@ impl Peers {
             }
             let tunn = Tunn::new(secret.clone(), theirs, p.psk, p.keepalive, i as u32, limiter);
             let (allowed, keepalive) = (p.allowed.clone(), p.keepalive.is_some());
-            list.push(Peer { tunn, public: p.public, allowed, endpoint: p.endpoint, keepalive });
+            // A tunnel that had these keys before may have left the peer a
+            // session, which this one does not hold and cannot read. The
+            // peer begins a new handshake only once data that it sent goes
+            // unanswered, or once the session is two minutes old. So this
+            // tunnel starts where the peer was heard last, and greets it.
+            let known =
+                p.endpoint.is_none().then(|| learned(|l| l.get(&(*public.as_bytes(), p.public)).copied())).flatten();
+            let endpoint = p.endpoint.or(known);
+            list.push(Peer { tunn, public: p.public, allowed, endpoint, keepalive, remembered: known.is_some() });
         }
         Ok(Peers {
             secret,
@@ -324,9 +355,11 @@ impl Peers {
     // TLA-wg@60> Stamp(e) == IF fresh[e] THEN 0 ELSE 1
     /// Begins a handshake with each peer that has a keepalive and a known
     /// endpoint, as the kernel's WireGuard does when an interface comes
-    /// up. boringtun would begin when the first keepalive fell due.
+    /// up. boringtun would begin when the first keepalive fell due. A peer
+    /// whose endpoint a tunnel of the process learned before is greeted
+    /// too.
     pub fn start(&mut self, send: Sender) {
-        for peer in self.list.iter_mut().filter(|peer| peer.keepalive) {
+        for peer in self.list.iter_mut().filter(|peer| peer.keepalive || peer.remembered) {
             let Some(to) = peer.endpoint else { continue };
             if let TunnResult::WriteToNetwork(b) = peer.tunn.format_handshake_initiation(&mut self.buf, false) {
                 send(b, to);
@@ -645,6 +678,19 @@ impl Peers {
         }
     }
 
+    /// Keeps the endpoint of each peer for the next tunnel of the process
+    /// that has the same keys.
+    fn remember(&self) {
+        let own = *self.public.as_bytes();
+        learned(|l| {
+            for peer in &self.list {
+                if let Some(at) = peer.endpoint {
+                    l.insert((own, peer.public), at);
+                }
+            }
+        });
+    }
+
     /// Writes a line for each peer: its public key, its endpoint or "-",
     /// the milliseconds since its last handshake or -1, and the bytes of
     /// the packets sent to it and received from it.
@@ -659,11 +705,13 @@ impl Peers {
 }
 
 // TLA-wg@64> (* The tunnel is closed and made again with its key. Its sessions, its
-// TLA-wg@64>    handshake and its timers are gone, and so is the endpoint unless the
-// TLA-wg@64>    configuration gives it. The clock goes on, so its next initiation has a
-// TLA-wg@64>    later timestamp, and the index begins again at 1, as boringtun's does.
-// TLA-wg@64>    start greets the other end as it does at first. lost keeps the
-// TLA-wg@64>    sessions that the end had, so that data in one of them is known. *)
+// TLA-wg@64>    handshake and its timers are gone. Its endpoint is the one that the
+// TLA-wg@64>    configuration gives, or else the one that the old tunnel had, which
+// TLA-wg@64>    drop remembers. The clock goes on, so its next initiation has a later
+// TLA-wg@64>    timestamp, and the index begins again at 1, as boringtun's does.
+// TLA-wg@64>    start greets the other end if it has a keepalive, or if the endpoint
+// TLA-wg@64>    is a remembered one. lost keeps the sessions that the end had, so that
+// TLA-wg@64>    data in one of them is known. *)
 // TLA-wg@64> Restart(e) ==
 // TLA-wg@64>   /\ e = Restarter /\ restarts < MaxRestarts /\ calm < RestartBy
 // TLA-wg@64>   /\ LET o == s[e]
@@ -671,11 +719,13 @@ impl Peers {
 // TLA-wg@64>                 sto |-> [sl \in Slots |-> 0], cur |-> -1, tm |-> T0,
 // TLA-wg@64>                 q |-> 0, qk |-> FALSE, qage |-> -1, ser |-> o.ser, lastTs |-> 0,
 // TLA-wg@64>                 owe |-> -1, unans |-> -1, lia |-> CAP, fast |-> FALSE, apps |-> o.apps,
-// TLA-wg@64>                 gone |-> {}, expd |-> {}, lostOk |-> {}, ep |-> EP(e),
+// TLA-wg@64>                 gone |-> {}, expd |-> {}, lostOk |-> {}, ep |-> EP(e) \/ o.ep,
 // TLA-wg@64>                 stall |-> o.stall,
 // TLA-wg@64>                 lost |-> o.lost \cup o.gone \cup o.expd \cup
 // TLA-wg@64>                          {o.ring[sl].key : sl \in {d \in Slots : o.ring[d].id # -1}}]
-// TLA-wg@64>          r == IF Greets(e, x0) THEN FmtInit(x0, e, FALSE, Stamp(e), FALSE) ELSE << x0, {} >>
+// TLA-wg@64>          remembered == ~EP(e) /\ o.ep
+// TLA-wg@64>          r == IF Greets(e, x0) \/ remembered THEN FmtInit(x0, e, FALSE, Stamp(e), FALSE)
+// TLA-wg@64>               ELSE << x0, {} >>
 // TLA-wg@64>      IN /\ s' = [s EXCEPT ![e] = r[1]]
 // TLA-wg@64>         /\ net' = Send(r[2])
 // TLA-wg@64>   /\ restarts' = restarts + 1
@@ -768,12 +818,16 @@ impl Peers {
 // it from what the peer sends in a session. A tunnel that is made again
 // learns nothing from data in the session that the peer kept. A peer that
 // keeps the rules of wireguard-go sends only keepalives in it until the
-// session is REKEY_AFTER_TIME old. TLC finds that the program at b waits,
-// with wireguard-go as the peer and with the copy:
+// session is REKEY_AFTER_TIME old. The tunnel that is made again starts
+// with the endpoint that the old one heard the peer at, and greets the
+// peer. So the program at b reaches a, with wireguard-go as the peer and
+// with the copy, and where a has no persistent keepalive:
 //
-// TLA-wg.cfg/unheard!NoStall> EPb = FALSE
-// TLA-wg.cfg/unheard-copy!NoStall> EPb = FALSE
-// TLA-wg.cfg/unheard-copy!NoStall> WgGo = {}
+// TLA-wg.cfg/unheard> EPb = FALSE
+// TLA-wg.cfg/unheard-copy> EPb = FALSE
+// TLA-wg.cfg/unheard-copy> WgGo = {}
+// TLA-wg.cfg/silent> EPb = FALSE
+// TLA-wg.cfg/silent> PKa = 0
 //
 // The rules of the timers are checked with the copy at both ends, and with
 // no restart. The path loses nothing. In timers, the session is new, and
@@ -852,6 +906,12 @@ impl Peers {
 // TLA-wg.cfg/no-age!NoLateSend> MaxRestarts = 0
 // TLA-wg.cfg/no-age!NoLateSend> RestartBy = 0
 // TLA-wg.cfg/no-age!NoLateSend> CONSTRAINT Bounded Early
+impl Drop for Peers {
+    fn drop(&mut self) {
+        self.remember();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -878,16 +938,25 @@ mod tests {
 
     /// Builds the pair with another line in what each is told of its peer.
     fn pair_with(line: &str) -> (Peers, Peers) {
-        let ((ka, pa), (kb, pb)) = (key(1), key(2));
-        let a = format!(
-            "[Interface]\nPrivateKey = {ka}\nAddress = {A}\n\
-             [Peer]\nPublicKey = {pb}\nAllowedIPs = {B}/32\n{line}"
-        );
+        // The pair begins with no endpoint that a tunnel of the thread
+        // left.
+        learned(|l| l.clear());
+        let (a, (kb, pa)) = (a_again(line), (key(2).0, key(1).1));
         let b = format!(
             "[Interface]\nPrivateKey = {kb}\nAddress = {B}\n\
              [Peer]\nPublicKey = {pa}\nAllowedIPs = {A}/32\nEndpoint = 192.0.2.1:1\n{line}"
         );
-        (Peers::new(&config::parse(&a).unwrap()).unwrap(), Peers::new(&config::parse(&b).unwrap()).unwrap())
+        (a, Peers::new(&config::parse(&b).unwrap()).unwrap())
+    }
+
+    /// Builds A as pair_with does, without its endpoints forgotten.
+    fn a_again(line: &str) -> Peers {
+        let (ka, pb) = (key(1).0, key(2).1);
+        let a = format!(
+            "[Interface]\nPrivateKey = {ka}\nAddress = {A}\n\
+             [Peer]\nPublicKey = {pb}\nAllowedIPs = {B}/32\n{line}"
+        );
+        Peers::new(&config::parse(&a).unwrap()).unwrap()
     }
 
     /// What settle returns: the IP packets that came out of A and of B,
@@ -1016,31 +1085,41 @@ mod tests {
     }
 
     // A is closed and started again with the same key, after it sent the
-    // last packet. The new A holds no session, and has no endpoint for B,
-    // which it had only heard from. B still holds the session, and sends a
-    // keepalive in it, as WireGuard does ten seconds after data that it
-    // did not answer and at each PersistentKeepalive. This is the fault: A
-    // drops the keepalive and sends nothing, and it cannot send first. A
-    // peer begins a new handshake when data that it sent has had no answer
-    // for 15 seconds, and a keepalive is not data. So wireguard-go and the
-    // kernel's WireGuard wait until the session is two minutes old.
+    // last packet. The new A holds no session. B still holds the session,
+    // and sends a keepalive in it, as WireGuard does ten seconds after
+    // data that it did not answer and at each PersistentKeepalive. A peer
+    // begins a new handshake when data that it sent has had no answer for
+    // 15 seconds, and a keepalive is not data. So the new A starts where
+    // the old one heard B last, and greets it there.
     #[test]
-    fn a_tunnel_started_again_is_silent_to_the_session_that_its_peer_kept() {
+    fn a_tunnel_started_again_greets_the_peer_where_the_last_one_heard_it() {
         let (mut a, mut b) = pair();
         let mut datagrams = sent(&mut b, &ip(B, A));
         settle(&mut a, &mut b, &mut datagrams, 2);
         let mut last = sent(&mut a, &ip(A, B));
         assert_eq!(b.receive(&last.pop_front().unwrap(), at(1), &mut |_, _| ()), Some(ip(A, B)));
-        let (mut a, _) = pair();
+        drop(a);
+        let mut a = a_again("");
+        assert_eq!(a.list[0].endpoint, Some(at(2)));
         let mut buf = [0; 256];
         let TunnResult::WriteToNetwork(keepalive) = b.list[0].tunn.encapsulate(&[], &mut buf) else {
             panic!("B sends in the session that it holds");
         };
-        let mut answers = Vec::new();
-        assert_eq!(a.receive(keepalive, at(2), &mut |d, to| answers.push((d[0], to))), None);
-        assert_eq!(answers, []);
-        assert_eq!(a.dropped, Dropped { unknown: 0, refused: 1, disallowed: 0, foreign: 0 });
-        assert!(sent(&mut a, &ip(A, B)).is_empty(), "A cannot reach B");
+        assert_eq!(a.receive(keepalive, at(2), &mut |_, _| panic!("an answer to the old session")), None);
+        let mut greeting = Vec::new();
+        a.start(&mut |d, to| greeting.push((d.to_vec(), to)));
+        assert_eq!(greeting.iter().map(|(d, to)| (d[0], *to)).collect::<Vec<_>>(), [(1, at(2))]);
+        let mut to_a = VecDeque::new();
+        b.receive(&greeting[0].0, at(1), &mut |d, _| to_a.push_back(d.to_vec()));
+        let (_, _, types) = settle(&mut a, &mut b, &mut to_a, 2);
+        assert_eq!(types, [2, 4], "a response, and A's keepalive in the new session");
+        let mut datagrams = sent(&mut a, &ip(A, B));
+        assert_eq!(b.receive(&datagrams.pop_front().unwrap(), at(1), &mut |_, _| ()), Some(ip(A, B)));
+        // An endpoint that the configuration gives is the one taken.
+        drop(a);
+        let mut a = a_again("Endpoint = 192.0.2.9:9\n");
+        assert_eq!(a.list[0].endpoint, Some(SocketAddr::from(([192, 0, 2, 9], 9))));
+        a.start(&mut |_, _| panic!("a configured endpoint is greeted only with a keepalive"));
     }
 
     #[test]
