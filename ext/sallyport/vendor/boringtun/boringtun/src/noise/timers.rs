@@ -111,6 +111,20 @@ impl IndexMut<TimerName> for Timers {
 }
 
 impl Tunn {
+    // TLA-wg@20> (* timer_tick and what it does to want_keepalive and want_handshake, and,
+    // TLA-wg@20>    with "passive" and "unreplied", to want_keepalive_since and
+    // TLA-wg@20>    want_handshake_since, which wksince and whsince keep as ages *)
+    // TLA-wg@20> TRcv(e, t, st) == [t EXCEPT !.rcv = st, !.wka = IF "passive" \in FixOf(e) THEN t.wka ELSE TRUE,
+    // TLA-wg@20>                          !.whs = FALSE, !.whsince = -1]
+    // TLA-wg@20> TSnt(e, t, st) == [t EXCEPT !.snt = st, !.whs = "unreplied" \notin FixOf(e), !.wka = FALSE,
+    // TLA-wg@20>                          !.wksince = -1]
+    // TLA-wg@20> TDrcv(e, t, st) == [t EXCEPT !.drcv = st,
+    // TLA-wg@20>                           !.wksince = IF "passive" \in FixOf(e) /\ t.wksince < 0 THEN st
+    // TLA-wg@20>                                       ELSE t.wksince]
+    // TLA-wg@20> TDsnt(e, t, st) == [t EXCEPT !.dsnt = st,
+    // TLA-wg@20>                           !.whsince = IF "unreplied" \in FixOf(e) /\ t.whsince < 0 THEN st
+    // TLA-wg@20>                                       ELSE t.whsince]
+    // TLA-wg@20> TEst(t, st, i) == [t EXCEPT !.est = st, !.isI = i]
     pub(super) fn timer_tick(&mut self, timer_name: TimerName) {
         match timer_name {
             TimeLastPacketReceived => {
@@ -145,6 +159,10 @@ impl Tunn {
         self.timers.is_initiator = is_initiator;
     }
 
+    // TLA-wg@20> (* clear_all *)
+    // TLA-wg@20> TClear(t, st) == [t EXCEPT !.est = st, !.hst = st, !.rcv = st, !.snt = st,
+    // TLA-wg@20>                    !.drcv = st, !.dsnt = st, !.pk = st, !.wka = FALSE, !.whs = FALSE,
+    // TLA-wg@20>                    !.whsince = -1, !.wksince = -1]
     // We don't really clear the timers, but we set them to the current time to
     // so the reference time frame is the same
     fn clear_all(&mut self) {
@@ -157,6 +175,16 @@ impl Tunn {
         self.timers.clear();
     }
 
+    // TLA-wg@32> (* update_session_timers: the sessions in dead go, and their places count
+    // TLA-wg@32>    afresh. *)
+    // TLA-wg@32> Drop(x, dead) ==
+    // TLA-wg@32>   [x EXCEPT !.ring = [sl \in Slots |-> IF sl \in dead THEN NoS ELSE x.ring[sl]],
+    // TLA-wg@32>             !.expd = x.expd \cup {x.ring[sl].key : sl \in {d \in dead : x.ring[d].id # -1}},
+    // TLA-wg@32>             !.sto = [sl \in Slots |-> IF sl \in dead THEN 0 ELSE x.sto[sl]]]
+    // TLA-wg@32> (* With "age", encapsulate and handle_data drop each session that is
+    // TLA-wg@32>    REJECT_AFTER_TIME old by the clock, before they look for one. A stamp is
+    // TLA-wg@32>    never later than the birth, so its age is that age or more. *)
+    // TLA-wg@32> Aged(e, x) == IF "age" \in FixOf(e) THEN Drop(x, {sl \in Slots : x.sto[sl] >= RJ}) ELSE x
     /// Drops each session that is REJECT_AFTER_TIME old, so that no session of that age
     /// sends or receives. A session's birth is stamped with the time of the last call of
     /// update_timers, which is never later than the birth.
@@ -181,6 +209,51 @@ impl Tunn {
         }
     }
 
+    // TLA-wg@48> (* update_timers, and what tick does with what it gives. *)
+    // TLA-wg@48> Upd(x, e, y) ==
+    // TLA-wg@48>   LET dead == {sl \in Slots : IF "age" \in FixOf(e) THEN x.sto[sl] >= RJ ELSE x.sto[sl] > RJ}
+    // TLA-wg@48>       x0 == Drop(x, dead)
+    // TLA-wg@48>       t == x0.tm
+    // TLA-wg@48>   IN
+    // TLA-wg@48>   IF x0.hs.st = "expired" THEN
+    // TLA-wg@48>     IF PK(e) > 0 THEN LET r == FmtInit(x0, e, FALSE, 0, TRUE) IN << r[1], r[2], {} >>
+    // TLA-wg@48>     ELSE << x0, {}, {} >>
+    // TLA-wg@48>   ELSE IF x0.hs.st = "sent" THEN
+    // TLA-wg@48>     IF t.hst >= RAT THEN
+    // TLA-wg@48>       LET xc == [x0 EXCEPT !.hs = [NoHs EXCEPT !.st = "expired"],
+    // TLA-wg@48>                            !.pv = [NoPv EXCEPT !.st = "expired"],
+    // TLA-wg@48>                            !.ring = [sl \in Slots |-> NoS], !.q = 0, !.qk = FALSE,
+    // TLA-wg@48>                            !.expd = x0.expd \cup {x0.ring[sl].key : sl \in {d \in Slots : x0.ring[d].id # -1}},
+    // TLA-wg@48>                            !.qage = -1, !.tm = TClear(t, 0)]
+    // TLA-wg@48>       IN IF PK(e) > 0 THEN LET r == FmtInit(xc, e, FALSE, 0, TRUE) IN << r[1], r[2], {} >>
+    // TLA-wg@48>          ELSE << xc, {}, {} >>
+    // TLA-wg@48>     ELSE IF x0.hs.age >= RT THEN
+    // TLA-wg@48>       LET r == FmtInit(x0, e, TRUE, 0, TRUE) IN << r[1], r[2], {} >>
+    // TLA-wg@48>     ELSE << x0, {}, {} >>
+    // TLA-wg@48>   ELSE
+    // TLA-wg@48>     LET h1 == t.isI /\ t.est > t.dsnt /\ t.est >= RKA
+    // TLA-wg@48>         h2 == t.isI /\ t.est > t.drcv /\ t.est >= RJ - KA - RT
+    // TLA-wg@48>         c3 == IF "unreplied" \in FixOf(e) THEN t.whsince >= KA + RT
+    // TLA-wg@48>               ELSE t.dsnt < t.rcv /\ t.rcv >= KA + RT
+    // TLA-wg@48>         h3 == c3 /\ ("unreplied" \in FixOf(e) \/ t.whs)
+    // TLA-wg@48>         hir == h1 \/ h2 \/ h3
+    // TLA-wg@48>         f3 == IF h3 /\ x0.unans < KA + RT - 1 THEN {"spurious"} ELSE {}
+    // TLA-wg@48>         fr == IF (h1 \/ h2) /\ HasCur(x0) /\ ~CurS(x0).ini THEN {"responderRekey"} ELSE {}
+    // TLA-wg@48>         tw == [t EXCEPT !.whs = IF c3 THEN FALSE ELSE t.whs,
+    // TLA-wg@48>                         !.whsince = IF c3 THEN -1 ELSE t.whsince]
+    // TLA-wg@48>     IN
+    // TLA-wg@48>     IF hir THEN
+    // TLA-wg@48>       LET r == FmtInit([x0 EXCEPT !.tm = tw], e, TRUE, 0, TRUE) IN << r[1], r[2], f3 \cup fr >>
+    // TLA-wg@48>     ELSE
+    // TLA-wg@48>       LET c4 == IF "passive" \in FixOf(e) THEN t.wksince >= KA
+    // TLA-wg@48>                 ELSE t.drcv < t.snt /\ t.snt >= KA
+    // TLA-wg@48>           k1 == c4 /\ ("passive" \in FixOf(e) \/ t.wka)
+    // TLA-wg@48>           k2 == PK(e) > 0 /\ t.pk >= PK(e)
+    // TLA-wg@48>           tk == [tw EXCEPT !.wka = IF c4 THEN FALSE ELSE t.wka,
+    // TLA-wg@48>                            !.wksince = IF c4 THEN -1 ELSE t.wksince,
+    // TLA-wg@48>                            !.pk = IF k2 THEN 0 ELSE t.pk]
+    // TLA-wg@48>           xk == [x0 EXCEPT !.tm = tk]
+    // TLA-wg@48>       IN IF k1 \/ k2 THEN Encap(xk, e, TRUE, 0, TRUE, y) ELSE << xk, {}, {} >>
     pub fn update_timers<'a>(&mut self, dst: &'a mut [u8]) -> TunnResult<'a> {
         let mut handshake_initiation_required = false;
         let mut keepalive_required = false;

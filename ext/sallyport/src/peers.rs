@@ -15,6 +15,118 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+// TLA-wg@10> (* The sessions and timers of WireGuard, as the copy of boringtun keeps
+// TLA-wg@10>    them (noise/mod.rs and noise/timers.rs) and as this file drives them:
+// TLA-wg@10>    tick, receive, send, and a tunnel that is closed and made again with
+// TLA-wg@10>    its key.
+// TLA-wg@10>
+// TLA-wg@10>    Two ends, "a" and "b". Each has its handshake and the one before it,
+// TLA-wg@10>    its ring of sessions, the index that it points at, its timers, its
+// TLA-wg@10>    queue, and whether it knows where the other end is. Time passes in
+// TLA-wg@10>    ticks, and one tick is one call of update_timers, which the tunnel
+// TLA-wg@10>    makes every 250 ms. boringtun stamps an event with TimeCurrent, which
+// TLA-wg@10>    only update_timers sets, so an event between a tick and the end's own
+// TLA-wg@10>    update_timers has the stamp of the tick before. A timer is kept as its
+// TLA-wg@10>    age in ticks, up to CAP, so that the states are finite and time is not.
+// TLA-wg@10>
+// TLA-wg@10>    The path loses, duplicates and reorders, and goes down. Each of those
+// TLA-wg@10>    is a fault, and a run has MaxFaults at the most. A message is delivered
+// TLA-wg@10>    or lost before the second tick after it was sent.
+// TLA-wg@10>
+// TLA-wg@10>    Left out: cookies and the limit of handshakes, the counters of a
+// TLA-wg@10>    session and its window against replays (a data message is never
+// TLA-wg@10>    duplicated here), the expiry at three times REJECT_AFTER_TIME, and
+// TLA-wg@10>    set_static_private. *)
+// TLA-wg@10> EXTENDS Naturals, Integers, FiniteSets, TLC
+// TLA-wg@10>
+// TLA-wg@10> CONSTANTS
+// TLA-wg@10>   RT,        \* REKEY_TIMEOUT, 5 s
+// TLA-wg@10>   KA,        \* KEEPALIVE_TIMEOUT, 10 s
+// TLA-wg@10>   PKa, PKb,  \* each end's persistent keepalive is 25 s, or 0 for none
+// TLA-wg@10>   RAT,       \* REKEY_ATTEMPT_TIME, 90 s
+// TLA-wg@10>   RKA,       \* REKEY_AFTER_TIME, 120 s
+// TLA-wg@10>   RJ,        \* REJECT_AFTER_TIME, 180 s
+// TLA-wg@10>   NS,        \* N_SESSIONS, 8
+// TLA-wg@10>   ID,        \* how many indices an end counts through, 256 (8 bits)
+// TLA-wg@10>   QMax,      \* MAX_QUEUE_DEPTH, 256
+// TLA-wg@10>   MaxInits,  \* the initiations that each end may send in a run
+// TLA-wg@10>   Senders,   \* the ends whose programs send
+// TLA-wg@10>   MaxApp,    \* the packets that each of those programs may send in a run
+// TLA-wg@10>   AppBy,     \* the tick by which they have, where the configuration asks
+// TLA-wg@10>   MaxFaults, \* losses, duplications and outages in a run
+// TLA-wg@10>   Bound,     \* ticks within which a program reaches the other end once the path is calm
+// TLA-wg@10>   Start,     \* "none" has no session yet, "est" a session that a began and both hold,
+// TLA-wg@10>              \* and "old" the same, with the session and all timers Old ticks old
+// TLA-wg@10>   Old,       \* how old the session of "old" is
+// TLA-wg@10>   Fix,       \* the rules that an end of the copy keeps where boringtun had others.
+// TLA-wg@10>              \* With "passive", KEEPALIVE_TIMEOUT counts from the stamp of the first
+// TLA-wg@10>              \*   data packet received since the last send, and any send clears it.
+// TLA-wg@10>              \* With "unreplied", KEEPALIVE + REKEY_TIMEOUT counts from the stamp of the
+// TLA-wg@10>              \*   first data packet sent since the last receipt, and the handshake that it
+// TLA-wg@10>              \*   brings clears it.
+// TLA-wg@10>              \* With "age", a session is dropped once it is REJECT_AFTER_TIME old, before
+// TLA-wg@10>              \*   each data packet that is sent or received as well as in update_timers.
+// TLA-wg@10>              \* With "cross", an end that answers an initiation keeps its own handshake
+// TLA-wg@10>              \*   as it was.
+// TLA-wg@10>              \* With "confirm", data that makes a session current ends the end's
+// TLA-wg@10>              \*   handshake, as a response does.
+// TLA-wg@10>              \* The copy has all five: the deviations passive-keepalive,
+// TLA-wg@10>              \*   unanswered-send, reject-after-time and crossed-initiations.
+// TLA-wg@10>   EPa, EPb,  \* whether the configuration gives a, and b, the endpoint of the other
+// TLA-wg@10>   WgGo,      \* the ends that keep the rules of wireguard-go where they differ
+// TLA-wg@10>   Restarter, \* this end may be closed and made again with its key, and "-" is none
+// TLA-wg@10>   MaxRestarts,
+// TLA-wg@10>   RestartBy  \* a restart comes before calm counts this many ticks
+// TLA-wg@10>
+// TLA-wg@10> ASSUME RT < KA /\ KA + RT < RAT /\ RAT < RKA /\ RKA < RJ - KA - RT
+// TLA-wg@10> ASSUME NS >= 1 /\ ID >= NS /\ ID % NS = 0
+// TLA-wg@10>
+// TLA-wg@10> Ends == {"a", "b"}
+// TLA-wg@10> (* wireguard-go (device/timers.go, send.go and noise-protocol.go, at the
+// TLA-wg@10>    version that the fixtures build) keeps these rules:
+// TLA-wg@10>    "passive", "unreplied" and "age" (expiredSendKeepalive and
+// TLA-wg@10>    timersDataReceived; expiredNewHandshake, timersDataSent and
+// TLA-wg@10>    timersAnyAuthenticatedPacketReceived; SendStagedPackets), "confirm"
+// TLA-wg@10>    (ReceivedWithKeypair), and "keyfresh": an end that sends in a session
+// TLA-wg@10>    that it began REKEY_AFTER_TIME ago, a keepalive too, begins a handshake
+// TLA-wg@10>    (keepKeyFreshSending). It drops its own handshake when it answers an
+// TLA-wg@10>    initiation (ConsumeMessageInitiation). Its check of the timestamp is
+// TLA-wg@10>    the copy's. Its limit of one initiation in 20 ms, and its cookies
+// TLA-wg@10>    under load, take less than a tick and are left out. Its persistent
+// TLA-wg@10>    keepalive counts from the last packet that passed, and the copy's from
+// TLA-wg@10>    the last keepalive, and in a silence the two agree. Where data comes
+// TLA-wg@10>    while a keepalive is owed, it sends a second keepalive
+// TLA-wg@10>    KEEPALIVE_TIMEOUT after the first (needAnotherKeepalive in
+// TLA-wg@10>    expiredSendKeepalive), which is left out. *)
+// TLA-wg@10> WgRules == {"passive", "unreplied", "age", "confirm", "keyfresh"}
+// TLA-wg@10> FixOf(e) == IF e \in WgGo THEN WgRules ELSE Fix
+// TLA-wg@10> EP(e) == IF e = "a" THEN EPa ELSE EPb
+// TLA-wg@10> Other(e) == IF e = "a" THEN "b" ELSE "a"
+// TLA-wg@10> PK(e) == IF e = "a" THEN PKa ELSE PKb
+// TLA-wg@10> CAP == RJ + 2
+// TLA-wg@10> Slots == 0 .. NS - 1
+// TLA-wg@10> Inc(x) == IF x >= CAP THEN CAP ELSE x + 1
+// TLA-wg@10> IncG(x) == IF x < 0 THEN x ELSE Inc(x)
+// TLA-wg@10> Next8(i) == (i + 1) % ID                 \* Handshake::inc_index
+// TLA-wg@10>
+// TLA-wg@10> NoS == [id |-> -1, pidx |-> -1, key |-> <<"-", 0>>, ini |-> FALSE, rage |-> 0]
+// TLA-wg@10> NoHs == [st |-> "none", idx |-> 0, ser |-> 0, age |-> 0]
+// TLA-wg@10> NoPv == [st |-> "none", idx |-> 0, ser |-> 0]
+// TLA-wg@10> T0 == [est |-> 0, hst |-> 0, rcv |-> 0, snt |-> 0, drcv |-> 0, dsnt |-> 0,
+// TLA-wg@10>        pk |-> 0, wka |-> FALSE, whs |-> FALSE, whsince |-> -1, wksince |-> -1,
+// TLA-wg@10>        isI |-> FALSE]
+// TLA-wg@10>
+// TLA-wg@10> VARIABLES s, fresh, net, up, faults, calm, flags, restarts
+// TLA-wg@10> vars == <<s, fresh, net, up, faults, calm, flags, restarts>>
+// TLA-wg@34> (* A data packet that e sends in session S, and what it breaks: y is the
+// TLA-wg@34>    other end. *)
+// TLA-wg@34> DataFlags(e, S, y) ==
+// TLA-wg@34>   (IF Holds(y, S.key) THEN {}
+// TLA-wg@34>    ELSE IF S.key \in y.lost THEN {"orphanRestart"}
+// TLA-wg@34>    ELSE IF S.key \in y.gone THEN {"orphanEvicted"}
+// TLA-wg@34>    ELSE IF S.key \in y.expd THEN {"orphanExpired"} ELSE {"orphan"}) \cup
+// TLA-wg@34>   (IF S.rage > RJ THEN {"late"} ELSE {}) \cup
+// TLA-wg@34>   (IF S.rage > RJ + 1 THEN {"veryLate"} ELSE {})
 /// A Sender is how a datagram leaves. A tunnel gives one that writes to its
 /// UDP socket, and a test gives one that keeps the datagram.
 pub type Sender<'a> = &'a mut dyn FnMut(&[u8], SocketAddr);
@@ -132,6 +244,23 @@ pub struct Peers {
 }
 
 impl Peers {
+    // TLA-wg@60> A0 == IF Start = "old" THEN Old ELSE 0
+    // TLA-wg@60>
+    // TLA-wg@60> (* An end as new makes it, or with the session of Start. An end that
+    // TLA-wg@60>    holds a session has heard from the other end. *)
+    // TLA-wg@60> Init0(e) ==
+    // TLA-wg@60>   [hs |-> NoHs, pv |-> NoPv, nidx |-> 1,
+    // TLA-wg@60>    ring |-> [sl \in Slots |-> IF Start \in {"est", "old"} /\ sl = 1 % NS
+    // TLA-wg@60>                               THEN [id |-> 1, pidx |-> 1, key |-> <<"a", 0>>,
+    // TLA-wg@60>                                     ini |-> e = "a", rage |-> A0]
+    // TLA-wg@60>                               ELSE NoS],
+    // TLA-wg@60>    sto |-> [sl \in Slots |-> A0], cur |-> IF Start \in {"est", "old"} THEN 1 ELSE -1,
+    // TLA-wg@60>    tm |-> [est |-> A0, hst |-> A0, rcv |-> A0, snt |-> A0, drcv |-> A0, dsnt |-> A0,
+    // TLA-wg@60>            pk |-> A0, wka |-> FALSE, whs |-> FALSE, whsince |-> -1, wksince |-> -1,
+    // TLA-wg@60>            isI |-> (Start \in {"est", "old"} /\ e = "a")],
+    // TLA-wg@60>    q |-> 0, qk |-> FALSE, qage |-> -1, ser |-> 0, lastTs |-> 0,
+    // TLA-wg@60>    owe |-> -1, unans |-> -1, lia |-> CAP, fast |-> FALSE, apps |-> 0, gone |-> {}, expd |-> {},
+    // TLA-wg@60>    lostOk |-> {}, ep |-> EP(e) \/ Start \in {"est", "old"}, stall |-> -1, lost |-> {}]
     pub fn new(cfg: &Config) -> Result<Peers, String> {
         let secret = StaticSecret::from(cfg.private);
         let public = PublicKey::from(&secret);
@@ -175,6 +304,24 @@ impl Peers {
         })
     }
 
+    // TLA-wg@60> (* start greets a peer that has a keepalive and an endpoint at once. *)
+    // TLA-wg@60> Greets(e, x) == x.ep /\ PK(e) > 0
+    // TLA-wg@60> Started(e) == IF Start = "none" /\ Greets(e, Init0(e)) THEN FmtInit(Init0(e), e, FALSE, 0, TRUE)
+    // TLA-wg@60>               ELSE << Init0(e), {} >>
+    // TLA-wg@60>
+    // TLA-wg@60> Init ==
+    // TLA-wg@60>   /\ s = [e \in Ends |-> Started(e)[1]]
+    // TLA-wg@60>   /\ net = Started("a")[2] \cup Started("b")[2]
+    // TLA-wg@60>   /\ fresh = [e \in Ends |-> TRUE]
+    // TLA-wg@60>   /\ up = TRUE
+    // TLA-wg@60>   /\ faults = 0
+    // TLA-wg@60>   /\ calm = 0
+    // TLA-wg@60>   /\ flags = {}
+    // TLA-wg@60>   /\ restarts = 0
+    // TLA-wg@60>
+    // TLA-wg@60> Send(ms) == IF up THEN net \cup ms ELSE net
+    // TLA-wg@60>
+    // TLA-wg@60> Stamp(e) == IF fresh[e] THEN 0 ELSE 1
     /// Begins a handshake with each peer that has a keepalive and a known
     /// endpoint, as the kernel's WireGuard does when an interface comes
     /// up. boringtun would begin when the first keepalive fell due.
@@ -205,6 +352,68 @@ impl Peers {
         Some(((index >> 8) as usize, kind)).filter(|(i, _)| *i < self.list.len())
     }
 
+    // TLA-wg@44> (* What receive does after a response or a data packet: it asks boringtun
+    // TLA-wg@44>    for the packets that it holds. A current session is there then. *)
+    // TLA-wg@44> Flush(x0, e, st, y) ==
+    // TLA-wg@44>   LET x == Aged(e, x0) IN
+    // TLA-wg@44>   IF x0.q = 0 /\ ~x0.qk THEN << x0, {}, {} >>
+    // TLA-wg@44>   ELSE IF ~HasCur(x) THEN << x, {}, {"flushnocur"} >>
+    // TLA-wg@44>   ELSE
+    // TLA-wg@44>     LET S == CurS(x)
+    // TLA-wg@44>         t1 == TSnt(e, x.tm, st)
+    // TLA-wg@44>         t2 == IF x.q > 0 THEN TDsnt(e, t1, st) ELSE t1
+    // TLA-wg@44>         ms == (IF x.q > 0 THEN {[t |-> "data", from |-> e, ser |-> 0, sidx |-> 0,
+    // TLA-wg@44>                  ridx |-> S.pidx, key |-> S.key, ka |-> FALSE, late |-> FALSE]} ELSE {})
+    // TLA-wg@44>               \cup (IF x.qk THEN {[t |-> "data", from |-> e, ser |-> 0, sidx |-> 0,
+    // TLA-wg@44>                  ridx |-> S.pidx, key |-> S.key, ka |-> TRUE, late |-> FALSE]} ELSE {})
+    // TLA-wg@44>     IN << [x EXCEPT !.tm = t2, !.q = 0, !.qk = FALSE, !.qage = -1, !.owe = -1,
+    // TLA-wg@44>                     !.unans = IF x.q > 0 /\ x.unans < 0 THEN 0 ELSE x.unans],
+    // TLA-wg@44>           ms, DataFlags(e, S, y) >>
+    // TLA-wg@44> (* What receive does with data in a session that boringtun does not hold:
+    // TLA-wg@44>    it counts the datagram as refused, and that is all. *)
+    // TLA-wg@44> Unknown(x, e, st) == << x, {}, {} >>
+    // TLA-wg@62> Process(e, m) ==
+    // TLA-wg@62>   LET x == s[e]
+    // TLA-wg@62>       y == s[Other(e)]
+    // TLA-wg@62>       st == Stamp(e)
+    // TLA-wg@62>   IN CASE m.t = "init" -> RecvInit(x, e, m, st)
+    // TLA-wg@62>        [] m.t = "resp" -> RecvResp(x, e, m, st, y)
+    // TLA-wg@62>        [] m.t = "data" -> RecvData(x, e, m, st, y)
+    // TLA-wg@62>
+    // TLA-wg@62> Deliver(m) ==
+    // TLA-wg@62>   /\ m \in net
+    // TLA-wg@62>   /\ LET e == Other(m.from)
+    // TLA-wg@62>          r == Process(e, m)
+    // TLA-wg@62>      IN /\ s' = [s EXCEPT ![e] = r[1]]
+    // TLA-wg@62>         /\ net' = (IF up THEN (net \ {m}) \cup r[2] ELSE net \ {m})
+    // TLA-wg@62>         /\ flags' = flags \cup r[3]
+    // TLA-wg@62>   /\ UNCHANGED <<fresh, up, faults, calm, restarts>>
+    // TLA-wg@62>
+    // TLA-wg@62> (* A handshake message is delivered and stays on the path, to come again. *)
+    // TLA-wg@62> Duplicate(m) ==
+    // TLA-wg@62>   /\ m \in net /\ m.t # "data" /\ faults < MaxFaults
+    // TLA-wg@62>   /\ LET e == Other(m.from)
+    // TLA-wg@62>          r == Process(e, m)
+    // TLA-wg@62>      IN /\ s' = [s EXCEPT ![e] = r[1]]
+    // TLA-wg@62>         /\ net' = Send(r[2])
+    // TLA-wg@62>         /\ flags' = flags \cup r[3]
+    // TLA-wg@62>   /\ faults' = faults + 1 /\ calm' = 0
+    // TLA-wg@62>   /\ UNCHANGED <<fresh, up, restarts>>
+    // TLA-wg@62>
+    // TLA-wg@62> Lose(m) ==
+    // TLA-wg@62>   /\ m \in net /\ faults < MaxFaults
+    // TLA-wg@62>   /\ net' = net \ {m}
+    // TLA-wg@62>   /\ faults' = faults + 1 /\ calm' = 0
+    // TLA-wg@62>   /\ UNCHANGED <<s, fresh, up, flags, restarts>>
+    // TLA-wg@62>
+    // TLA-wg@62> Down ==
+    // TLA-wg@62>   /\ up /\ faults < MaxFaults
+    // TLA-wg@62>   /\ up' = FALSE /\ faults' = faults + 1 /\ calm' = 0
+    // TLA-wg@62>   /\ UNCHANGED <<s, fresh, net, flags, restarts>>
+    // TLA-wg@62>
+    // TLA-wg@62> Back ==
+    // TLA-wg@62>   /\ ~up /\ up' = TRUE /\ calm' = 0
+    // TLA-wg@62>   /\ UNCHANGED <<s, fresh, net, faults, flags, restarts>>
     /// Takes a datagram that arrived from `from`, and returns the IP
     /// packet that it carried, if it carried one that its peer may send.
     pub fn receive(&mut self, datagram: &[u8], from: SocketAddr, send: Sender) -> Option<Vec<u8>> {
@@ -333,6 +542,26 @@ impl Peers {
         self.route(dst).is_some() && !self.stray(dst)
     }
 
+    // TLA-wg@62> (* A program can reach the other end when its end knows where the other
+    // TLA-wg@62>    is and holds a current session that the other holds too. A program
+    // TLA-wg@62>    that has a packet for the other end and cannot reach it begins to
+    // TLA-wg@62>    wait. *)
+    // TLA-wg@62> Reach(e) == s[e].ep /\ HasCur(s[e]) /\ Holds(s[Other(e)], CurS(s[e]).key)
+    // TLA-wg@62> Waits(e) == IF Reach(e) \/ s[e].stall >= 0 THEN s[e].stall ELSE 0
+    // TLA-wg@62>
+    // TLA-wg@62> (* The program at e has an IP packet for the other end. send drops it if
+    // TLA-wg@62>    the end does not know where the other is, before boringtun sees it. *)
+    // TLA-wg@62> App(e) ==
+    // TLA-wg@62>   /\ e \in Senders /\ s[e].apps < MaxApp
+    // TLA-wg@62>   /\ IF s[e].ep THEN
+    // TLA-wg@62>        LET r == Encap(s[e], e, FALSE, Stamp(e), FALSE, s[Other(e)]) IN
+    // TLA-wg@62>        /\ s' = [s EXCEPT ![e] = [r[1] EXCEPT !.apps = @ + 1, !.stall = Waits(e)]]
+    // TLA-wg@62>        /\ net' = Send(r[2])
+    // TLA-wg@62>        /\ flags' = flags \cup r[3]
+    // TLA-wg@62>      ELSE
+    // TLA-wg@62>        /\ s' = [s EXCEPT ![e].apps = @ + 1, ![e].stall = Waits(e)]
+    // TLA-wg@62>        /\ UNCHANGED <<net, flags>>
+    // TLA-wg@62>   /\ UNCHANGED <<fresh, up, faults, calm, restarts>>
     /// Sends an IP packet to the peer that takes its destination. A packet
     /// for no peer is dropped, and so is one for a peer that we cannot
     /// reach until it speaks first.
@@ -354,6 +583,41 @@ impl Peers {
         }
     }
 
+    // TLA-wg@62> (* Each end runs update_timers once in each tick. tick sends what it
+    // TLA-wg@62>    gives only to an endpoint. *)
+    // TLA-wg@62> Update(e) ==
+    // TLA-wg@62>   /\ ~fresh[e]
+    // TLA-wg@62>   /\ LET r == Upd(s[e], e, s[Other(e)]) IN
+    // TLA-wg@62>      /\ s' = [s EXCEPT ![e] = r[1]]
+    // TLA-wg@62>      /\ net' = Send(IF s[e].ep THEN r[2] ELSE {})
+    // TLA-wg@62>      /\ flags' = flags \cup r[3]
+    // TLA-wg@62>   /\ fresh' = [fresh EXCEPT ![e] = TRUE]
+    // TLA-wg@62>   /\ UNCHANGED <<up, faults, calm, restarts>>
+    // TLA-wg@62>
+    // TLA-wg@62> AgeS(S) == IF S.id = -1 THEN S ELSE [S EXCEPT !.rage = Inc(S.rage)]
+    // TLA-wg@62> AgeEnd(x) ==
+    // TLA-wg@62>   [x EXCEPT !.tm = [x.tm EXCEPT !.est = Inc(@), !.hst = Inc(@), !.rcv = Inc(@),
+    // TLA-wg@62>                     !.snt = Inc(@), !.drcv = Inc(@), !.dsnt = Inc(@), !.pk = Inc(@),
+    // TLA-wg@62>                     !.whsince = IncG(@), !.wksince = IncG(@)],
+    // TLA-wg@62>             !.sto = [sl \in Slots |-> Inc(x.sto[sl])],
+    // TLA-wg@62>             !.ring = [sl \in Slots |-> AgeS(x.ring[sl])],
+    // TLA-wg@62>             !.hs = IF x.hs.st = "sent" THEN [x.hs EXCEPT !.age = Inc(@)] ELSE x.hs,
+    // TLA-wg@62>             !.owe = IncG(x.owe), !.unans = IncG(x.unans), !.qage = IncG(x.qage),
+    // TLA-wg@62>             !.lia = Inc(x.lia)]
+    // TLA-wg@62>
+    // TLA-wg@62> (* Time passes once both ends have run their timers, and no message is
+    // TLA-wg@62>    older than a tick. A wait, and the calm of the path, are counted only
+    // TLA-wg@62>    as far as past Bound. *)
+    // TLA-wg@62> Past(x) == IF x > Bound THEN x ELSE x + 1
+    // TLA-wg@62> Tick ==
+    // TLA-wg@62>   /\ \A e \in Ends : fresh[e]
+    // TLA-wg@62>   /\ \A m \in net : ~m.late
+    // TLA-wg@62>   /\ s' = [e \in Ends |-> [AgeEnd(s[e]) EXCEPT
+    // TLA-wg@62>             !.stall = IF Reach(e) THEN -1 ELSE IF s[e].stall < 0 THEN -1 ELSE Past(s[e].stall)]]
+    // TLA-wg@62>   /\ net' = {[m EXCEPT !.late = TRUE] : m \in net}
+    // TLA-wg@62>   /\ fresh' = [e \in Ends |-> FALSE]
+    // TLA-wg@62>   /\ calm' = IF up THEN Past(calm) ELSE 0
+    // TLA-wg@62>   /\ UNCHANGED <<up, faults, flags, restarts>>
     /// Runs boringtun's timers, which rekey, keep alive and retry
     /// handshakes.
     pub fn tick(&mut self, send: Sender) {
@@ -394,6 +658,200 @@ impl Peers {
     }
 }
 
+// TLA-wg@64> (* The tunnel is closed and made again with its key. Its sessions, its
+// TLA-wg@64>    handshake and its timers are gone, and so is the endpoint unless the
+// TLA-wg@64>    configuration gives it. The clock goes on, so its next initiation has a
+// TLA-wg@64>    later timestamp, and the index begins again at 1, as boringtun's does.
+// TLA-wg@64>    start greets the other end as it does at first. lost keeps the
+// TLA-wg@64>    sessions that the end had, so that data in one of them is known. *)
+// TLA-wg@64> Restart(e) ==
+// TLA-wg@64>   /\ e = Restarter /\ restarts < MaxRestarts /\ calm < RestartBy
+// TLA-wg@64>   /\ LET o == s[e]
+// TLA-wg@64>          x0 == [hs |-> NoHs, pv |-> NoPv, nidx |-> 1, ring |-> [sl \in Slots |-> NoS],
+// TLA-wg@64>                 sto |-> [sl \in Slots |-> 0], cur |-> -1, tm |-> T0,
+// TLA-wg@64>                 q |-> 0, qk |-> FALSE, qage |-> -1, ser |-> o.ser, lastTs |-> 0,
+// TLA-wg@64>                 owe |-> -1, unans |-> -1, lia |-> CAP, fast |-> FALSE, apps |-> o.apps,
+// TLA-wg@64>                 gone |-> {}, expd |-> {}, lostOk |-> {}, ep |-> EP(e),
+// TLA-wg@64>                 stall |-> o.stall,
+// TLA-wg@64>                 lost |-> o.lost \cup o.gone \cup o.expd \cup
+// TLA-wg@64>                          {o.ring[sl].key : sl \in {d \in Slots : o.ring[d].id # -1}}]
+// TLA-wg@64>          r == IF Greets(e, x0) THEN FmtInit(x0, e, FALSE, Stamp(e), FALSE) ELSE << x0, {} >>
+// TLA-wg@64>      IN /\ s' = [s EXCEPT ![e] = r[1]]
+// TLA-wg@64>         /\ net' = Send(r[2])
+// TLA-wg@64>   /\ restarts' = restarts + 1
+// TLA-wg@64>   /\ UNCHANGED <<fresh, up, faults, calm, flags>>
+// TLA-wg@64>
+// TLA-wg@64> Next ==
+// TLA-wg@64>   \/ Tick
+// TLA-wg@64>   \/ \E e \in Ends : Update(e) \/ App(e)
+// TLA-wg@64>   \/ \E m \in net : Deliver(m) \/ Duplicate(m) \/ Lose(m)
+// TLA-wg@64>   \/ Down \/ Back
+// TLA-wg@64>   \/ \E e \in Ends : Restart(e)
+// TLA-wg@64>
+// TLA-wg@64> Spec == Init /\ [][Next]_vars
+// TLA-wg@64>
+// TLA-wg@64> Bounded == \A e \in Ends : s[e].ser <= MaxInits
+// TLA-wg@64>
+// TLA-wg@64> NoOrphan == "orphan" \notin flags             \* data only in a session that the peer holds
+// TLA-wg@64> NoOrphanEvicted == "orphanEvicted" \notin flags \* nor in one that a later handshake pushed out of its ring
+// TLA-wg@64> NoOrphanExpired == "orphanExpired" \notin flags \* nor in one that the peer dropped for its age
+// TLA-wg@64> NoLateSend == "late" \notin flags             \* no session used past REJECT_AFTER_TIME
+// TLA-wg@64> NoVeryLateSend == "veryLate" \notin flags     \* ... by more than a tick
+// TLA-wg@64> NoLateRecv == "lateRecv" \notin flags
+// TLA-wg@64> NoSpurious == "spurious" \notin flags         \* KEEPALIVE + REKEY_TIMEOUT from the first unanswered packet
+// TLA-wg@64> NoResponderRekey == "responderRekey" \notin flags
+// TLA-wg@64> FlushHasSession == "flushnocur" \notin flags
+// TLA-wg@64> PassiveKeepalive == \A e \in Ends : s[e].owe <= KA + 2
+// TLA-wg@64> (* A response to an initiation that the end still waits for, or that is in
+// TLA-wg@64>    its previous place, is taken. One to an initiation that a retry of its
+// TLA-wg@64>    own has pushed out of both places may be refused. *)
+// TLA-wg@64> NoLostResponse == "lostResponse" \notin flags
+// TLA-wg@64> NoFastInit == \A e \in Ends : ~s[e].fast     \* no initiation sooner than REKEY_TIMEOUT after the last
+// TLA-wg@64> QueueDrains == \A e \in Ends : ~(s[e].qage > Bound /\ calm > Bound)
+// TLA-wg@64> (* A program that has a packet for the other end reaches it within Bound
+// TLA-wg@64>    ticks once the path is calm. *)
+// TLA-wg@64> NoStall == \A e \in Ends : ~(s[e].stall > Bound /\ calm > Bound)
+// TLA-wg@64> (* Once the end that restarts has done so, and each program has sent all
+// TLA-wg@64>    that it may and reaches the other end, no wait can begin. A
+// TLA-wg@64>    configuration that checks NoStall alone stops there. It can also stop
+// TLA-wg@64>    where a program has not sent all by the tick AppBy, which calm counts
+// TLA-wg@64>    on a path that loses nothing. *)
+// TLA-wg@64> Unsettled ==
+// TLA-wg@64>   ~(/\ restarts = MaxRestarts \/ calm >= RestartBy
+// TLA-wg@64>     /\ \A e \in Senders : s[e].apps = MaxApp
+// TLA-wg@64>     /\ \A e \in Ends : s[e].stall < 0)
+// TLA-wg@64> Early == \A e \in Senders : s[e].apps = MaxApp \/ calm < AppBy
+//
+// The model is checked with a tunnel that is closed and made again in its
+// first two ticks, while the other end keeps its session and keeps the
+// rules of wireguard-go. The times are scaled so that their order is that
+// of the code: a tick, then REKEY_TIMEOUT, KEEPALIVE_TIMEOUT,
+// KEEPALIVE_TIMEOUT + REKEY_TIMEOUT, the persistent keepalive,
+// REKEY_ATTEMPT_TIME, REKEY_AFTER_TIME, and REJECT_AFTER_TIME. The path
+// loses nothing. The program at b sends one packet within ten ticks, and
+// b is given the endpoint of a.
+//
+// TLA-wg.cfg> SPECIFICATION Spec
+// TLA-wg.cfg> CONSTANTS RT = 2
+// TLA-wg.cfg>   KA = 3
+// TLA-wg.cfg>   PKa = 6
+// TLA-wg.cfg>   PKb = 0
+// TLA-wg.cfg>   RAT = 8
+// TLA-wg.cfg>   RKA = 9
+// TLA-wg.cfg>   RJ = 15
+// TLA-wg.cfg>   NS = 2
+// TLA-wg.cfg>   ID = 4
+// TLA-wg.cfg>   QMax = 2
+// TLA-wg.cfg>   MaxInits = 2
+// TLA-wg.cfg>   Senders = {"b"}
+// TLA-wg.cfg>   MaxApp = 1
+// TLA-wg.cfg>   AppBy = 10
+// TLA-wg.cfg>   MaxFaults = 0
+// TLA-wg.cfg>   Bound = 10
+// TLA-wg.cfg>   Start = "est"
+// TLA-wg.cfg>   Old = 0
+// TLA-wg.cfg>   EPa = TRUE
+// TLA-wg.cfg>   EPb = TRUE
+// TLA-wg.cfg>   WgGo = {"a"}
+// TLA-wg.cfg>   Restarter = "b"
+// TLA-wg.cfg>   MaxRestarts = 1
+// TLA-wg.cfg>   RestartBy = 2
+// TLA-wg.cfg>   Fix = {"passive", "unreplied", "age", "cross", "confirm"}
+// TLA-wg.cfg> CONSTRAINT Bounded Unsettled Early
+// TLA-wg.cfg> INVARIANTS NoStall
+//
+// It is checked with the copy at both ends too.
+//
+// TLA-wg.cfg/copy> WgGo = {}
+//
+// Where the configuration gives no endpoint of a peer, the tunnel learns
+// it from what the peer sends in a session. A tunnel that is made again
+// learns nothing from data in the session that the peer kept. A peer that
+// keeps the rules of wireguard-go sends only keepalives in it until the
+// session is REKEY_AFTER_TIME old. TLC finds that the program at b waits,
+// with wireguard-go as the peer and with the copy:
+//
+// TLA-wg.cfg/unheard!NoStall> EPb = FALSE
+// TLA-wg.cfg/unheard-copy!NoStall> EPb = FALSE
+// TLA-wg.cfg/unheard-copy!NoStall> WgGo = {}
+//
+// The rules of the timers are checked with the copy at both ends, and with
+// no restart. The path loses nothing. In timers, the session is new, and
+// each program sends once in the first three ticks. In old-b and old-a,
+// the session is 12 ticks old, three short of REJECT_AFTER_TIME, and the
+// program at b sends once in the first five ticks, or the one at a in the
+// first three. NoOrphanEvicted and NoOrphanExpired are not checked. TLC
+// breaks them where data is on its way while the peer's next handshake
+// takes the place of its session, or while the peer drops the session
+// for its age.
+//
+// TLA-wg.cfg/timers> Senders = {"a", "b"}
+// TLA-wg.cfg/timers> AppBy = 3
+// TLA-wg.cfg/timers> Bound = 6
+// TLA-wg.cfg/timers> WgGo = {}
+// TLA-wg.cfg/timers> Restarter = "-"
+// TLA-wg.cfg/timers> MaxRestarts = 0
+// TLA-wg.cfg/timers> RestartBy = 0
+// TLA-wg.cfg/timers> CONSTRAINT Bounded Early
+// TLA-wg.cfg/timers> INVARIANTS NoOrphan NoLateSend NoLateRecv NoSpurious NoResponderRekey FlushHasSession PassiveKeepalive NoFastInit QueueDrains NoLostResponse
+//
+// TLA-wg.cfg/old-b> Senders = {"b"}
+// TLA-wg.cfg/old-b> AppBy = 5
+// TLA-wg.cfg/old-b> Start = "old"
+// TLA-wg.cfg/old-b> Old = 12
+// TLA-wg.cfg/old-b> Bound = 6
+// TLA-wg.cfg/old-b> WgGo = {}
+// TLA-wg.cfg/old-b> Restarter = "-"
+// TLA-wg.cfg/old-b> MaxRestarts = 0
+// TLA-wg.cfg/old-b> RestartBy = 0
+// TLA-wg.cfg/old-b> CONSTRAINT Bounded Early
+// TLA-wg.cfg/old-b> INVARIANTS NoOrphan NoLateSend NoLateRecv NoSpurious NoResponderRekey FlushHasSession PassiveKeepalive NoFastInit QueueDrains NoLostResponse
+//
+// TLA-wg.cfg/old-a> Senders = {"a"}
+// TLA-wg.cfg/old-a> AppBy = 3
+// TLA-wg.cfg/old-a> Start = "old"
+// TLA-wg.cfg/old-a> Old = 12
+// TLA-wg.cfg/old-a> Bound = 6
+// TLA-wg.cfg/old-a> WgGo = {}
+// TLA-wg.cfg/old-a> Restarter = "-"
+// TLA-wg.cfg/old-a> MaxRestarts = 0
+// TLA-wg.cfg/old-a> RestartBy = 0
+// TLA-wg.cfg/old-a> CONSTRAINT Bounded Early
+// TLA-wg.cfg/old-a> INVARIANTS NoOrphan NoLateSend NoLateRecv NoSpurious NoResponderRekey FlushHasSession PassiveKeepalive NoFastInit QueueDrains NoLostResponse
+//
+// Without each of three rules of Fix, TLC finds the fault that it mends:
+// the keepalive owed for data, a handshake begun though each packet was
+// answered, and a session used past REJECT_AFTER_TIME.
+//
+// TLA-wg.cfg/no-passive!PassiveKeepalive> Senders = {"a", "b"}
+// TLA-wg.cfg/no-passive!PassiveKeepalive> AppBy = 3
+// TLA-wg.cfg/no-passive!PassiveKeepalive> Fix = {"unreplied", "age", "cross", "confirm"}
+// TLA-wg.cfg/no-passive!PassiveKeepalive> Bound = 6
+// TLA-wg.cfg/no-passive!PassiveKeepalive> WgGo = {}
+// TLA-wg.cfg/no-passive!PassiveKeepalive> Restarter = "-"
+// TLA-wg.cfg/no-passive!PassiveKeepalive> MaxRestarts = 0
+// TLA-wg.cfg/no-passive!PassiveKeepalive> RestartBy = 0
+// TLA-wg.cfg/no-passive!PassiveKeepalive> CONSTRAINT Bounded Early
+// TLA-wg.cfg/no-unreplied!NoSpurious> Senders = {"a", "b"}
+// TLA-wg.cfg/no-unreplied!NoSpurious> AppBy = 3
+// TLA-wg.cfg/no-unreplied!NoSpurious> Fix = {"passive", "age", "cross", "confirm"}
+// TLA-wg.cfg/no-unreplied!NoSpurious> Bound = 6
+// TLA-wg.cfg/no-unreplied!NoSpurious> WgGo = {}
+// TLA-wg.cfg/no-unreplied!NoSpurious> Restarter = "-"
+// TLA-wg.cfg/no-unreplied!NoSpurious> MaxRestarts = 0
+// TLA-wg.cfg/no-unreplied!NoSpurious> RestartBy = 0
+// TLA-wg.cfg/no-unreplied!NoSpurious> CONSTRAINT Bounded Early
+// TLA-wg.cfg/no-age!NoLateSend> Senders = {"b"}
+// TLA-wg.cfg/no-age!NoLateSend> AppBy = 5
+// TLA-wg.cfg/no-age!NoLateSend> Start = "old"
+// TLA-wg.cfg/no-age!NoLateSend> Old = 12
+// TLA-wg.cfg/no-age!NoLateSend> Fix = {"passive", "unreplied", "cross", "confirm"}
+// TLA-wg.cfg/no-age!NoLateSend> Bound = 6
+// TLA-wg.cfg/no-age!NoLateSend> WgGo = {}
+// TLA-wg.cfg/no-age!NoLateSend> Restarter = "-"
+// TLA-wg.cfg/no-age!NoLateSend> MaxRestarts = 0
+// TLA-wg.cfg/no-age!NoLateSend> RestartBy = 0
+// TLA-wg.cfg/no-age!NoLateSend> CONSTRAINT Bounded Early
 #[cfg(test)]
 mod tests {
     use super::*;

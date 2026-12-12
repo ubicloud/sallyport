@@ -118,7 +118,7 @@ desc "Check the TLA+ models with TLC (needs Java)"
 task tla: "tla:tools" do
   # The models are named, so that one that the tool no longer finds is
   # missed.
-  sh "tools/tla", "check", "wake", "pairs", "ctls", "conn", "listen", "ack", "isn"
+  sh "tools/tla", "check", "wake", "pairs", "ctls", "conn", "listen", "ack", "isn", "wg"
 end
 
 desc "Hold the kernel and the code to what TLC writes of the models (needs Java)"

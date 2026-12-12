@@ -242,6 +242,28 @@ impl Tunn {
         }
     }
 
+    // TLA-wg@42> (* encapsulate(src), where ka says that src is empty. It gives
+    // TLA-wg@42>    <<x', messages, flags>>, and y is the other end. *)
+    // TLA-wg@42> Encap(x0, e, ka, st, upd, y) ==
+    // TLA-wg@42>   LET x == Aged(e, x0) IN
+    // TLA-wg@42>   IF HasCur(x) THEN
+    // TLA-wg@42>     LET S == CurS(x)
+    // TLA-wg@42>         t1 == TSnt(e, x.tm, st)
+    // TLA-wg@42>         t2 == IF ka THEN t1 ELSE TDsnt(e, t1, st)
+    // TLA-wg@42>         x1 == [x EXCEPT !.tm = t2, !.owe = -1,
+    // TLA-wg@42>                         !.unans = IF ~ka /\ x.unans < 0 THEN 0 ELSE x.unans]
+    // TLA-wg@42>         d == [t |-> "data", from |-> e, ser |-> 0, sidx |-> 0, ridx |-> S.pidx,
+    // TLA-wg@42>               key |-> S.key, ka |-> ka, late |-> FALSE]
+    // TLA-wg@42>         kf == "keyfresh" \in FixOf(e) /\ S.ini /\ x.sto[S.id % NS] >= RKA
+    // TLA-wg@42>         r == IF kf THEN FmtInit(x1, e, FALSE, st, upd) ELSE << x1, {} >>
+    // TLA-wg@42>     IN << r[1], {d} \cup r[2], DataFlags(e, S, y) >>
+    // TLA-wg@42>   ELSE
+    // TLA-wg@42>     LET xq == IF ka THEN [x EXCEPT !.qk = TRUE]
+    // TLA-wg@42>               ELSE IF x.q < QMax THEN [x EXCEPT !.q = x.q + 1,
+    // TLA-wg@42>                                         !.qage = IF x.qage < 0 THEN 0 ELSE x.qage]
+    // TLA-wg@42>               ELSE x
+    // TLA-wg@42>         r == FmtInit(xq, e, FALSE, st, upd)
+    // TLA-wg@42>     IN << r[1], r[2], {} >>
     /// Encapsulate a single packet from the tunnel interface.
     /// Returns TunnResult.
     ///
@@ -321,6 +343,24 @@ impl Tunn {
         .unwrap_or_else(TunnResult::from)
     }
 
+    // TLA-wg@46> (* handle_handshake_init, with the check of the timestamp. The end then
+    // TLA-wg@46>    knows where the other is, as receive learns the endpoint. *)
+    // TLA-wg@46> RecvInit(x, e, m, st) ==
+    // TLA-wg@46>   IF m.ser <= x.lastTs THEN << x, {}, {} >>
+    // TLA-wg@46>   ELSE
+    // TLA-wg@46>     LET nid == Next8(x.nidx)
+    // TLA-wg@46>         sl == nid % NS
+    // TLA-wg@46>         S == [id |-> nid, pidx |-> m.sidx, key |-> m.key, ini |-> FALSE, rage |-> 0]
+    // TLA-wg@46>     IN << [x EXCEPT !.lastTs = m.ser, !.nidx = nid, !.ep = TRUE,
+    // TLA-wg@46>                     !.pv = IF "cross" \in FixOf(e) THEN x.pv
+    // TLA-wg@46>                            ELSE [st |-> x.hs.st, idx |-> x.hs.idx, ser |-> x.hs.ser],
+    // TLA-wg@46>                     !.hs = IF "cross" \in FixOf(e) THEN x.hs ELSE NoHs, !.cur = Forget(x, sl),
+    // TLA-wg@46>                     !.ring[sl] = S, !.sto[sl] = st,
+    // TLA-wg@46>                     !.gone = IF x.ring[sl].id = -1 THEN x.gone ELSE x.gone \cup {x.ring[sl].key},
+    // TLA-wg@46>                     !.tm = TEst(TSnt(e, TRcv(e, x.tm, st), st), st, FALSE),
+    // TLA-wg@46>                     !.owe = -1, !.unans = -1],
+    // TLA-wg@46>           {[t |-> "resp", from |-> e, ser |-> m.ser, sidx |-> nid, ridx |-> m.sidx,
+    // TLA-wg@46>             key |-> m.key, ka |-> FALSE, late |-> FALSE]}, {} >>
     fn handle_handshake_init<'a>(
         &mut self,
         p: HandshakeInit,
@@ -347,6 +387,29 @@ impl Tunn {
         Ok(TunnResult::WriteToNetwork(packet))
     }
 
+    // TLA-wg@46> (* handle_handshake_response, then the flush of receive. *)
+    // TLA-wg@46> RecvResp(x, e, m, st, y) ==
+    // TLA-wg@46>   LET inSt == x.hs.st = "sent" /\ x.hs.idx = m.ridx
+    // TLA-wg@46>       inPv == ~inSt /\ x.pv.st = "sent" /\ x.pv.idx = m.ridx
+    // TLA-wg@46>       ok == (inSt /\ x.hs.ser = m.ser) \/ (inPv /\ x.pv.ser = m.ser)
+    // TLA-wg@46>   IN
+    // TLA-wg@46>   IF ~ok THEN << x, {}, IF m.ser \notin x.lostOk THEN {"lostResponse"} ELSE {} >>
+    // TLA-wg@46>   ELSE
+    // TLA-wg@46>     LET lidx == m.ridx
+    // TLA-wg@46>         sl == lidx % NS
+    // TLA-wg@46>         S == [id |-> lidx, pidx |-> m.sidx, key |-> m.key, ini |-> TRUE, rage |-> 0]
+    // TLA-wg@46>         ka == [t |-> "data", from |-> e, ser |-> 0, sidx |-> 0, ridx |-> m.sidx,
+    // TLA-wg@46>                key |-> m.key, ka |-> TRUE, late |-> FALSE]
+    // TLA-wg@46>         \* A response is taken once, so a copy of it that the path made may be refused.
+    // TLA-wg@46>         x1 == [x EXCEPT !.cur = Forget(x, sl), !.ring[sl] = S, !.sto[sl] = st, !.ep = TRUE,
+    // TLA-wg@46>                         !.gone = IF x.ring[sl].id = -1 THEN x.gone ELSE x.gone \cup {x.ring[sl].key},
+    // TLA-wg@46>                         !.tm = TEst(TRcv(e, x.tm, st), st, TRUE), !.unans = -1, !.owe = -1,
+    // TLA-wg@46>                         !.lostOk = x.lostOk \cup {m.ser}]
+    // TLA-wg@46>         x2 == [x1 EXCEPT !.cur = SetCur(x1, lidx),
+    // TLA-wg@46>                          !.hs = IF inSt THEN NoHs ELSE x1.hs,
+    // TLA-wg@46>                          !.pv = IF inPv THEN NoPv ELSE x1.pv]
+    // TLA-wg@46>         f == Flush(x2, e, st, y)
+    // TLA-wg@46>     IN << f[1], {ka} \cup f[2], DataFlags(e, S, y) \cup f[3] >>
     fn handle_handshake_response<'a>(
         &mut self,
         p: HandshakeResponse,
@@ -425,6 +488,16 @@ impl Tunn {
         }
     }
 
+    // TLA-wg@30> HasCur(x) == x.cur >= 0 /\ x.ring[x.cur % NS].id = x.cur      \* current_session()
+    // TLA-wg@30> CurS(x) == x.ring[x.cur % NS]
+    // TLA-wg@30> Holds(y, k) == \E sl \in Slots : y.ring[sl].key = k
+    // TLA-wg@30> (* A session that takes the place of the current one ends it. *)
+    // TLA-wg@30> Forget(x, sl) == IF x.cur >= 0 /\ x.cur % NS = sl THEN -1 ELSE x.cur
+    // TLA-wg@30> (* set_current_session; a smaller age is a later stamp *)
+    // TLA-wg@30> SetCur(x, new) ==
+    // TLA-wg@30>   IF x.cur = new THEN x.cur
+    // TLA-wg@30>   ELSE IF ~HasCur(x) \/ x.sto[new % NS] <= x.sto[x.cur % NS] THEN new
+    // TLA-wg@30>   ELSE x.cur
     /// Update the index of the currently used session, if needed
     fn set_current_session(&mut self, new_idx: usize) {
         if self.current == Some(new_idx) {
@@ -444,6 +517,30 @@ impl Tunn {
         }
     }
 
+    // TLA-wg@46> (* handle_data, then the flush of receive. *)
+    // TLA-wg@46> RecvData(x0, e, m, st, y) ==
+    // TLA-wg@46>   LET x == Aged(e, x0)
+    // TLA-wg@46>       sl == m.ridx % NS
+    // TLA-wg@46>       S == x.ring[sl]
+    // TLA-wg@46>   IN
+    // TLA-wg@46>   IF S.id = -1 \/ S.key # m.key THEN Unknown(x, e, st)
+    // TLA-wg@46>   ELSE
+    // TLA-wg@46>     LET t1 == TRcv(e, x.tm, st)
+    // TLA-wg@46>         t2 == IF m.ka THEN t1 ELSE TDrcv(e, t1, st)
+    // TLA-wg@46>         nc == SetCur(x, m.ridx)
+    // TLA-wg@46>         \* With "confirm", the end's handshake ends when the first data of the peer
+    // TLA-wg@46>         \* comes in a session that the peer began. It moves to the place of the one
+    // TLA-wg@46>         \* before.
+    // TLA-wg@46>         conf == "confirm" \in FixOf(e) /\ x.cur # m.ridx /\ nc = m.ridx /\ x.hs.st = "sent"
+    // TLA-wg@46>         x1 == [x EXCEPT !.cur = nc, !.tm = t2, !.unans = -1, !.ep = TRUE,
+    // TLA-wg@46>                         !.owe = IF ~m.ka /\ x.owe < 0 THEN 0 ELSE x.owe,
+    // TLA-wg@46>                         !.hs = IF conf THEN NoHs ELSE x.hs,
+    // TLA-wg@46>                         !.pv = IF conf THEN [st |-> x.hs.st, idx |-> x.hs.idx, ser |-> x.hs.ser]
+    // TLA-wg@46>                                ELSE x.pv,
+    // TLA-wg@46>                         !.lostOk = IF conf /\ x.pv.st = "sent" THEN x.lostOk \cup {x.pv.ser}
+    // TLA-wg@46>                                    ELSE x.lostOk]
+    // TLA-wg@46>         f == Flush(x1, e, st, y)
+    // TLA-wg@46>     IN << f[1], f[2], (IF S.rage > RJ THEN {"lateRecv"} ELSE {}) \cup f[3] >>
     /// Decrypts a data packet, and stores the decapsulated packet in dst.
     fn handle_data<'a>(
         &mut self,
@@ -477,6 +574,24 @@ impl Tunn {
         Ok(self.validate_decapsulated_packet(decapsulated_packet))
     }
 
+    // TLA-wg@40> (* format_handshake_initiation(force). It gives <<x', messages>>. upd
+    // TLA-wg@40>    says whether it runs in update_timers, at the tick itself. *)
+    // TLA-wg@40> FmtInit(x, e, force, st, upd) ==
+    // TLA-wg@40>   IF x.hs.st = "sent" /\ ~force THEN <<x, {}>>
+    // TLA-wg@40>   ELSE
+    // TLA-wg@40>     LET t1 == IF x.hs.st = "expired" THEN TClear(x.tm, st) ELSE x.tm
+    // TLA-wg@40>         t2 == IF x.hs.st # "sent" THEN [t1 EXCEPT !.hst = st] ELSE t1
+    // TLA-wg@40>         nid == Next8(x.nidx)
+    // TLA-wg@40>         n == x.ser + 1
+    // TLA-wg@40>     IN << [x EXCEPT !.nidx = nid, !.ser = n,
+    // TLA-wg@40>                     !.lostOk = IF x.pv.st = "sent" THEN x.lostOk \cup {x.pv.ser} ELSE x.lostOk,
+    // TLA-wg@40>                     !.pv = [st |-> x.hs.st, idx |-> x.hs.idx, ser |-> x.hs.ser],
+    // TLA-wg@40>                     !.hs = [st |-> "sent", idx |-> nid, ser |-> n,
+    // TLA-wg@40>                             age |-> IF upd THEN 0 ELSE -1],
+    // TLA-wg@40>                     !.tm = TSnt(e, t2, st), !.owe = -1, !.lia = 0,
+    // TLA-wg@40>                     !.fast = x.fast \/ x.lia < RT - 1],
+    // TLA-wg@40>           {[t |-> "init", from |-> e, ser |-> n, sidx |-> nid, ridx |-> 0,
+    // TLA-wg@40>             key |-> <<e, n>>, ka |-> FALSE, late |-> FALSE]} >>
     /// Formats a new handshake initiation message and store it in dst. If force_resend is true will send
     /// a new handshake, even if a handshake is already in progress (for example when a handshake times out)
     pub fn format_handshake_initiation<'a>(
