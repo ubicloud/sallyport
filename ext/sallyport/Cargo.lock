@@ -475,6 +475,7 @@ name = "sallyport"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "blake2",
  "boringtun",
  "libc",
  "smoltcp",

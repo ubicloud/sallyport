@@ -9,6 +9,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 base64 = "0.22"
+# boringtun has BLAKE2s for WireGuard. The library derives a key with it.
+blake2 = "0.10"
 # boringtun and smoltcp are built from the copies in vendor. The README
 # there says where each is from, and under which license it is.
 boringtun = { path = "vendor/boringtun/boringtun", default-features = false }

@@ -11,6 +11,7 @@
 use crate::config::Config;
 use crate::conn::{finish, forsake, status, step, swept, Phase};
 use crate::ctl::Ctl;
+use crate::isn;
 use crate::packet::{ends, rst, syn, without_sack};
 use crate::pair::{Pair, PairCalls};
 use crate::sock::{Resets, Sock, Socket};
@@ -177,6 +178,8 @@ pub struct Stack {
     link: Link,
     conns: Vec<Conn>,
     listeners: Vec<Listener>,
+    /// The key that the connections from the tunnel are numbered with.
+    isn: isn::Key,
     /// How many listeners there have been, and how many connections.
     listened: u64,
     made: u64,
@@ -225,6 +228,7 @@ impl Stack {
             iface,
             sockets: SocketSet::new(Vec::new()),
             link,
+            isn: isn::Key::derive(&cfg.private),
             conns: Vec::new(),
             listeners: Vec::new(),
             listened: 0,
@@ -297,7 +301,7 @@ impl Stack {
         let Some(local) = ports.find(|port| self.local_ports.insert(*port)) else {
             return Stack::refuse(fd, status::NO_PORT);
         };
-        let Some(s) = Sock::connecting(self.iface.context(), addr, port, local) else {
+        let Some(s) = Sock::connecting(self.iface.context(), &self.isn, addr, port, local) else {
             self.local_ports.remove(&local);
             return Stack::refuse(fd, status::NO_ROUTE);
         };
@@ -1020,6 +1024,21 @@ mod tests {
         assert_eq!(s.min_rto(), SDuration::from_millis(200));
         assert_eq!(s.keep_alive(), Some(SDuration::from_secs(75)));
         assert_eq!(s.timeout(), Some(SDuration::from_secs(300)));
+    }
+
+    #[test]
+    fn a_syn_is_numbered_by_the_clock_and_the_key_of_the_tunnel() {
+        let mut a = stack(A);
+        let before = isn::now();
+        let _ruby = connect(&mut a, B, 7);
+        let after = isn::now();
+        a.turn();
+        let packet = a.transmit().unwrap();
+        let (from, to) = syn(&packet).unwrap();
+        let seq = u32::from_be_bytes(packet[24..28].try_into().unwrap());
+        // The private key of `cfg` is 32 bytes of 1.
+        let first = isn::at(&isn::Key::derive(&[1; 32]), from, to, before);
+        assert!(seq.wrapping_sub(first) <= ((after >> 6) - (before >> 6)) as u32);
     }
 
     #[test]

@@ -25,6 +25,7 @@ mod config;
 mod conn;
 mod ctl;
 mod engine;
+mod isn;
 mod keys;
 mod packet;
 mod pair;

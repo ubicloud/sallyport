@@ -123,19 +123,17 @@ class TestKernel < Minitest::Test
   # sent. Otherwise the kernel answers with an ACK, and the reset that
   # answers the ACK does not end the TIME-WAIT where tcp_rfc1337 is set.
   # The SYN is sent again after a second, with the same number. With one
-  # local port, each connection after the first meets a TIME-WAIT. With a
-  # random number, about half of them wait.
-  def test_a_connection_to_a_port_in_time_wait_waits
+  # local port, each connection after the first meets a TIME-WAIT. The
+  # tunnel's clock goes on by more between two connections than the few
+  # numbers that each uses, so none waits.
+  def test_a_connection_to_a_port_in_time_wait_is_made_at_once
     t, client, server, theirs, listener = around(debug: "ports=1", sysctl: "net.ipv4.tcp_rfc1337=1")
-    waited = 20.times.any? do
+    20.times do
       end_from_the_kernel(t, client, server)
       client = t.connect(theirs, 7000, timeout: 0.5)
       server = listener.accept(timeout: 5)
-      false
-    rescue Errno::ETIMEDOUT
-      true
     end
-    assert waited, "each of 20 connections to a port in TIME-WAIT was made at once"
+    end_from_the_kernel(t, client, server)
   end
 
   def test_a_transfer_from_the_kernel_gets_past_an_outage

@@ -7,6 +7,7 @@
 //! it so, and which test holds smoltcp to it. Nothing else in the library
 //! makes a socket, or names a state of one.
 
+use crate::isn;
 use smoltcp::iface::Context;
 use smoltcp::socket::tcp;
 use smoltcp::time::{Duration as SDuration, Instant as SInstant};
@@ -1125,12 +1126,13 @@ impl<'a> Sock<'a> {
     }
 
     /// Makes a socket that begins a connection to a port of a peer, from
-    /// a local port. smoltcp refuses the unspecified address, and none is
-    /// made then.
-    pub fn connecting(cx: &mut Context, addr: IpAddr, port: u16, local: u16) -> Option<Socket> {
+    /// a local port, at the number that isn.rs gives with the stack's key.
+    /// smoltcp refuses the unspecified address, and none is made then.
+    pub fn connecting(cx: &mut Context, key: &isn::Key, addr: IpAddr, port: u16, local: u16) -> Option<Socket> {
         let mut s = Sock::make();
+        s.set_isn_generator(Some(isn::generate));
         let from = IpListenEndpoint { addr: None, port: local };
-        s.connect(cx, (IpAddress::from(addr), port), from).ok()?;
+        isn::lend(key, || s.connect(cx, (IpAddress::from(addr), port), from)).ok()?;
         Some(s)
     }
 

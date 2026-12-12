@@ -118,7 +118,7 @@ desc "Check the TLA+ models with TLC (needs Java)"
 task tla: "tla:tools" do
   # The models are named, so that one that the tool no longer finds is
   # missed.
-  sh "tools/tla", "check", "wake", "pairs", "ctls", "conn", "listen", "ack"
+  sh "tools/tla", "check", "wake", "pairs", "ctls", "conn", "listen", "ack", "isn"
 end
 
 desc "Hold the kernel and the code to what TLC writes of the models (needs Java)"
@@ -190,6 +190,14 @@ task conform: %w[tla:tools compile] do
           "cargo", "test", "--lib", *smoltcp_features, "--manifest-path", "ext/sallyport/vendor/smoltcp/Cargo.toml",
           "--locked", "--target-dir", "ext/sallyport/target/vendored", "socket::tcp::test::model",
           "--", "--ignored", "--show-output")
+  # TLC writes what becomes of each SYN that meets a TIME-WAIT of the
+  # peer in the model `isn`. A unit test numbers the two connections with
+  # the code, and holds the numbers, and each peer's rule for them, to
+  # what the model has.
+  sh "tools/tla", "values", "isn", "Meets"
+  conform({"SALLYPORT_ISN_MEETS" => "tmp/tla/isn.Meets"},
+          "cargo", "test", "--release", "--locked", "--manifest-path", "ext/sallyport/Cargo.toml", "isn::tests",
+          "--", "--show-output")
 end
 
 # The features that the library asks of smoltcp, as options of cargo.

@@ -162,8 +162,31 @@ thread's answer from it.
   (section 3.6.1). The wait is also for a segment of the connection that
   arrives late, which is not to meet a new connection that has the same
   addresses and ports. A new connection from the tunnel takes one of
-  16,384 ports at random, and begins at a random sequence number, so a
-  late segment is seldom taken for a part of it.
+  16,384 ports at random, so a late segment seldom meets a connection
+  that has the same addresses and ports.
+- A new connection from the tunnel begins at a sequence number that a
+  clock gives, plus a keyed hash of its addresses and ports, as Linux
+  numbers its own and as RFC 6528 has it. The clock is CLOCK_REALTIME in
+  ticks of 64 ns, and goes round in about 275 seconds. A peer that ended
+  a connection first holds it in TIME-WAIT, for a minute on Linux. It
+  takes a new SYN with the same addresses and ports only if the SYN is
+  numbered beyond what the old connection sent. The number is beyond if
+  the old connection sent less than an octet in each 64 ns since it
+  began, which is about 15.6 MB/s, and began less than about 137 seconds
+  before, half of the clock's round. Whether the number of an older
+  connection is beyond depends on where in the round the two began. A
+  SYN that is not taken waits a second or more for a peer that ends the
+  TIME-WAIT at our reset, and until the TIME-WAIT is over for one that
+  does not, such as Linux with tcp_rfc1337 set. A random number, which
+  smoltcp gives, is beyond in about half of the cases. A clock that is
+  set back numbers connections lower until it has caught up.
+- The key of that hash is derived from the tunnel's private key, so a
+  tunnel that is made again with the key numbers its connections as
+  before. Two lives of a tunnel so number a connection between the same
+  addresses and ports with one key, and whoever sees the TCP inside the
+  tunnel can tell that both came from one tunnel: the peer, and anyone
+  that the peer passes the TCP to unchanged. Linux has one key from boot
+  to boot, which tells as much.
 - It does not leave a quiet connection alone. When nothing has passed on
   a connection for 75 seconds, the tunnel asks the peer for an ACK. When
   the peer has sent nothing for 300 seconds, the tunnel resets the
@@ -227,7 +250,7 @@ socket.
 | `rake vpp`, then `sudo env "PATH=$PATH" ruby -Ilib -Itest test/test_vpp.rb` | The tests against VPP, which the task fetches as packages for Ubuntu 24.04. | root, ethtool |
 | `rake tla` | TLC on the TLA+ models. The task fetches TLC. | Java |
 | `rake tla:large` | TLC on the large variants of the models, which takes about a quarter of an hour on thirty cores. | Java |
-| `rake conform` | A socket pair of the kernel, in each state of the module `pair` that a test can bring about, and a listener's socket pair, in each state of the module `ctl` that the model `ctls` reaches. Then the code that begins a connection and moves its bytes, in every state that TLC reaches of the model of it, and the code that decides what the loop does to a connection outside a pass. Then the stack with sockets of smoltcp, in each state in which the loop sends what a socket owes, removes a connection or resets it, and in each in which something wakes a connection that sleeps. Then the listener of the stack, in each state of the model `listen` that a test can bring about. Then the threads of a tunnel, in each step of the model `wake` that a test can bring about, and Ruby's part of those steps. Then the sockets of the copy of smoltcp, which may do only what TLC says that the model `ack` allows. | Java, Cargo |
+| `rake conform` | A socket pair of the kernel, in each state of the module `pair` that a test can bring about, and a listener's socket pair, in each state of the module `ctl` that the model `ctls` reaches. Then the code that begins a connection and moves its bytes, in every state that TLC reaches of the model of it, and the code that decides what the loop does to a connection outside a pass. Then the stack with sockets of smoltcp, in each state in which the loop sends what a socket owes, removes a connection or resets it, and in each in which something wakes a connection that sleeps. Then the listener of the stack, in each state of the model `listen` that a test can bring about. Then the threads of a tunnel, in each step of the model `wake` that a test can bring about, and Ruby's part of those steps. Then the sockets of the copy of smoltcp, which may do only what TLC says that the model `ack` allows. Then the numbers that connections from the tunnel begin at, and what Linux, FreeBSD and VPP make of them in TIME-WAIT, in each case of the model `isn`. | Java, Cargo |
 | `rake vendored` | The tests that smoltcp and boringtun have of their own, on the copies in `ext/sallyport/vendor`. First `rake deviations` checks that each change of a copy is of a deviation that has a class, and that the copies are laid out as rustfmt lays them out. | Cargo, the whole history |
 
 The tests against another implementation put it in a ring. A test writes
@@ -601,6 +624,27 @@ dispatched, and that a timer which runs expires. That is the work of
 `Stack::poll` and of the thread that calls it, which the test does not
 reach. The test that holds the stack to `conn` shows that `poll` sends
 the ACK or the reset that a socket owes.
+
+A fifth model, `isn`, is of the number that a connection from the tunnel
+begins at. It has one pair of addresses and ports, and connections that
+have it one after another, against a peer that holds each in TIME-WAIT
+once it has ended it. A connection sends octets, the time goes on, and
+the tunnel can be made again with its private key or be given another.
+The peer takes a SYN as Linux does, with tcp_rfc1337 set or not, as
+FreeBSD does or as VPP does, by the rules of their sources, which the
+comments name. TLC checks that a SYN which meets a TIME-WAIT of a
+connection with the same private key is taken, and that our reset ends
+no TIME-WAIT. That holds unless the old connection used more numbers
+than the clock went on by since it began, or began half of the clock's
+round or more before. The variants that must fail have a random number,
+a key that is drawn at random when the tunnel is made again, and a clock
+that steps back. `rake conform` has TLC write each SYN that meets a
+TIME-WAIT. A unit test has the code number the two connections, and a
+number of the model stands for 2^28 numbers of the code. The differences
+of the code's numbers must be those of the model, and so must what each
+peer's rule, as its C has it, makes of them. A SYN after a new private
+key is held to neither, since the model's keys are not those of the
+code.
 
 A model is written in the source, as comments beside the code that each
 line describes:
