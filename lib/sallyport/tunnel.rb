@@ -245,7 +245,9 @@ module Sallyport
     # +linger+, even when it is 0. Every socket and listener of the tunnel
     # then reaches end of file. A write to one of the sockets raises
     # Errno::EPIPE or Errno::ECONNRESET once the tunnel has begun to close.
-    # A signal handler cannot call this, because it takes a lock.
+    # The process keeps where each peer was heard last, for the next tunnel
+    # that has the same keys. A signal handler cannot call this, because it
+    # takes a lock.
     def close(linger: LINGER)
       # The linger is made a number before the handle is taken. One that
       # is no number then leaves the tunnel as it was.

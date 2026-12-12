@@ -140,30 +140,19 @@ class TestKernel < Minitest::Test
 
   # A tunnel that closes with a connection open sends the last packet,
   # its ACK of the kernel's FIN. The tunnel is started again, with the
-  # same key and port. It has no session, and no endpoint for the
-  # fixture, which it had only heard from. The fixture keeps its session,
-  # and sends only keepalives in it, which the new tunnel drops.
-  # wireguard-go begins a handshake when data that it sent has had no
-  # answer for 15 seconds, and a keepalive is not data. This is the fault:
-  # no connect is answered for 16 seconds, and none would be until the
-  # fixture's session is two minutes old.
-  def test_a_tunnel_started_again_is_not_heard_until_the_peer_rekeys
+  # same key and port, and holds no session. The fixture keeps its
+  # session. wireguard-go begins a handshake when data that it sent has
+  # had no answer for 15 seconds, and a keepalive is not data. So the new
+  # tunnel starts where the old one heard the fixture last, and greets it
+  # there.
+  def test_a_tunnel_started_again_greets_the_peer_where_the_last_one_heard_it
     t, _, _, theirs = around
+    endpoint = t.peers.first.endpoint
     t.close
     again = @again.call
-    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 16
-    answered = nil
-    until answered || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
-      begin
-        again.connect(theirs, 9, timeout: 1)
-      rescue Errno::ECONNREFUSED
-        answered = true
-      rescue Errno::ETIMEDOUT
-        nil
-      end
-    end
-    refute answered, "a connect is answered"
-    refute again.peers.first.alive?
+    assert_equal endpoint, again.peers.first.endpoint
+    eventually(within: 2) { again.peers.first.alive? }
+    assert_raises(Errno::ECONNREFUSED) { again.connect(theirs, 9, timeout: 1) }
   end
 
   def test_a_transfer_from_the_kernel_gets_past_an_outage
