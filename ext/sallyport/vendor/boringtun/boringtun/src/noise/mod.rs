@@ -1440,13 +1440,12 @@ mod tests {
 
     // We and the peer each send a handshake initiation, the two cross, and each end
     // answers the one that it receives. The peer's data comes in the session that we
-    // answered while our own is as old, so that one becomes current. This is a fault.
-    // We send data in it, and begin a handshake once it is REKEY_AFTER_TIME old. In
-    // WireGuard only the initiator of a session rekeys it for its age, and the peer is
-    // the initiator of this one.
+    // answered while our own is as old, so that one becomes current. We send data in it,
+    // and begin no handshake once it is REKEY_AFTER_TIME old: only the initiator of a
+    // session rekeys it for its age, and the peer is the initiator of this one.
     #[test]
     #[cfg(feature = "mock-instant")]
-    fn responder_of_the_current_session_rekeys() {
+    fn responder_of_the_current_session_does_not_rekey() {
         let (mut my_tun, mut their_tun) = create_two_tuns();
         let my_init = create_handshake_init(&mut my_tun);
         let their_init = create_handshake_init(&mut their_tun);
@@ -1458,21 +1457,21 @@ mod tests {
         parse_keepalive(&mut my_tun, &their_keepalive);
         assert_ne!(my_tun.current, mine);
         let out = exchange_data_for(&mut my_tun, &mut their_tun, REKEY_AFTER_TIME.as_secs());
-        assert!(out.iter().any(|sent| is_initiation(sent)));
+        assert!(!out.iter().any(|sent| is_initiation(sent)));
     }
 
     // We began the current session, and then answer a handshake initiation of the peer
-    // whose response is lost. This is a fault. We send data in our session, and begin no
-    // handshake once it is REKEY_AFTER_TIME old.
+    // whose response is lost. We send data in our session, and begin a handshake once it
+    // is REKEY_AFTER_TIME old.
     #[test]
     #[cfg(feature = "mock-instant")]
-    fn initiator_of_the_current_session_does_not_rekey_after_answering_the_peer() {
+    fn initiator_of_the_current_session_rekeys_after_answering_the_peer() {
         let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
         let mine = my_tun.current;
         handshake_without_confirmation(&mut their_tun, &mut my_tun);
         assert_eq!(my_tun.current, mine);
         let out = exchange_data_for(&mut my_tun, &mut their_tun, REKEY_AFTER_TIME.as_secs());
-        assert!(!out.iter().any(|sent| is_initiation(sent)));
+        assert!(out.iter().any(|sent| is_initiation(sent)));
     }
 
     /// One second on, `my_tun` sends data and the peer answers it with data. `my_tun`

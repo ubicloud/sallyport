@@ -49,12 +49,13 @@ use self::TimerName::*;
 
 #[derive(Debug)]
 pub struct Timers {
-    /// Is the owner of the timer the initiator or the responder for the last handshake?
-    is_initiator: bool,
     /// Start time of the tunnel
     time_started: Instant,
     timers: [Duration; TimerName::Top as usize],
     pub(super) session_timers: [Duration; super::N_SESSIONS],
+    /// Did we begin the handshake of the session in each place of the ring? Only the
+    /// initiator of a session rekeys it for its age.
+    session_initiators: [bool; super::N_SESSIONS],
     /// When did the first data packet come that we have not answered? It is set by a data
     /// packet that arrives and cleared by any packet that we send, so it keeps their order,
     /// which two stamps of one call of update_timers do not.
@@ -70,19 +71,15 @@ pub struct Timers {
 impl Timers {
     pub(super) fn new(persistent_keepalive: Option<u16>, reset_rr: bool) -> Timers {
         Timers {
-            is_initiator: false,
             time_started: Instant::now(),
             timers: Default::default(),
             session_timers: Default::default(),
+            session_initiators: Default::default(),
             want_keepalive_since: Default::default(),
             want_handshake_since: Default::default(),
             persistent_keepalive: usize::from(persistent_keepalive.unwrap_or(0)),
             should_reset_rr: reset_rr,
         }
-    }
-
-    fn is_initiator(&self) -> bool {
-        self.is_initiator
     }
 
     // We don't really clear the timers, but we set them to the current time to
@@ -156,7 +153,15 @@ impl Tunn {
         self.timer_tick(TimeSessionEstablished);
         self.timers.session_timers[session_idx % crate::noise::N_SESSIONS] =
             self.timers[TimeCurrent];
-        self.timers.is_initiator = is_initiator;
+        self.timers.session_initiators[session_idx % crate::noise::N_SESSIONS] = is_initiator;
+    }
+
+    /// Did we begin the handshake of the current session? It can be another handshake than
+    /// the last one that completed or that we answered.
+    fn is_initiator(&self) -> bool {
+        self.current_session().is_some_and(|session| {
+            self.timers.session_initiators[session.local_index() % crate::noise::N_SESSIONS]
+        })
     }
 
     // TLA-wg@20> (* clear_all *)
@@ -322,7 +327,7 @@ impl Tunn {
                     handshake_initiation_required = true;
                 }
             } else {
-                if self.timers.is_initiator() {
+                if self.is_initiator() {
                     // After sending a packet, if the sender was the original initiator
                     // of the handshake and if the current session key is REKEY_AFTER_TIME
                     // ms old, we initiate a new handshake. If the sender was the original
