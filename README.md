@@ -655,6 +655,28 @@ peer's rule, as its C has it, makes of them. A SYN after a new private
 key is held to neither, since the model's keys are not those of the
 code.
 
+A sixth model, `wg`, is of the sessions and timers of WireGuard at the
+two ends of a path: those of the copy of boringtun, as `peers.rs` drives
+it, and, at an end that the configuration names, those of wireguard-go
+where its source differs. Its lines are in `peers.rs` and beside the
+functions of the copy that they describe. An end of the model can be
+closed and made again with its key, which loses its sessions, its
+handshake and its timers, while the other end keeps its session. TLC
+checks that a program which has a packet for the other end reaches it
+within ten ticks once the path is calm. The tunnel is made again in its
+first two ticks, and its program sends once in the first ten. Where the
+tunnel is given the endpoint of the peer, it reaches the peer. The
+variants `unheard` and `unheard-copy` give it none, and TLC finds the
+fault that "What it does not do" tells of, with wireguard-go and the
+copy as the peer: the tunnel hears nothing that it can read until the
+peer's session is old enough to rekey. Three more variants check rules
+of the timers, with the copy at both ends and a path that loses
+nothing: no handshake comes while each packet is answered, a keepalive
+answers data, no session is used once it is REJECT_AFTER_TIME old, and
+no initiation follows the last sooner than REKEY_TIMEOUT. Three fixes
+of the copy's timers are each left out of a variant, and TLC finds the
+fault that each mends.
+
 A model is written in the source, as comments beside the code that each
 line describes:
 
