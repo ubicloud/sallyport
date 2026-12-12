@@ -491,6 +491,15 @@ pub enum CongestionControl {
     Cubic,
 }
 
+/// A socket that connects can take its initial sequence number from a function of its local and
+/// remote endpoints.
+///
+/// RFC 6528 has a TCP choose the number from a clock and a keyed hash of the endpoints, so that
+/// a new connection to an endpoint that still holds an old one in TIME-WAIT begins beyond the
+/// old one's sequence numbers. smoltcp has neither a clock of real time nor a secret, so the
+/// program can give the function.
+pub type IsnGenerator = fn(local: IpEndpoint, remote: IpEndpoint) -> TcpSeqNumber;
+
 /// A Transmission Control Protocol socket.
 ///
 /// A TCP socket may passively listen for connections or actively connect to another endpoint.
@@ -606,6 +615,9 @@ pub struct Socket<'a> {
     /// 0 if not seen or timestamp not enabled
     last_remote_tsval: u32,
 
+    /// isn generator - if some, `connect` takes its initial sequence number from it
+    isn_generator: Option<IsnGenerator>,
+
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
@@ -687,6 +699,7 @@ impl<'a> Socket<'a> {
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
             nagle: true,
+            isn_generator: None,
             tsval_generator: None,
             last_remote_tsval: 0,
             congestion_controller: congestion::AnyController::new(),
@@ -711,6 +724,12 @@ impl<'a> Socket<'a> {
     /// Return whether TCP Timestamp is enabled.
     pub fn timestamp_enabled(&self) -> bool {
         self.tsval_generator.is_some()
+    }
+
+    /// Set the function that gives the initial sequence number of a connection that the socket
+    /// begins, or `None` for a random number, which is the default.
+    pub fn set_isn_generator(&mut self, generator: Option<IsnGenerator>) {
+        self.isn_generator = generator;
     }
 
     /// Set an algorithm for congestion control.
@@ -1208,7 +1227,10 @@ impl<'a> Socket<'a> {
         });
         self.set_state(State::SynSent);
 
-        let seq = Self::random_seq_no(cx);
+        let seq = match self.isn_generator {
+            Some(generate) => generate(local_endpoint, remote_endpoint),
+            None => Self::random_seq_no(cx),
+        };
         self.local_seq_no = seq;
         self.remote_last_seq = seq;
         self.remote_max_seq = seq;
@@ -4762,6 +4784,31 @@ mod test {
             }
         );
         assert_eq!(s.tuple, Some(TUPLE));
+    }
+
+    #[test]
+    fn test_connect_isn_generator() {
+        fn isn(local: IpEndpoint, remote: IpEndpoint) -> TcpSeqNumber {
+            assert_eq!((local, remote), (LOCAL_END, REMOTE_END));
+            REMOTE_SEQ
+        }
+        let mut s = socket();
+        s.set_isn_generator(Some(isn));
+        s.socket
+            .connect(&mut s.cx, REMOTE_END, LOCAL_END.port)
+            .unwrap();
+        recv!(
+            s,
+            [TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                max_seg_size: Some(BASE_MSS),
+                window_scale: Some(0),
+                sack_permitted: true,
+                ..RECV_TEMPL
+            }]
+        );
     }
 
     #[test]
