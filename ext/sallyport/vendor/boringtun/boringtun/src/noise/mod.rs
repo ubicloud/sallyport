@@ -1437,4 +1437,63 @@ mod tests {
         };
         assert_eq!(sent_packet_buf, recv_packet_buf);
     }
+
+    // We and the peer each send a handshake initiation, the two cross, and each end
+    // answers the one that it receives. The peer's data comes in the session that we
+    // answered while our own is as old, so that one becomes current. This is a fault.
+    // We send data in it, and begin a handshake once it is REKEY_AFTER_TIME old. In
+    // WireGuard only the initiator of a session rekeys it for its age, and the peer is
+    // the initiator of this one.
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn responder_of_the_current_session_rekeys() {
+        let (mut my_tun, mut their_tun) = create_two_tuns();
+        let my_init = create_handshake_init(&mut my_tun);
+        let their_init = create_handshake_init(&mut their_tun);
+        let my_resp = create_handshake_response(&mut my_tun, &their_init);
+        let their_resp = create_handshake_response(&mut their_tun, &my_init);
+        parse_handshake_resp(&mut my_tun, &their_resp);
+        let mine = my_tun.current;
+        let their_keepalive = parse_handshake_resp(&mut their_tun, &my_resp);
+        parse_keepalive(&mut my_tun, &their_keepalive);
+        assert_ne!(my_tun.current, mine);
+        let out = exchange_data_for(&mut my_tun, &mut their_tun, REKEY_AFTER_TIME.as_secs());
+        assert!(out.iter().any(|sent| is_initiation(sent)));
+    }
+
+    // We began the current session, and then answer a handshake initiation of the peer
+    // whose response is lost. This is a fault. We send data in our session, and begin no
+    // handshake once it is REKEY_AFTER_TIME old.
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn initiator_of_the_current_session_does_not_rekey_after_answering_the_peer() {
+        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
+        let mine = my_tun.current;
+        handshake_without_confirmation(&mut their_tun, &mut my_tun);
+        assert_eq!(my_tun.current, mine);
+        let out = exchange_data_for(&mut my_tun, &mut their_tun, REKEY_AFTER_TIME.as_secs());
+        assert!(!out.iter().any(|sent| is_initiation(sent)));
+    }
+
+    /// One second on, `my_tun` sends data and the peer answers it with data. `my_tun`
+    /// then calls update_timers for `secs` seconds, and this returns what it wrote to the
+    /// network.
+    #[cfg(feature = "mock-instant")]
+    fn exchange_data_for(my_tun: &mut Tunn, their_tun: &mut Tunn, secs: u64) -> Vec<Vec<u8>> {
+        assert!(tick_for(my_tun, 1).is_empty());
+        let mut my_dst = [0u8; 2048];
+        let mut their_dst = [0u8; 2048];
+        let packet = create_ipv4_udp_packet();
+        let data = sent(my_tun.encapsulate(&packet, &mut my_dst));
+        assert!(matches!(
+            their_tun.decapsulate(None, &data, &mut their_dst),
+            TunnResult::WriteToTunnelV4(..)
+        ));
+        let reply = sent(their_tun.encapsulate(&packet, &mut their_dst));
+        assert!(matches!(
+            my_tun.decapsulate(None, &reply, &mut my_dst),
+            TunnResult::WriteToTunnelV4(..)
+        ));
+        tick_for(my_tun, secs)
+    }
 }
