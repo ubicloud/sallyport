@@ -1277,6 +1277,14 @@ mod tests {
         assert_eq!(answers, 1);
     }
 
+    /// Lets B, which has the key of A's peer, send another initiation at
+    /// once. WireGuard sends one per REKEY_TIMEOUT at the most, and
+    /// forgets when it sent the last one when it is given its key, as
+    /// Linux's wg_noise_expire_current_peer_keypairs does.
+    fn again(b: &mut Tunn) {
+        b.set_static_private(StaticSecret::from([2; 32]), PublicKey::from(keys::public(&[2; 32])), None);
+    }
+
     #[test]
     fn a_flood_of_handshakes_is_asked_for_cookies() {
         let (mut a, _) = pair();
@@ -1285,6 +1293,7 @@ mod tests {
         let mut b = Tunn::new(StaticSecret::from([2; 32]), theirs, None, None, 0, None);
         let mut buf = [0; 256];
         let mut answer = |a: &mut Peers, b: &mut Tunn| {
+            again(b);
             let TunnResult::WriteToNetwork(initiation) = b.format_handshake_initiation(&mut buf, true) else {
                 panic!("no initiation");
             };
@@ -1319,6 +1328,7 @@ mod tests {
         // boringtun keeps the sessions of the last eight handshakes, and
         // the ninth takes the place of the first.
         for _ in 0..8 {
+            again(&mut b);
             let TunnResult::WriteToNetwork(initiation) = b.format_handshake_initiation(&mut buf, true) else {
                 panic!("no initiation");
             };
@@ -1373,6 +1383,7 @@ mod tests {
         let mut b = Tunn::new(StaticSecret::from([2; 32]), theirs, None, None, 0, None);
         let mut buf = [0; 256];
         let mut answer = |a: &mut Peers, b: &mut Tunn| {
+            again(b);
             let TunnResult::WriteToNetwork(initiation) = b.format_handshake_initiation(&mut buf, true) else {
                 panic!("no initiation");
             };
