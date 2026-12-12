@@ -133,17 +133,23 @@ thread's answer from it.
   tunnel starts and lists the endpoint, no handshake comes, and a
   connection to the peer times out.
 - A peer that the configuration gives no endpoint for is reached only
-  once it has spoken. A tunnel that is closed and started again with the
-  same key holds no session, and has no endpoint for such a peer. The
-  peer may still hold its session, and send in it. The new tunnel cannot
-  read what it sends, and answers with a handshake initiation, to the
-  address that the message came from, once in five seconds at the most.
-  It does not take that address for the peer's endpoint, since nothing
-  vouches for it. The kernel's WireGuard and wireguard-go send a
-  keepalive ten seconds after the last data that they read, and begin a
-  handshake 15 seconds after data that they sent had no answer. So after
-  a close that ends connections, the new tunnel is reached within 15
-  seconds. Otherwise it is reached at the peer's next keepalive or packet.
+  once it has spoken. When a tunnel closes, the process keeps where each
+  peer was heard last. The next tunnel of the process that has the same
+  keys starts with that endpoint, and greets the peer there with a
+  handshake. The peer may still hold the session of the old tunnel,
+  which the new one cannot read. Without the greeting, wireguard-go and
+  the kernel's WireGuard would begin a handshake only once data that
+  they sent had no answer for 15 seconds, or once their session was two
+  minutes old, and a keepalive is not data. A tunnel of another process,
+  or one started before the old one closed, has no endpoint for the
+  peer. It answers what the peer sends in the old session with a
+  handshake initiation, to the address that the message came from, once
+  in five seconds at the most. It does not take that address for the
+  peer's endpoint, since nothing vouches for it. The kernel's WireGuard
+  and wireguard-go send a keepalive ten seconds after the last data that
+  they read. So after a close that ends connections, such a tunnel is
+  reached within 15 seconds. Otherwise it is reached at the peer's next
+  keepalive or packet.
 - A `Sallyport::Socket` is a `UNIXSocket`. Its `remote_address` is the
   peer's address and port. Its `local_address` is not an address of the
   tunnel, and a TCP option that is set on it has no effect.
@@ -670,12 +676,16 @@ within ten ticks once the path is calm. The tunnel is made again in its
 first two ticks, and its program sends once in the first ten. Where the
 tunnel is given the endpoint of the peer, it reaches the peer. The
 variants `unheard` and `unheard-copy` give it none, with wireguard-go
-and the copy as the peer. The tunnel answers the peer's keepalive in the
-old session with an initiation, and reaches the peer too. In the variant
-`silent` the peer has no persistent keepalive, and TLC finds that the
-tunnel then hears nothing from it, as "What it does not do" says. Four
-more variants check rules of the timers, with the copy at both ends and
-a path that loses nothing: no handshake comes while each packet is
+and the copy as the peer, and `silent` has a peer with no persistent
+keepalive. The tunnel starts with the endpoint at which the old one
+heard the peer, greets the peer, and reaches it in each. In the variants
+`unheard-new` and `silent-new` the tunnel is made again in a new
+process, which keeps no endpoint. It answers the peer's keepalive in the
+old session with an initiation, and reaches the peer in `unheard-new`.
+In `silent-new` the peer has no persistent keepalive, and TLC finds that
+the tunnel then hears nothing from it, as "What it does not do" says.
+Four more variants check rules of the timers, with the copy at both ends
+and a path that loses nothing: no handshake comes while each packet is
 answered, a keepalive answers data, no session is used once it is
 REJECT_AFTER_TIME old, only the end that began a session rekeys it for
 its age, and no initiation follows the last sooner than REKEY_TIMEOUT.

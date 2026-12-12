@@ -140,30 +140,19 @@ class TestKernel < Minitest::Test
 
   # A tunnel that closes with a connection open sends the last packet,
   # its ACK of the kernel's FIN. The tunnel is started again, with the
-  # same key and port. It has no session, and no endpoint for the
-  # fixture, which it had only heard from. The fixture keeps its session.
-  # wireguard-go begins a handshake when data that it sent has had no
-  # answer for 15 seconds, and a keepalive is not data. But it sends a
-  # keepalive ten seconds after the last data that it read, and the new
-  # tunnel answers that with an initiation.
-  def test_a_tunnel_started_again_is_heard_once_the_peer_sends
+  # same key and port, and holds no session. The fixture keeps its
+  # session. wireguard-go begins a handshake when data that it sent has
+  # had no answer for 15 seconds, and a keepalive is not data. So the new
+  # tunnel starts where the old one heard the fixture last, and greets it
+  # there.
+  def test_a_tunnel_started_again_greets_the_peer_where_the_last_one_heard_it
     t, _, _, theirs = around
+    endpoint = t.peers.first.endpoint
     t.close
     again = @again.call
-    began = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-    answered = nil
-    until answered || Process.clock_gettime(Process::CLOCK_MONOTONIC) > began + 16
-      begin
-        again.connect(theirs, 9, timeout: 1)
-      rescue Errno::ECONNREFUSED
-        answered = Process.clock_gettime(Process::CLOCK_MONOTONIC) - began
-      rescue Errno::ETIMEDOUT
-        nil
-      end
-    end
-    assert answered, "no connect is answered"
-    assert_operator answered, :<, 13, "the keepalive comes ten seconds after the close"
-    assert again.peers.first.alive?
+    assert_equal endpoint, again.peers.first.endpoint
+    eventually(within: 2) { again.peers.first.alive? }
+    assert_raises(Errno::ECONNREFUSED) { again.connect(theirs, 9, timeout: 1) }
   end
 
   def test_a_transfer_from_the_kernel_gets_past_an_outage
