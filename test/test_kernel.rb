@@ -25,8 +25,10 @@ class TestKernel < Minitest::Test
 
   # Starts a tunnel and the fixture, and makes a connection round the
   # ring. Returns the tunnel, the end that connected, the end that
-  # accepted, and the fixture's address in the family that the kernel has.
-  def around(debug: nil)
+  # accepted, the fixture's address in the family that the kernel has,
+  # and the listener. +sysctl+ names the sysctls that the fixture sets in
+  # its namespace.
+  def around(debug: nil, sysctl: "")
     (key, public), (their_key, their_public) = keypair, keypair
     peer = {public_key: their_public, allowed_ips: ["10.7.0.2/32", "fd07::2/128"]}
     t = tunnel(private_key: key, addresses: ["10.7.0.1", "fd07::1"], peers: [peer], debug: debug)
@@ -34,7 +36,8 @@ class TestKernel < Minitest::Test
     log = Tempfile.new(["kernelpeer", ".log"])
     @closers << -> { log.close! }
     said, says = IO.pipe
-    @fixture = spawn_fixture(KERNELPEER, their_key, public, "127.0.0.1:#{t.listen_port}", out: says, err: log.path)
+    @fixture = spawn_fixture("env", "KERNELPEER_SYSCTL=#{sysctl}", KERNELPEER, their_key, public,
+                             "127.0.0.1:#{t.listen_port}", out: says, err: log.path)
     says.close
     ready = said.gets if said.wait_readable(10)
     flunk "the fixture did not come up, and said:\n#{File.read(log.path)}" unless ready&.start_with?("ready")
@@ -44,7 +47,17 @@ class TestKernel < Minitest::Test
     server = listener.accept(timeout: 5)
     assert_equal theirs, server.remote_address.ip_address
     @closers << -> { [client, server, listener].each(&:close) }
-    [t, client, server, theirs]
+    [t, client, server, theirs, listener]
+  end
+
+  # Ends a connection round the ring with the kernel's end of it closing
+  # first. The kernel then holds the connection in TIME-WAIT for a
+  # minute.
+  def end_from_the_kernel(t, client, server)
+    server.close
+    assert_equal "", client.read
+    client.close
+    eventually { t.connections.zero? }
   end
 
   # Runs a command in the fixture's network namespace, and returns what
@@ -103,6 +116,26 @@ class TestKernel < Minitest::Test
   def test_a_port_where_the_kernel_does_not_listen_refuses
     t, _, _, theirs = around
     assert_raises(Errno::ECONNREFUSED) { t.connect(theirs, 9, timeout: 5) }
+  end
+
+  # The kernel lets a connection from the tunnel take a port that is in
+  # TIME-WAIT only if its SYN is numbered beyond what the old connection
+  # sent. Otherwise the kernel answers with an ACK, and the reset that
+  # answers the ACK does not end the TIME-WAIT where tcp_rfc1337 is set.
+  # The SYN is sent again after a second, with the same number. With one
+  # local port, each connection after the first meets a TIME-WAIT. With a
+  # random number, about half of them wait.
+  def test_a_connection_to_a_port_in_time_wait_waits
+    t, client, server, theirs, listener = around(debug: "ports=1", sysctl: "net.ipv4.tcp_rfc1337=1")
+    waited = 20.times.any? do
+      end_from_the_kernel(t, client, server)
+      client = t.connect(theirs, 7000, timeout: 0.5)
+      server = listener.accept(timeout: 5)
+      false
+    rescue Errno::ETIMEDOUT
+      true
+    end
+    assert waited, "each of 20 connections to a port in TIME-WAIT was made at once"
   end
 
   def test_a_transfer_from_the_kernel_gets_past_an_outage

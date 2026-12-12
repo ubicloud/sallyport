@@ -7,7 +7,7 @@ use crate::packet::describe;
 use crate::peers::{Dropped, Peers};
 use crate::sock::HOLD_MOST;
 use crate::sys;
-use crate::tcp::Stack;
+use crate::tcp::{Stack, PORTS};
 use std::collections::VecDeque;
 use std::net::{IpAddr, UdpSocket};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -122,6 +122,10 @@ pub struct Knobs {
     /// `sack` leaves the offer of selective acknowledgement in the SYNs,
     /// which the stack otherwise takes out.
     pub sack: bool,
+    /// `ports=N` has a connection from the tunnel take its local port
+    /// from the first N of the range, so that a test can have a port come
+    /// again soon.
+    pub ports: Option<u16>,
 }
 
 impl Knobs {
@@ -134,6 +138,7 @@ impl Knobs {
                 "trace" => knobs.trace = value.parse::<usize>().map_err(|_| bad())?.min(1_000_000),
                 "fail" if value.is_empty() => knobs.fail = true,
                 "sack" if value.is_empty() => knobs.sack = true,
+                "ports" => knobs.ports = Some(value.parse().ok().filter(|n| (1..=PORTS).contains(n)).ok_or_else(bad)?),
                 "drop" => {
                     let (pass, ms) = value.split_once(':').ok_or_else(bad)?;
                     let ms = Duration::from_millis(ms.parse().map_err(|_| bad())?);
@@ -194,12 +199,16 @@ impl Engine {
             stop: AtomicBool::new(false),
             linger: AtomicU32::new(0),
         });
+        let mut stack = Stack::new(cfg, knobs.sack, set);
+        if let Some(n) = knobs.ports {
+            stack.narrow_ports(n);
+        }
         let engine = Engine {
             shared: shared.clone(),
             udp,
             udp_v6,
             peers,
-            stack: Stack::new(cfg, knobs.sack, set),
+            stack,
             telling: Vec::new(),
             next_tick: Instant::now(),
             stirred: true,
@@ -704,9 +713,11 @@ mod tests {
     fn knobs_are_read_from_text() {
         assert_eq!(Knobs::parse("").unwrap(), Knobs::default());
         assert_eq!(Knobs::parse(" trace=40 ,").unwrap(), Knobs { trace: 40, ..Knobs::default() });
-        let all = Knobs { trace: 1_000_000, fail: true, drop: Some((1500, Duration::from_millis(30))), sack: true };
-        assert_eq!(Knobs::parse("fail,trace=5000000,drop=1500:30,sack").unwrap(), all);
-        for bad in ["trace", "trace=x", "trace=-1", "loud", "trace=1,loud", "fail=1", "drop=5", "drop=a:b", "sack=0"] {
+        let drop = Some((1500, Duration::from_millis(30)));
+        let all = Knobs { trace: 1_000_000, fail: true, drop, sack: true, ports: Some(2) };
+        assert_eq!(Knobs::parse("fail,trace=5000000,drop=1500:30,sack,ports=2").unwrap(), all);
+        let bad = ["trace", "trace=x", "trace=-1", "loud", "trace=1,loud", "fail=1", "drop=5", "drop=a:b", "sack=0"];
+        for bad in bad.into_iter().chain(["ports", "ports=0", "ports=16385"]) {
             let knob = bad.rsplit(',').next().unwrap();
             assert_eq!(Knobs::parse(bad).unwrap_err(), format!("bad debug knob {knob:?}"));
         }

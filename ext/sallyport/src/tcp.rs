@@ -42,7 +42,7 @@ const EGRESS_ROUNDS: usize = 1024;
 /// An outbound connection takes one of this many local ports, of which
 /// this is the first. They are the ports that IANA leaves for the purpose.
 const FIRST_PORT: u16 = 49152;
-const PORTS: u16 = 16384;
+pub const PORTS: u16 = 16384;
 
 /// The stack's link is two queues of IP packets.
 struct Link {
@@ -187,6 +187,9 @@ pub struct Stack {
     /// When the loop last passed over every connection.
     checked: Duration,
     local_ports: HashSet<u16>,
+    /// A connection from the tunnel may take this many of the ports that
+    /// begin at FIRST_PORT.
+    ports: u16,
     addrs: Vec<IpAddr>,
     /// The stack's time, and when it was last read.
     clock: Duration,
@@ -230,6 +233,7 @@ impl Stack {
             names: Vec::new(),
             checked: Duration::ZERO,
             local_ports: HashSet::new(),
+            ports: PORTS,
             addrs: cfg.addrs.clone(),
             clock: Duration::ZERO,
             read_at: Instant::now(),
@@ -288,8 +292,8 @@ impl Stack {
             return Stack::refuse(fd, status::NO_ROUTE);
         }
         // The search for a free port begins at a random one.
-        let first = u16::from_ne_bytes(sys::random());
-        let mut ports = (0..PORTS).map(|n| FIRST_PORT + first.wrapping_add(n) % PORTS);
+        let first = u16::from_ne_bytes(sys::random()) % self.ports;
+        let mut ports = (0..self.ports).map(|n| FIRST_PORT + (first + n) % self.ports);
         let Some(local) = ports.find(|port| self.local_ports.insert(*port)) else {
             return Stack::refuse(fd, status::NO_PORT);
         };
@@ -300,6 +304,12 @@ impl Stack {
         let handle = self.sockets.add(s);
         let phase = Phase::Connecting { pair: Pair::new(fd), since: self.clock };
         self.add(handle, Some(local), phase);
+    }
+
+    /// Has a connection from the tunnel take its local port from the
+    /// first `n` of the range, which the knob `ports` asks for.
+    pub fn narrow_ports(&mut self, n: u16) {
+        self.ports = n.clamp(1, PORTS);
     }
 
     /// Adds a connection, which has cause for its first pass.

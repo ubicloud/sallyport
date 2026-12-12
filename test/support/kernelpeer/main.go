@@ -13,7 +13,9 @@
 //
 // It needs CAP_NET_ADMIN, CAP_SYS_ADMIN and /dev/net/tun. When it is up
 // it prints "ready 6", or "ready 4" where the kernel has no IPv6, which
-// is the family that the test is to use.
+// is the family that the test is to use. KERNELPEER_SYSCTL sets sysctls
+// of the namespace, as "net.ipv4.tcp_rfc1337=1", with spaces between
+// them.
 //
 //	kernelpeer PRIVATE-KEY PEER-PUBLIC-KEY PEER-ENDPOINT
 package main
@@ -27,6 +29,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -73,6 +76,18 @@ func enter(made chan<- inside) {
 	runtime.LockOSThread()
 	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
 		log.Fatalf("unshare: %v", err)
+	}
+	// The files of /proc/sys/net are those of the namespace of the
+	// thread that opens them, which is this one.
+	for _, setting := range strings.Fields(os.Getenv("KERNELPEER_SYSCTL")) {
+		name, value, ok := strings.Cut(setting, "=")
+		if !ok {
+			log.Fatalf("bad sysctl %q", setting)
+		}
+		path := "/proc/sys/" + strings.ReplaceAll(name, ".", "/")
+		if err := os.WriteFile(path, []byte(value), 0); err != nil {
+			log.Fatalf("sysctl: %v", err)
+		}
 	}
 	// Go decides whether a listener can take both families by binding
 	// to the loopback addresses, which a new namespace has down.
