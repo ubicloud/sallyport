@@ -2,12 +2,13 @@
 
 use crate::keys::{self, Key};
 use crate::sys::{self, Unresolved};
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
 /// A network is an address and the length of its prefix.
 pub type Net = (IpAddr, u8);
 
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 pub struct PeerCfg {
     pub public: Key,
     pub psk: Option<Key>,
@@ -16,13 +17,47 @@ pub struct PeerCfg {
     pub keepalive: Option<u16>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 pub struct Config {
     pub private: Key,
     pub addrs: Vec<IpAddr>,
     pub listen_port: u16,
     pub mtu: usize,
     pub peers: Vec<PeerCfg>,
+}
+
+/// Stands for a secret key in a Debug, which shows that there is one and
+/// not what it is.
+struct Hidden;
+
+impl fmt::Debug for Hidden {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("..")
+    }
+}
+
+impl fmt::Debug for PeerCfg {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("PeerCfg")
+            .field("public", &self.public)
+            .field("psk", &self.psk.map(|_| Hidden))
+            .field("endpoint", &self.endpoint)
+            .field("allowed", &self.allowed)
+            .field("keepalive", &self.keepalive)
+            .finish()
+    }
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("private", &Hidden)
+            .field("addrs", &self.addrs)
+            .field("listen_port", &self.listen_port)
+            .field("mtu", &self.mtu)
+            .field("peers", &self.peers)
+            .finish()
+    }
 }
 
 /// These settings of wg and wg-quick mean nothing to a tunnel with no
@@ -254,17 +289,20 @@ mod tests {
         assert_eq!(config.peers, [first, second]);
     }
 
-    // A configuration's Debug prints its private key and the preshared key of a peer, each as
-    // its 32 numbers, so a panic or a log that shows a configuration shows the keys. This is
-    // the fault.
+    // A configuration's Debug hides its private key and the preshared key of a peer, so that
+    // a panic or a log that shows a configuration does not show the keys. It shows the public
+    // key of a peer.
     #[test]
-    fn the_debug_of_a_configuration_shows_its_keys() {
+    fn the_debug_of_a_configuration_hides_its_keys() {
         let text = interface(&format!(
             "Address = 10.9.0.1\n[Peer]\nPublicKey = {PEER}\nPresharedKey = {KEY}\nAllowedIPs = 10.9.0.2/32"
         ));
         let config = parse(&text).unwrap();
-        let key = format!("{:?}", keys::decode(KEY).unwrap());
-        assert_eq!(format!("{config:?}").matches(&key).count(), 2);
+        let shown = format!("{config:?}");
+        assert!(!shown.contains(&format!("{:?}", keys::decode(KEY).unwrap())));
+        assert!(shown.contains("private: .."), "{shown}");
+        assert!(shown.contains("psk: Some(..)"), "{shown}");
+        assert!(shown.contains(&format!("{:?}", keys::decode(PEER).unwrap())));
     }
 
     #[test]
