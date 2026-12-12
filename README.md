@@ -1074,12 +1074,16 @@ named:
   (`initiation_stops_once_the_peer_confirms_its_own_session`). The
   kernel's WireGuard ends its handshake at that confirmation too, in
   `wg_packet_consume_data_done` (receive.c), and so does wireguard-go,
-  in `RoutineSequentialReceiver` (device/receive.go). Nothing spaces the
-  next initiation from the one that stopped. If the confirmed session
-  leaves, pushed out of the eight places or too old, the next packet
-  begins one at once. The kernel's `wg_packet_send_handshake_initiation`
-  (send.c) and wireguard-go's `SendHandshakeInitiation` (device/send.go)
-  send at most one initiation per REKEY_TIMEOUT.
+  in `RoutineSequentialReceiver` (device/receive.go).
+- Nothing spaced a new initiation from the last, only the retries of
+  one. Once the peer had confirmed a session that it began, which stops
+  the tunnel's initiation, and that session left, pushed out of the
+  eight places or too old, the next packet began an initiation at once.
+  The kernel's `wg_packet_send_handshake_initiation` (send.c) and
+  wireguard-go's `SendHandshakeInitiation` (device/send.go) send at most
+  one initiation per REKEY_TIMEOUT. The deviation `initiation-limit`
+  keeps that limit
+  (`initiation_waits_for_rekey_timeout_after_a_stopped_one`).
 - Its timers stamp each event with the time of the last call of
   `update_timers`, which sallyport makes every 250 ms. They owed a
   keepalive only for a data message whose stamp was later than that of
