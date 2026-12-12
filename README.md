@@ -1086,6 +1086,18 @@ named:
   a session of that age before each data message that is sent or
   received too
   (`a_session_is_not_used_once_it_is_reject_after_time_old`).
+- It rekeys a session for its age by the role that it had in the last
+  handshake that it completed or answered, and not by its role in that
+  session. After crossed initiations, data from the peer can make the
+  session that the tunnel answered current, and the tunnel then rekeys a
+  session that the peer began. Once it has answered an initiation of
+  the peer, it does not rekey a session that it began. The kernel's
+  WireGuard reads the role of the key pair that is current, in
+  `keep_key_fresh` (send.c and receive.c), and so does wireguard-go, in
+  `keepKeyFreshSending` (device/send.go) and `keepKeyFreshReceiving`
+  (device/receive.go). The deviation `session-role` keeps the role of
+  each session (`responder_of_the_current_session_does_not_rekey`,
+  `initiator_of_the_current_session_rekeys_after_answering_the_peer`).
 - It stamps a handshake initiation 27 seconds ahead of the kernel's
   WireGuard and of wireguard-go. It adds `2^62 + 37` to the Unix time,
   and they add `2^62 + 10`, in `tai64n_now` (noise.c) and in `stamp`
