@@ -1495,4 +1495,25 @@ mod tests {
         ));
         tick_for(my_tun, secs)
     }
+
+    // Our handshake initiation is lost, and we answer an initiation of the peer, which the
+    // peer confirms. That ends our handshake. The peer sends more initiations, and their
+    // responses are lost. Their sessions push the confirmed one out of the ring. This is a
+    // fault. The next packet begins an initiation at once, within REKEY_TIMEOUT of ours.
+    // WireGuard sends at most one initiation per REKEY_TIMEOUT.
+    #[test]
+    fn initiation_follows_a_stopped_one_at_once() {
+        let (mut my_tun, mut their_tun) = create_two_tuns();
+        encapsulate_results_in_handshake(&mut my_tun);
+        let init = create_handshake_init(&mut their_tun);
+        let resp = create_handshake_response(&mut my_tun, &init);
+        let keepalive = parse_handshake_resp(&mut their_tun, &resp);
+        parse_keepalive(&mut my_tun, &keepalive);
+        assert!(my_tun.current_session().is_some());
+        for _ in 0..N_SESSIONS {
+            handshake_without_confirmation(&mut their_tun, &mut my_tun);
+        }
+        assert!(my_tun.current_session().is_none());
+        encapsulate_results_in_handshake(&mut my_tun);
+    }
 }
